@@ -1,4 +1,4 @@
-.PHONY: install fmt lint type test check
+.PHONY: install fmt lint type imports test check
 
 install:
 	uv sync
@@ -14,8 +14,10 @@ lint:
 type:
 	uv run pyright
 
+imports:
+	uv run lint-imports
 
 test:
 	uv run pytest
 
-check: lint type test
+check: lint type imports test

@@ -79,3 +79,94 @@ omit = [
 
 [tool.coverage.report]
 show_missing = true
+
+[tool.importlinter]
+root_package = "chatagent"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "domain is pure (project)"
+type = "forbidden"
+source_modules = ["chatagent.domain"]
+forbidden_modules = [
+    "chatagent.ports",
+    "chatagent.adapters",
+    "chatagent.intake",
+    "chatagent.workers",
+    "chatagent.actor",
+    "chatagent.outbox",
+    "chatagent.app",
+    "chatagent.cli",
+]
+
+[[tool.importlinter.contracts]]
+name = "domain is pure (libraries)"
+type = "forbidden"
+source_modules = ["chatagent.domain"]
+forbidden_modules = [
+    "asyncio",
+    "aiosqlite",
+    "httpx",
+    "anthropic",
+    "fastapi",
+    "structlog",
+]
+
+[[tool.importlinter.contracts]]
+name = "ports depend only on domain"
+type = "forbidden"
+source_modules = ["chatagent.ports"]
+forbidden_modules = [
+    "chatagent.adapters",
+    "chatagent.intake",
+    "chatagent.workers",
+    "chatagent.actor",
+    "chatagent.outbox",
+    "chatagent.app",
+    "chatagent.cli",
+]
+
+[[tool.importlinter.contracts]]
+name = "core never touches adapters"
+type = "forbidden"
+source_modules = [
+    "chatagent.intake",
+    "chatagent.workers",
+    "chatagent.actor",
+    "chatagent.outbox",
+]
+forbidden_modules = [
+    "chatagent.adapters",
+    "chatagent.app",
+    "chatagent.cli",
+]
+
+[[tool.importlinter.contracts]]
+name = "adapters stay at the edge"
+type = "forbidden"
+source_modules = ["chatagent.adapters"]
+forbidden_modules = [
+    "chatagent.intake",
+    "chatagent.workers",
+    "chatagent.actor",
+    "chatagent.outbox",
+    "chatagent.app",
+    "chatagent.cli",
+]
+
+[[tool.importlinter.contracts]]
+name = "everything else depends inward"
+type = "layers"
+layers = [
+    "chatagent.app | chatagent.cli",
+    "chatagent.actor",
+    "chatagent.intake | chatagent.workers | chatagent.outbox",
+    "chatagent.ports",
+    "chatagent.domain",
+]
+
+[[tool.importlinter.contracts]]
+name = "only the actor appends events"
+type = "forbidden"
+source_modules = ["chatagent.intake", "chatagent.workers"]
+forbidden_modules = ["chatagent.ports.event_store"]

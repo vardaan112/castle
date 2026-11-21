@@ -1,0 +1,148 @@
+# CLAUDE.md — conventions for Claude Code
+
+Castle is a Python 3.12 asyncio group-chat agent: a bot in a group chat answers many overlapping
+questions at once, keeps the answers clear and ordered, and handles edits and cancels mid-run. Models
+make judgments; code makes every decision that must be right. One `ChatActor` per chat is the only
+writer, every change is an appended event, current state is a fold over events, and everything
+nondeterministic (clock, ids, randomness, model calls, market data, gateway) is an injected port with
+a fake.
+
+**`SPEC.md` is the source of truth.** Read it before acting on any part prompt. Never edit `SPEC.md`
+unless explicitly told to. If the spec and this file disagree, the spec wins and this file is wrong.
+
+## Commands
+
+`make install` → `uv sync`. `make fmt` → `ruff format` then `ruff check --fix`. `make lint` →
+`ruff check` and `ruff format --check`. `make type` → `pyright` strict. `make imports` →
+`lint-imports`. `make test` → `pytest` with coverage. **`make check`** → lint + type + imports +
+test, the gate for every part.
+
+## The loop for every part
+
+1. **Prompt.** Read `SPEC.md` and this file first.
+2. **Plan.** State which files will be touched and which tests will be written, before writing code.
+3. **Build + test.** Tests alongside the code. Pure code gets table-driven tests; anything with
+   time gets a `FakeClock` test.
+4. **Sweep.** Three review subagents in parallel, each with fresh context and only the diff, the
+   named spec sections and this file: **spec checker** (every requirement met / missing / deviated,
+   with file:line), **test adversary** (behaviour no test would catch if it broke; adds a
+   failing-then-passing test), **conventions auditor** (the rules below, with file:line). From part
+   4.3 on add a fourth, **concurrency reviewer** (races, missing cancellation, unawaited tasks,
+   anything that could post twice). Every finding is fixed or explicitly declined with a reason.
+5. **Gate.** `make check` must pass.
+6. **Report.** Print the report in the exact format below.
+7. **Verify.** The report is checked, then the part is committed.
+
+## Report format
+
+```markdown
+## Part X.Y report
+- Files changed: (git diff --stat)
+- Tests: N passed, 0 failed, 0 skipped (list new test names)
+- Coverage on touched modules: (per-module %)
+- Gate: ruff ok | format ok | pyright 0 errors | import-linter ok
+- Sweep findings: (each finding -> fixed / declined + reason)
+- Spec deviations: (none, or what and why)
+- Simulation/scenario added: (name, or n/a)
+- Open questions for Krish:
+```
+
+Coverage bar: `domain/` and `outbox` 100% branch coverage; everything else 90% line coverage.
+Adapters that hit the network are excluded and tested by contract tests with fakes.
+
+This repo is **Sapling**, not git: there is no `.git`. The report format above is reproduced from
+the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; likewise `sl status` for
+`git status`.
+
+## Design conventions
+
+- `domain/` is pure: no I/O, no asyncio, no clock or random calls.
+- Never call `datetime.now()`, `uuid4()`, `random` or `asyncio.sleep` outside adapters.
+- Every state change is a new event type in `events.py`, plus a row in the state machine table, plus
+  a test.
+- Only `ChatActor` appends events or posts. Workers and intake return values.
+- Pydantic models are frozen (checked for every model in the package by `test_conventions.py`).
+  No dicts crossing module boundaries.
+- Every log line carries `chat_id`, `request_id`, `revision`.
+- New tool: add a Pydantic input model, register it in `tools.py`, add a fixture in
+  `market_fake.py`, add a cache TTL.
+- New platform: implement `ChatGateway` and pass the gateway contract tests in
+  `tests/unit/test_gateway_contract.py`.
+
+## Naming
+
+This repo follows **PEP 8 naming**, enforced by ruff's `N` rules with no ignores. It overrides any
+personal or global style rule: `snake_case` for functions, locals and parameters, `UPPER_SNAKE` for
+module constants, `CapWords` for classes.
+
+Everything else about style still holds: no comments (docstrings are not comments), one operation
+per line with every intermediate value named, a named result returned rather than an expression,
+beginner-level constructs only (no comprehensions, generator expressions, ternaries, lambdas, or
+chained builtins such as `any`/`all`/`zip`), and blank lines between logical blocks.
+
+## Banned calls outside `src/chatagent/adapters/`
+
+Enforced by `tests/unit/test_conventions.py`, which parses every file under `src/`, `tests/sim/`,
+`tests/scenarios/` and `tests/golden/` with `ast` and resolves aliased, `from`-style, star and
+rebound imports (`tests/unit/` is not scanned):
+
+- `datetime.now`, `datetime.utcnow`, `datetime.today`, `date.today`
+- `time.time`, `time.time_ns`, `time.monotonic`, `time.monotonic_ns`, `time.perf_counter`,
+  `time.perf_counter_ns`
+- `uuid.uuid1`, `uuid.uuid4`, `os.urandom`
+- any import of `random` or `secrets`, including `importlib.import_module("random")` and
+  `__import__("secrets")` when the module name is a literal
+- `asyncio.sleep`, `time.sleep`
+- `importlib.import_module` or `__import__` whose module name is not a string literal
+
+Take the time from the injected `Clock`, ids from the injected `IdGen`, randomness from the seeded
+generator the simulation owns.
+
+## `domain/` is stricter still
+
+`src/chatagent/domain/` additionally has **no `async def`, no `await`**, no `@types.coroutine`, no
+`open`/`print`/`input`, and imports none of `asyncio`, `aiosqlite`, `httpx`, `anthropic`, `fastapi`,
+`structlog`, `io`, `logging`, `os`, `pathlib`, `shutil`, `socket`, `sqlite3`, `subprocess`,
+`tempfile`. That is what "pure: no I/O" means here.
+
+The remaining indirection (`getattr` with a computed attribute, `eval`, `exec`, `sys.modules`,
+`operator.attrgetter`) defeats any `ast` scanner: it is a known limit, not a defended one. Do not
+reach for it to get around these rules.
+
+## Import layering
+
+`domain` imports nothing else from the project. `ports` imports only `domain`. Everything depends
+inward. Only `app` and `cli` wire adapters. Seven `lint-imports` contracts in `pyproject.toml`:
+
+| Contract | Rule |
+| --- | --- |
+| domain is pure (project) | `domain` imports no other `chatagent` subpackage |
+| domain is pure (libraries) | `domain` imports no asyncio, aiosqlite, httpx, anthropic, fastapi, structlog |
+| ports depend only on domain | `ports` imports no adapters, intake, workers, actor, outbox, app, cli |
+| core never touches adapters | `intake`, `workers`, `actor`, `outbox` import no adapters, app, cli |
+| adapters stay at the edge | `adapters` imports no intake, workers, actor, outbox, app, cli |
+| only the actor appends events | `intake`, `workers` import no `ports.event_store` |
+| everything else depends inward | layers `app \| cli` > `actor` > `intake \| workers \| outbox` > `ports` > `domain`; no outward or sibling imports |
+
+Every `chatagent` subpackage must be named by at least one contract, and contract a must forbid
+`domain` from importing every other one; `test_conventions.py` reads `pyproject.toml` and fails when
+a new subpackage escapes both. `tests/conftest.py` fails any run in which `test_smoke_imports.py` or
+`test_conventions.py` is renamed, ignored, skipped or fully deselected, unless the run is `-m live`
+or names its own paths.
+
+## Sweep scope
+
+- **Fix what an honest mistake would cause.** Deliberate evasion (`getattr` tricks, `eval`, `exec`,
+  `sys.modules`) is listed as a known limit; do not build defences for it.
+- **Keep tests proportional:** at most about 3 test cases per rule, unless the rule has real
+  branches.
+
+## Commits
+
+One conventional commit per spec part, shipped as granular stacked PRs with `sl pr submit`, written
+after the report is checked. Title
+`type(area): short description` — `type` is one of `feat`, `fix`, `migration`, `refactor`, `test`,
+`docs`, `chore`; `area` is short and lowercase; the description is a short lowercase phrase. Body is
+short bullets under exactly three headings: **Summary** (what changed), **Motivation** (why),
+**Tested** (how it was verified, said plainly if it could not be run). No trailers — never append
+`Co-Authored-By:` or `Claude-Session:` lines.
