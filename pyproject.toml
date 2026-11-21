@@ -1,0 +1,81 @@
+[project]
+name = "castle-chat-agent"
+version = "0.1.0"
+description = "Parallel group-chat agent that answers overlapping questions in a clear order."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pydantic>=2",
+    "pydantic-settings",
+    "anthropic",
+    "aiosqlite",
+    "fastapi",
+    "uvicorn[standard]",
+    "structlog",
+    "httpx",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "pytest-cov",
+    "hypothesis",
+    "ruff",
+    "pyright",
+    "import-linter",
+    "pre-commit",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/chatagent"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+extend-exclude = ["*.md"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF", "ASYNC", "PT", "N", "D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+
+[tool.pyright]
+include = ["src", "tests"]
+typeCheckingMode = "strict"
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-m 'not live' --cov=chatagent --cov-report=term-missing"
+markers = [
+    "live: calls a real network service; deselected by default, run it with -m live",
+    "slow: takes a long time to run",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["chatagent"]
+omit = [
+    "*/chatagent/adapters/market_massive.py",
+    "*/chatagent/adapters/model_anthropic.py",
+    "*/chatagent/adapters/store_redpanda.py",
+]
+
+[tool.coverage.report]
+show_missing = true
