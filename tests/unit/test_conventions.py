@@ -1,0 +1,1360 @@
+"""Enforces the repo conventions by parsing every source file with ast."""
+
+import ast
+import importlib
+import pathlib
+import pkgutil
+import tomllib
+from typing import Any, NamedTuple
+
+import pytest
+from pydantic import BaseModel
+
+import chatagent
+
+BANNED_CALLABLE_RULES = {
+    "datetime.datetime.now": "datetime.now outside adapters",
+    "datetime.datetime.utcnow": "datetime.utcnow outside adapters",
+    "datetime.datetime.today": "datetime.today outside adapters",
+    "datetime.date.today": "date.today outside adapters",
+    "time.time": "time.time outside adapters",
+    "time.time_ns": "time.time_ns outside adapters",
+    "time.monotonic": "time.monotonic outside adapters",
+    "time.monotonic_ns": "time.monotonic_ns outside adapters",
+    "time.perf_counter": "time.perf_counter outside adapters",
+    "time.perf_counter_ns": "time.perf_counter_ns outside adapters",
+    "uuid.uuid1": "uuid.uuid1 outside adapters",
+    "uuid.uuid4": "uuid.uuid4 outside adapters",
+    "os.urandom": "os.urandom outside adapters",
+    "asyncio.sleep": "asyncio.sleep outside adapters",
+    "time.sleep": "time.sleep outside adapters",
+}
+
+BANNED_IMPORT_ROOTS = ["random", "secrets"]
+
+DYNAMIC_IMPORT_NAMES = ["importlib.import_module", "__import__"]
+
+OPAQUE_DYNAMIC_IMPORT_RULE = "dynamic import whose module name is not a string literal"
+
+DOMAIN_BANNED_DECORATORS = {
+    "types.coroutine": "domain: no generator-based coroutine",
+    "asyncio.coroutine": "domain: no generator-based coroutine",
+}
+
+DOMAIN_BANNED_IMPORT_ROOTS = [
+    "asyncio",
+    "aiosqlite",
+    "httpx",
+    "anthropic",
+    "fastapi",
+    "structlog",
+    "io",
+    "logging",
+    "os",
+    "pathlib",
+    "shutil",
+    "socket",
+    "sqlite3",
+    "subprocess",
+    "tempfile",
+]
+
+DOMAIN_BANNED_BUILTIN_RULES = {
+    "open": "domain: no open",
+    "print": "domain: no print",
+    "input": "domain: no input",
+}
+
+PACKAGE_PATH_PREFIX = "chatagent/"
+
+ADAPTERS_PATH_PREFIX = "chatagent/adapters/"
+
+DOMAIN_PATH_PREFIX = "chatagent/domain/"
+
+
+class Violation(NamedTuple):
+    """One convention breach: the file it is in, the line it is on, and the rule it breaks."""
+
+    file: str
+    line: int
+    rule: str
+
+
+def path_is_in_package(relative_path: str) -> bool:
+    """Report whether a scanned path sits inside the chatagent package itself."""
+    file_is_package = relative_path.startswith(PACKAGE_PATH_PREFIX)
+
+    return file_is_package
+
+
+def path_is_in_adapters(relative_path: str) -> bool:
+    """Report whether a repo-relative source path sits under the adapters package."""
+    file_is_adapter = relative_path.startswith(ADAPTERS_PATH_PREFIX)
+
+    return file_is_adapter
+
+
+def path_is_in_domain(relative_path: str) -> bool:
+    """Report whether a repo-relative source path sits under the domain package."""
+    file_is_domain = relative_path.startswith(DOMAIN_PATH_PREFIX)
+
+    return file_is_domain
+
+
+def root_module_name(dotted_name: str) -> str:
+    """Return the first segment of a dotted module path."""
+    name_parts = dotted_name.split(".")
+
+    root_name = name_parts[0]
+
+    return root_name
+
+
+def build_star_import_bindings() -> dict[str, dict[str, str]]:
+    """Map each module holding a banned callable to the names a star import would bind."""
+    all_bindings: dict[str, dict[str, str]] = {}
+
+    for banned_name in BANNED_CALLABLE_RULES:
+        name_parts = banned_name.split(".")
+
+        module_name = name_parts[0]
+
+        bound_name = name_parts[1]
+
+        separator_and_name = "." + bound_name
+
+        bound_target = module_name + separator_and_name
+
+        module_bindings = all_bindings.get(module_name)
+
+        if module_bindings is None:
+            module_bindings = {}
+
+            all_bindings[module_name] = module_bindings
+
+        module_bindings[bound_name] = bound_target
+
+    return all_bindings
+
+
+STAR_IMPORT_BINDINGS = build_star_import_bindings()
+
+
+def collect_import_aliases(tree: ast.Module) -> dict[str, str]:
+    """Map every imported binding in a module to the dotted path it actually refers to."""
+    alias_table: dict[str, str] = {}
+
+    all_nodes = ast.walk(tree)
+
+    for node in all_nodes:
+        if isinstance(node, ast.Import):
+            for one_alias in node.names:
+                imported_name = one_alias.name
+
+                if one_alias.asname is None:
+                    root_name = root_module_name(imported_name)
+
+                    alias_table[root_name] = root_name
+                else:
+                    alias_table[one_alias.asname] = imported_name
+
+        if isinstance(node, ast.ImportFrom):
+            if node.level != 0:
+                continue
+
+            module_name = node.module
+
+            if module_name is None:
+                continue
+
+            for one_alias in node.names:
+                name_is_star = one_alias.name == "*"
+
+                if name_is_star:
+                    star_bindings = STAR_IMPORT_BINDINGS.get(module_name)
+
+                    if star_bindings is None:
+                        continue
+
+                    for bound_name in star_bindings:
+                        alias_table[bound_name] = star_bindings[bound_name]
+
+                    continue
+
+                separator_and_name = "." + one_alias.name
+
+                full_name = module_name + separator_and_name
+
+                if one_alias.asname is None:
+                    alias_table[one_alias.name] = full_name
+                else:
+                    alias_table[one_alias.asname] = full_name
+
+    return alias_table
+
+
+def collect_plain_assignments(tree: ast.Module) -> list[tuple[str, ast.expr]]:
+    """Return every assignment of one expression to one plain name in a module."""
+    found_pairs: list[tuple[str, ast.expr]] = []
+
+    all_nodes = ast.walk(tree)
+
+    for node in all_nodes:
+        if isinstance(node, ast.Assign):
+            target_count = len(node.targets)
+
+            if target_count != 1:
+                continue
+
+            one_target = node.targets[0]
+
+            if not isinstance(one_target, ast.Name):
+                continue
+
+            assign_pair = (one_target.id, node.value)
+
+            found_pairs.append(assign_pair)
+
+        if isinstance(node, ast.AnnAssign):
+            annotated_target = node.target
+
+            if not isinstance(annotated_target, ast.Name):
+                continue
+
+            annotated_value = node.value
+
+            if annotated_value is None:
+                continue
+
+            annotated_pair = (annotated_target.id, annotated_value)
+
+            found_pairs.append(annotated_pair)
+
+    return found_pairs
+
+
+def propagate_assignment_aliases(tree: ast.Module, alias_table: dict[str, str]) -> None:
+    """Follow plain rebindings so a banned module passed through a variable stays resolvable."""
+    assignment_pairs = collect_plain_assignments(tree)
+
+    pair_count = len(assignment_pairs)
+
+    pass_limit = pair_count + 1
+
+    pass_index = 0
+
+    while pass_index < pass_limit:
+        table_changed = False
+
+        for target_name, value_node in assignment_pairs:
+            value_chain = dotted_chain_for_node(value_node)
+
+            if value_chain is None:
+                continue
+
+            resolved_name = resolve_dotted_name(alias_table, value_chain)
+
+            if resolved_name is None:
+                continue
+
+            current_name = alias_table.get(target_name)
+
+            if current_name == resolved_name:
+                continue
+
+            alias_table[target_name] = resolved_name
+
+            table_changed = True
+
+        if not table_changed:
+            break
+
+        pass_index = pass_index + 1
+
+
+def collect_constant_strings(tree: ast.Module) -> dict[str, str]:
+    """Map every name assigned a plain string literal to that literal."""
+    constant_table: dict[str, str] = {}
+
+    assignment_pairs = collect_plain_assignments(tree)
+
+    for target_name, value_node in assignment_pairs:
+        if not isinstance(value_node, ast.Constant):
+            continue
+
+        literal_value = value_node.value
+
+        if not isinstance(literal_value, str):
+            continue
+
+        constant_table[target_name] = literal_value
+
+    return constant_table
+
+
+def dotted_chain_for_node(node: ast.expr) -> list[str] | None:
+    """Return the dotted name parts of a Name or Attribute expression, or None."""
+    if isinstance(node, ast.Name):
+        name_chain = [node.id]
+
+        return name_chain
+
+    if isinstance(node, ast.Attribute):
+        inner_chain = dotted_chain_for_node(node.value)
+
+        if inner_chain is None:
+            return None
+
+        attribute_chain = list(inner_chain)
+
+        attribute_chain.append(node.attr)
+
+        return attribute_chain
+
+    return None
+
+
+def resolve_dotted_name(alias_table: dict[str, str], chain: list[str]) -> str | None:
+    """Return the fully qualified name a dotted chain refers to, using the import bindings."""
+    chain_length = len(chain)
+
+    if chain_length == 0:
+        return None
+
+    first_part = chain[0]
+
+    if first_part not in alias_table:
+        return None
+
+    resolved_name = alias_table[first_part]
+
+    remaining_parts = chain[1:]
+
+    for one_part in remaining_parts:
+        separator_and_part = "." + one_part
+
+        resolved_name = resolved_name + separator_and_part
+
+    return resolved_name
+
+
+def collect_banned_callable_violations(
+    relative_path: str, tree: ast.Module, alias_table: dict[str, str]
+) -> list[Violation]:
+    """Return a violation for every reference to a banned clock, id or sleep callable."""
+    found_violations: list[Violation] = []
+
+    all_nodes = ast.walk(tree)
+
+    for node in all_nodes:
+        if not isinstance(node, (ast.Name, ast.Attribute)):
+            continue
+
+        chain = dotted_chain_for_node(node)
+
+        if chain is None:
+            continue
+
+        resolved_name = resolve_dotted_name(alias_table, chain)
+
+        if resolved_name is None:
+            continue
+
+        if resolved_name not in BANNED_CALLABLE_RULES:
+            continue
+
+        rule_text = BANNED_CALLABLE_RULES[resolved_name]
+
+        one_violation = Violation(relative_path, node.lineno, rule_text)
+
+        found_violations.append(one_violation)
+
+    return found_violations
+
+
+def collect_banned_import_violations(
+    relative_path: str, tree: ast.Module, banned_roots: list[str], rule_prefix: str
+) -> list[Violation]:
+    """Return a violation for every import whose root module is on the given banned list."""
+    found_violations: list[Violation] = []
+
+    all_nodes = ast.walk(tree)
+
+    for node in all_nodes:
+        if isinstance(node, ast.Import):
+            for one_alias in node.names:
+                root_name = root_module_name(one_alias.name)
+
+                if root_name in banned_roots:
+                    rule_text = rule_prefix + root_name
+
+                    one_violation = Violation(relative_path, node.lineno, rule_text)
+
+                    found_violations.append(one_violation)
+
+        if isinstance(node, ast.ImportFrom):
+            if node.level != 0:
+                continue
+
+            module_name = node.module
+
+            if module_name is None:
+                continue
+
+            root_name = root_module_name(module_name)
+
+            if root_name in banned_roots:
+                rule_text = rule_prefix + root_name
+
+                one_violation = Violation(relative_path, node.lineno, rule_text)
+
+                found_violations.append(one_violation)
+
+    return found_violations
+
+
+def dynamic_import_argument(
+    node: ast.Call, alias_table: dict[str, str], constant_table: dict[str, str]
+) -> str | None:
+    """Return the module a dynamic import call names, when the name is statically visible."""
+    function_chain = dotted_chain_for_node(node.func)
+
+    if function_chain is None:
+        return None
+
+    resolved_name = resolve_dotted_name(alias_table, function_chain)
+
+    if resolved_name is None:
+        chain_length = len(function_chain)
+
+        if chain_length != 1:
+            return None
+
+        resolved_name = function_chain[0]
+
+    if resolved_name not in DYNAMIC_IMPORT_NAMES:
+        return None
+
+    argument_count = len(node.args)
+
+    if argument_count == 0:
+        return None
+
+    first_argument = node.args[0]
+
+    if isinstance(first_argument, ast.Constant):
+        literal_value = first_argument.value
+
+        if isinstance(literal_value, str):
+            return literal_value
+
+        return None
+
+    if isinstance(first_argument, ast.Name):
+        argument_name = first_argument.id
+
+        known_literal = constant_table.get(argument_name)
+
+        return known_literal
+
+    return None
+
+
+def call_is_dynamic_import(node: ast.Call, alias_table: dict[str, str]) -> bool:
+    """Report whether a call is importlib.import_module or __import__."""
+    function_chain = dotted_chain_for_node(node.func)
+
+    if function_chain is None:
+        return False
+
+    resolved_name = resolve_dotted_name(alias_table, function_chain)
+
+    if resolved_name is None:
+        chain_length = len(function_chain)
+
+        if chain_length != 1:
+            return False
+
+        resolved_name = function_chain[0]
+
+    call_is_import = resolved_name in DYNAMIC_IMPORT_NAMES
+
+    return call_is_import
+
+
+def collect_opaque_dynamic_import_violations(
+    relative_path: str, tree: ast.Module, alias_table: dict[str, str]
+) -> list[Violation]:
+    """Return a violation for every dynamic import whose module name is not a string literal."""
+    found_violations: list[Violation] = []
+
+    all_nodes = ast.walk(tree)
+
+    for node in all_nodes:
+        if not isinstance(node, ast.Call):
+            continue
+
+        call_is_import = call_is_dynamic_import(node, alias_table)
+
+        if not call_is_import:
+            continue
+
+        argument_is_literal = False
+
+        argument_count = len(node.args)
+
+        if argument_count > 0:
+            first_argument = node.args[0]
+
+            if isinstance(first_argument, ast.Constant):
+                literal_value = first_argument.value
+
+                argument_is_literal = isinstance(literal_value, str)
+
+        if argument_is_literal:
+            continue
+
+        one_violation = Violation(relative_path, node.lineno, OPAQUE_DYNAMIC_IMPORT_RULE)
+
+        found_violations.append(one_violation)
+
+    return found_violations
+
+
+def collect_dynamic_import_violations(
+    relative_path: str,
+    tree: ast.Module,
+    alias_table: dict[str, str],
+    constant_table: dict[str, str],
+    banned_roots: list[str],
+    rule_prefix: str,
+) -> list[Violation]:
+    """Return a violation for every dynamic import that names a banned module."""
+    found_violations: list[Violation] = []
+
+    all_nodes = ast.walk(tree)
+
+    for node in all_nodes:
+        if not isinstance(node, ast.Call):
+            continue
+
+        imported_name = dynamic_import_argument(node, alias_table, constant_table)
+
+        if imported_name is None:
+            continue
+
+        root_name = root_module_name(imported_name)
+
+        if root_name not in banned_roots:
+            continue
+
+        rule_text = rule_prefix + root_name
+
+        one_violation = Violation(relative_path, node.lineno, rule_text)
+
+        found_violations.append(one_violation)
+
+    return found_violations
+
+
+def collect_domain_decorator_violations(
+    relative_path: str, tree: ast.Module, alias_table: dict[str, str]
+) -> list[Violation]:
+    """Return a violation for every decorator that turns a domain generator into a coroutine."""
+    found_violations: list[Violation] = []
+
+    all_nodes = ast.walk(tree)
+
+    for node in all_nodes:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+
+        for one_decorator in node.decorator_list:
+            decorator_chain = dotted_chain_for_node(one_decorator)
+
+            if decorator_chain is None:
+                continue
+
+            resolved_name = resolve_dotted_name(alias_table, decorator_chain)
+
+            if resolved_name is None:
+                continue
+
+            if resolved_name not in DOMAIN_BANNED_DECORATORS:
+                continue
+
+            rule_text = DOMAIN_BANNED_DECORATORS[resolved_name]
+
+            one_violation = Violation(relative_path, node.lineno, rule_text)
+
+            found_violations.append(one_violation)
+
+    return found_violations
+
+
+def collect_domain_builtin_violations(relative_path: str, tree: ast.Module) -> list[Violation]:
+    """Return a violation for every direct I/O builtin call inside the pure domain package."""
+    found_violations: list[Violation] = []
+
+    all_nodes = ast.walk(tree)
+
+    for node in all_nodes:
+        if not isinstance(node, ast.Call):
+            continue
+
+        called_expression = node.func
+
+        if not isinstance(called_expression, ast.Name):
+            continue
+
+        called_name = called_expression.id
+
+        if called_name not in DOMAIN_BANNED_BUILTIN_RULES:
+            continue
+
+        rule_text = DOMAIN_BANNED_BUILTIN_RULES[called_name]
+
+        one_violation = Violation(relative_path, node.lineno, rule_text)
+
+        found_violations.append(one_violation)
+
+    return found_violations
+
+
+def collect_domain_async_violations(relative_path: str, tree: ast.Module) -> list[Violation]:
+    """Return a violation for every async construct found inside the pure domain package."""
+    found_violations: list[Violation] = []
+
+    all_nodes = ast.walk(tree)
+
+    for node in all_nodes:
+        if isinstance(node, ast.AsyncFunctionDef):
+            one_violation = Violation(relative_path, node.lineno, "domain: no async def")
+
+            found_violations.append(one_violation)
+
+        if isinstance(node, ast.Await):
+            one_violation = Violation(relative_path, node.lineno, "domain: no await")
+
+            found_violations.append(one_violation)
+
+        if isinstance(node, (ast.AsyncFor, ast.AsyncWith)):
+            one_violation = Violation(relative_path, node.lineno, "domain: no async for or with")
+
+            found_violations.append(one_violation)
+
+    return found_violations
+
+
+def scan_source_text(relative_path: str, source_text: str) -> list[Violation]:
+    """Return every convention violation in one source file, given its repo-relative path."""
+    found_violations: list[Violation] = []
+
+    tree = ast.parse(source_text)
+
+    alias_table = collect_import_aliases(tree)
+
+    propagate_assignment_aliases(tree, alias_table)
+
+    constant_table = collect_constant_strings(tree)
+
+    file_is_adapter = path_is_in_adapters(relative_path)
+
+    if file_is_adapter:
+        return found_violations
+
+    callable_violations = collect_banned_callable_violations(relative_path, tree, alias_table)
+
+    found_violations.extend(callable_violations)
+
+    import_violations = collect_banned_import_violations(
+        relative_path, tree, BANNED_IMPORT_ROOTS, "banned import: "
+    )
+
+    found_violations.extend(import_violations)
+
+    dynamic_violations = collect_dynamic_import_violations(
+        relative_path, tree, alias_table, constant_table, BANNED_IMPORT_ROOTS, "banned import: "
+    )
+
+    found_violations.extend(dynamic_violations)
+
+    file_is_package = path_is_in_package(relative_path)
+
+    if file_is_package:
+        opaque_violations = collect_opaque_dynamic_import_violations(
+            relative_path, tree, alias_table
+        )
+
+        found_violations.extend(opaque_violations)
+
+    file_is_domain = path_is_in_domain(relative_path)
+
+    if file_is_domain:
+        async_violations = collect_domain_async_violations(relative_path, tree)
+
+        found_violations.extend(async_violations)
+
+        decorator_violations = collect_domain_decorator_violations(relative_path, tree, alias_table)
+
+        found_violations.extend(decorator_violations)
+
+        builtin_violations = collect_domain_builtin_violations(relative_path, tree)
+
+        found_violations.extend(builtin_violations)
+
+        domain_import_violations = collect_banned_import_violations(
+            relative_path, tree, DOMAIN_BANNED_IMPORT_ROOTS, "domain: banned import "
+        )
+
+        found_violations.extend(domain_import_violations)
+
+        domain_dynamic_violations = collect_dynamic_import_violations(
+            relative_path,
+            tree,
+            alias_table,
+            constant_table,
+            DOMAIN_BANNED_IMPORT_ROOTS,
+            "domain: banned import ",
+        )
+
+        found_violations.extend(domain_dynamic_violations)
+
+    return found_violations
+
+
+def scan_source_tree(tree_root: pathlib.Path) -> list[Violation]:
+    """Return every convention violation found in the .py files under a source tree root."""
+    found_violations: list[Violation] = []
+
+    found_paths = tree_root.rglob("*.py")
+
+    all_paths = sorted(found_paths)
+
+    for one_path in all_paths:
+        relative_path = one_path.relative_to(tree_root)
+
+        relative_parts = list(relative_path.parts)
+
+        if "__pycache__" in relative_parts:
+            continue
+
+        relative_text = relative_path.as_posix()
+
+        source_text = one_path.read_text(encoding="utf-8")
+
+        file_violations = scan_source_text(relative_text, source_text)
+
+        found_violations.extend(file_violations)
+
+    return found_violations
+
+
+def find_source_tree_root() -> pathlib.Path:
+    """Return the repository's src directory."""
+    this_file = pathlib.Path(__file__).resolve()
+
+    repo_root = this_file.parents[2]
+
+    source_root = repo_root / "src"
+
+    return source_root
+
+
+def collect_subpackage_names() -> list[str]:
+    """Return the name of every directory under chatagent that is itself a package."""
+    source_root = find_source_tree_root()
+
+    package_root = source_root / "chatagent"
+
+    found_paths = package_root.iterdir()
+
+    all_paths = sorted(found_paths)
+
+    collected_names: list[str] = []
+
+    for one_path in all_paths:
+        path_is_directory = one_path.is_dir()
+
+        if not path_is_directory:
+            continue
+
+        init_file = one_path / "__init__.py"
+
+        init_file_exists = init_file.exists()
+
+        if not init_file_exists:
+            continue
+
+        collected_names.append(one_path.name)
+
+    return collected_names
+
+
+def load_import_contracts() -> list[dict[str, Any]]:
+    """Return the import-linter contracts declared in pyproject.toml."""
+    source_root = find_source_tree_root()
+
+    repo_root = source_root.parent
+
+    config_path = repo_root / "pyproject.toml"
+
+    config_text = config_path.read_text(encoding="utf-8")
+
+    config_table = tomllib.loads(config_text)
+
+    linter_table = config_table["tool"]["importlinter"]
+
+    declared_contracts = linter_table["contracts"]
+
+    typed_contracts: list[dict[str, Any]] = list(declared_contracts)
+
+    return typed_contracts
+
+
+def find_contract_by_name(contracts: list[dict[str, Any]], wanted_name: str) -> dict[str, Any]:
+    """Return the one declared contract that carries the given name."""
+    found_contract: dict[str, Any] | None = None
+
+    for one_contract in contracts:
+        contract_name = one_contract["name"]
+
+        name_matches = contract_name == wanted_name
+
+        if name_matches:
+            found_contract = one_contract
+
+    failure_message = f"pyproject.toml declares no contract named {wanted_name!r}"
+
+    assert found_contract is not None, failure_message
+
+    return found_contract
+
+
+WORKER_PATH = "chatagent/workers/worker.py"
+
+ADAPTER_PATH = "chatagent/adapters/clock_real.py"
+
+DOMAIN_PATH = "chatagent/domain/ids.py"
+
+BANNED_SNIPPETS = [
+    "import datetime\n\nvalue = datetime.datetime.now()\n",
+    "from datetime import datetime\n\nvalue = datetime.now()\n",
+    "import datetime as dt\n\nvalue = dt.datetime.now()\n",
+    "from datetime import datetime as clock\n\nvalue = clock.utcnow()\n",
+    "import datetime\n\nvalue = datetime.datetime.utcnow()\n",
+    "from datetime import date\n\nvalue = date.today()\n",
+    "import datetime\n\nvalue = datetime.date.today()\n",
+    "import time\n\nvalue = time.time()\n",
+    "from time import monotonic\n\nvalue = monotonic()\n",
+    "import time as clock_module\n\nvalue = clock_module.monotonic()\n",
+    "import uuid\n\nvalue = uuid.uuid4()\n",
+    "from uuid import uuid1 as make_id\n\nvalue = make_id()\n",
+    "import uuid\n\nvalue = uuid.uuid1()\n",
+    "import datetime as d\n\ne = d\n\nvalue = e.datetime.now()\n",
+    "import datetime\n\na = datetime\nb = a\n\nvalue = b.datetime.utcnow()\n",
+    "from datetime import datetime as x\n\ny = x\n\nvalue = y.now()\n",
+    "import time as t\n\n\ndef read():\n    local = t\n    return local.time()\n",
+    "from datetime import *\n\nvalue = datetime.now()\n",
+    "from datetime import *\n\nvalue = date.today()\n",
+    "from time import *\n\nvalue = monotonic()\n",
+    "from uuid import *\n\nvalue = uuid4()\n",
+    "from asyncio import *\n\n\nasync def wait():\n    await sleep(1)\n",
+    "from random import *\n",
+    "import datetime\n\nvalue = datetime.datetime.today()\n",
+    "import time\n\nvalue = time.time_ns()\n",
+    "import time\n\nvalue = time.monotonic_ns()\n",
+    "import time\n\nvalue = time.perf_counter()\n",
+    "import time\n\nvalue = time.perf_counter_ns()\n",
+    "import os\n\nvalue = os.urandom(8)\n",
+    "import importlib\n\nmodule = importlib.import_module('random')\n",
+    "from importlib import import_module\n\nmodule = import_module('secrets')\n",
+    "module = __import__('secrets')\n",
+    "import importlib\n\nname = 'random'\n\nmodule = importlib.import_module(name)\n",
+    "import asyncio\n\n\nasync def wait():\n    await asyncio.sleep(1)\n",
+    "from asyncio import sleep\n\n\nasync def wait():\n    await sleep(1)\n",
+    "import time\n\n\ndef wait():\n    time.sleep(1)\n",
+    "from time import sleep\n\n\ndef wait():\n    sleep(1)\n",
+    "import random\n",
+    "import random as rng\n",
+    "from random import choice\n",
+    "import secrets\n",
+    "from secrets import token_hex\n",
+    "from datetime import datetime\n\nmaker = datetime.now\n",
+]
+
+ALLOWED_SNIPPETS = [
+    "def read(clock):\n    return clock.now()\n",
+    "class Holder:\n    def read(self):\n        return self.clock.now()\n",
+    "import datetime\n\nvalue = datetime.timedelta(seconds=1)\n",
+    "from datetime import datetime\n\nvalue = datetime(2026, 1, 1)\n",
+    "from datetime import timezone\n\nvalue = timezone.utc\n",
+    "import asyncio\n\n\nasync def wait(queue):\n    await queue.get()\n",
+    "def make(id_gen):\n    return id_gen.new_id()\n",
+    "import uuid\n\n\ndef parse(text):\n    return uuid.UUID(text)\n",
+    "import datetime\n\nalias = datetime\n\nvalue = alias.timedelta(seconds=1)\n",
+    "from datetime import datetime as x\n\ny = x\n\nvalue = y(2026, 1, 1)\n",
+    "from datetime import *\n\nvalue = timedelta(seconds=1)\n",
+    "import importlib\n\nmodule = importlib.import_module('json')\n",
+    "import time\n\nvalue = time.strftime('%Y')\n",
+    "import os\n\nvalue = os.environ.get('HOME')\n",
+]
+
+DOMAIN_BANNED_SNIPPETS = [
+    "async def read():\n    return 1\n",
+    "import asyncio\n",
+    "import aiosqlite\n",
+    "import httpx\n",
+    "import anthropic\n",
+    "import fastapi\n",
+    "import structlog\n",
+    "from httpx import AsyncClient\n",
+    "from asyncio import *\n",
+    "import types\n\n\n@types.coroutine\ndef go():\n    yield 1\n",
+    "from types import coroutine\n\n\n@coroutine\ndef go():\n    yield 1\n",
+    "import os\n",
+    "import pathlib\n",
+    "import logging\n",
+    "import socket\n",
+    "import subprocess\n",
+    "import sqlite3\n",
+    "import io\n",
+    "import shutil\n",
+    "import tempfile\n",
+    "from pathlib import Path\n",
+    "def read(path):\n    return open(path).read()\n",
+    "def show(value):\n    print(value)\n",
+]
+
+
+@pytest.mark.parametrize("source_text", BANNED_SNIPPETS)
+def test_banned_pattern_is_caught(source_text: str) -> None:
+    """Every banned clock, id, sleep or randomness pattern must produce a violation."""
+    found_violations = scan_source_text(WORKER_PATH, source_text)
+
+    violation_count = len(found_violations)
+
+    failure_message = f"no violation reported for banned snippet: {source_text!r}"
+
+    assert violation_count > 0, failure_message
+
+
+@pytest.mark.parametrize("source_text", ALLOWED_SNIPPETS)
+def test_allowed_pattern_is_not_caught(source_text: str) -> None:
+    """An injected clock, an id generator or a plain constructor must not be reported."""
+    found_violations = scan_source_text(WORKER_PATH, source_text)
+
+    failure_message = (
+        f"unexpected violation for allowed snippet: {source_text!r} -> {found_violations}"
+    )
+
+    assert found_violations == [], failure_message
+
+
+@pytest.mark.parametrize("source_text", BANNED_SNIPPETS)
+def test_adapters_are_ignored(source_text: str) -> None:
+    """The same banned patterns are allowed inside the adapters package."""
+    found_violations = scan_source_text(ADAPTER_PATH, source_text)
+
+    failure_message = f"adapters should be exempt but got: {found_violations}"
+
+    assert found_violations == [], failure_message
+
+
+@pytest.mark.parametrize("source_text", DOMAIN_BANNED_SNIPPETS)
+def test_domain_banned_pattern_is_caught(source_text: str) -> None:
+    """The domain package must reject async constructs and every I/O library import."""
+    found_violations = scan_source_text(DOMAIN_PATH, source_text)
+
+    violation_count = len(found_violations)
+
+    failure_message = f"no violation reported for domain snippet: {source_text!r}"
+
+    assert violation_count > 0, failure_message
+
+
+def test_await_inside_domain_is_caught() -> None:
+    """An await expression inside the domain package must be reported."""
+    source_text = "async def read(source):\n    return await source.get()\n"
+
+    found_violations = scan_source_text(DOMAIN_PATH, source_text)
+
+    reported_rules: list[str] = []
+
+    for one_violation in found_violations:
+        reported_rules.append(one_violation.rule)
+
+    assert "domain: no await" in reported_rules
+
+    assert "domain: no async def" in reported_rules
+
+
+def test_async_outside_domain_is_allowed() -> None:
+    """Async functions are fine outside the domain package."""
+    source_text = "async def read(source):\n    return await source.get()\n"
+
+    found_violations = scan_source_text(WORKER_PATH, source_text)
+
+    assert found_violations == []
+
+
+def test_domain_library_import_is_allowed_outside_domain() -> None:
+    """Importing structlog is fine outside the domain package."""
+    source_text = "import structlog\n"
+
+    found_violations = scan_source_text(WORKER_PATH, source_text)
+
+    assert found_violations == []
+
+
+def test_violation_carries_file_line_and_rule() -> None:
+    """A reported violation names the file, the line and the rule that was broken."""
+    source_text = "import uuid\n\nvalue = uuid.uuid4()\n"
+
+    found_violations = scan_source_text(WORKER_PATH, source_text)
+
+    violation_count = len(found_violations)
+
+    assert violation_count == 1
+
+    first_violation = found_violations[0]
+
+    assert first_violation.file == WORKER_PATH
+
+    assert first_violation.line == 3
+
+    assert first_violation.rule == "uuid.uuid4 outside adapters"
+
+
+def test_rebound_module_alias_is_caught() -> None:
+    """Passing a banned module through a plain variable must not hide the call."""
+    source_text = "import datetime as d\n\ne = d\n\nvalue = e.datetime.now()\n"
+
+    found_violations = scan_source_text(WORKER_PATH, source_text)
+
+    reported_rules: list[str] = []
+
+    for one_violation in found_violations:
+        reported_rules.append(one_violation.rule)
+
+    assert "datetime.now outside adapters" in reported_rules
+
+
+def test_star_import_binding_is_caught() -> None:
+    """A star import must still bind the banned names it brings into the module."""
+    source_text = "from datetime import *\n\nvalue = datetime.now()\n"
+
+    found_violations = scan_source_text(WORKER_PATH, source_text)
+
+    reported_rules: list[str] = []
+
+    for one_violation in found_violations:
+        reported_rules.append(one_violation.rule)
+
+    assert "datetime.now outside adapters" in reported_rules
+
+
+def test_dynamic_import_of_banned_module_is_caught() -> None:
+    """A literal importlib or __import__ call naming a banned module is an import."""
+    importlib_text = "import importlib\n\nmodule = importlib.import_module('random')\n"
+
+    importlib_violations = scan_source_text(WORKER_PATH, importlib_text)
+
+    importlib_rules: list[str] = []
+
+    for one_violation in importlib_violations:
+        importlib_rules.append(one_violation.rule)
+
+    assert "banned import: random" in importlib_rules
+
+    dunder_text = "module = __import__('secrets')\n"
+
+    dunder_violations = scan_source_text(WORKER_PATH, dunder_text)
+
+    dunder_rules: list[str] = []
+
+    for one_violation in dunder_violations:
+        dunder_rules.append(one_violation.rule)
+
+    assert "banned import: secrets" in dunder_rules
+
+
+def test_generator_based_coroutine_in_domain_is_caught() -> None:
+    """A types.coroutine decorator makes an awaitable without async def or await."""
+    source_text = "import types\n\n\n@types.coroutine\ndef go():\n    yield 1\n"
+
+    found_violations = scan_source_text(DOMAIN_PATH, source_text)
+
+    reported_rules: list[str] = []
+
+    for one_violation in found_violations:
+        reported_rules.append(one_violation.rule)
+
+    assert "domain: no generator-based coroutine" in reported_rules
+
+
+def test_domain_purity_contract_forbids_every_other_subpackage() -> None:
+    """Contract a must name every subpackage, so a new one cannot escape it."""
+    subpackage_names = collect_subpackage_names()
+
+    contracts = load_import_contracts()
+
+    purity_contract = find_contract_by_name(contracts, "domain is pure (project)")
+
+    forbidden_names = purity_contract["forbidden_modules"]
+
+    forbidden_set = set(forbidden_names)
+
+    missing_names: list[str] = []
+
+    for one_name in subpackage_names:
+        if one_name == "domain":
+            continue
+
+        dotted_name = "chatagent." + one_name
+
+        name_is_forbidden = dotted_name in forbidden_set
+
+        if not name_is_forbidden:
+            missing_names.append(dotted_name)
+
+    failure_message = (
+        f"these subpackages exist but contract 'domain is pure (project)' does not forbid "
+        f"domain from importing them: {missing_names}"
+    )
+
+    assert missing_names == [], failure_message
+
+
+def test_every_subpackage_is_named_by_an_import_contract() -> None:
+    """Every subpackage must appear in some contract, so none is left unconstrained."""
+    subpackage_names = collect_subpackage_names()
+
+    contracts = load_import_contracts()
+
+    mentioned_names: set[str] = set()
+
+    for one_contract in contracts:
+        source_names = one_contract.get("source_modules", [])
+
+        for one_source in source_names:
+            mentioned_names.add(one_source)
+
+        forbidden_names = one_contract.get("forbidden_modules", [])
+
+        for one_forbidden in forbidden_names:
+            mentioned_names.add(one_forbidden)
+
+    unconstrained_names: list[str] = []
+
+    for one_name in subpackage_names:
+        dotted_name = "chatagent." + one_name
+
+        name_was_mentioned = dotted_name in mentioned_names
+
+        if not name_was_mentioned:
+            unconstrained_names.append(dotted_name)
+
+    failure_message = (
+        f"these subpackages are named by no import contract, so nothing constrains what they "
+        f"import or who imports them: {unconstrained_names}"
+    )
+
+    assert unconstrained_names == [], failure_message
+
+
+def test_real_source_tree_has_no_violations() -> None:
+    """The committed source tree must be free of convention violations."""
+    source_root = find_source_tree_root()
+
+    found_violations = scan_source_tree(source_root)
+
+    failure_message = f"the src tree has convention violations: {found_violations}"
+
+    assert found_violations == [], failure_message
+
+
+class FrozenProbeModel(BaseModel, frozen=True):
+    """A frozen model, used to prove the frozen-model check accepts a correct model."""
+
+    value: int
+
+
+class LooseProbeModel(BaseModel):
+    """An unfrozen model, used to prove the frozen-model check rejects it."""
+
+    value: int
+
+
+def collect_model_classes() -> list[type[BaseModel]]:
+    """Return every Pydantic model class defined under the chatagent package."""
+    collected_models: list[type[BaseModel]] = []
+
+    search_paths = list(chatagent.__path__)
+
+    name_prefix = "chatagent."
+
+    walker = pkgutil.walk_packages(search_paths, name_prefix)
+
+    discovered_names = ["chatagent"]
+
+    for module_info in walker:
+        discovered_names.append(module_info.name)
+
+    for one_name in discovered_names:
+        one_module = importlib.import_module(one_name)
+
+        module_dictionary = vars(one_module)
+
+        for member_name in module_dictionary:
+            member_value = module_dictionary[member_name]
+
+            if not isinstance(member_value, type):
+                continue
+
+            if not issubclass(member_value, BaseModel):
+                continue
+
+            if member_value is BaseModel:
+                continue
+
+            defining_module = member_value.__module__
+
+            if not defining_module.startswith("chatagent"):
+                continue
+
+            if member_value in collected_models:
+                continue
+
+            collected_models.append(member_value)
+
+    return collected_models
+
+
+def collect_unfrozen_model_names(model_classes: list[type[BaseModel]]) -> list[str]:
+    """Return the qualified name of every given model class that is not declared frozen."""
+    unfrozen_names: list[str] = []
+
+    for one_model in model_classes:
+        model_config = one_model.model_config
+
+        frozen_flag = model_config.get("frozen")
+
+        if frozen_flag is True:
+            continue
+
+        separator_and_name = "." + one_model.__name__
+
+        qualified_name = one_model.__module__ + separator_and_name
+
+        unfrozen_names.append(qualified_name)
+
+    return unfrozen_names
+
+
+def test_frozen_model_check_rejects_an_unfrozen_model() -> None:
+    """The frozen-model check must name a model that is missing frozen=True."""
+    probe_models: list[type[BaseModel]] = [LooseProbeModel]
+
+    unfrozen_names = collect_unfrozen_model_names(probe_models)
+
+    name_count = len(unfrozen_names)
+
+    assert name_count == 1
+
+    reported_name = unfrozen_names[0]
+
+    assert reported_name.endswith("LooseProbeModel")
+
+
+def test_frozen_model_check_accepts_a_frozen_model() -> None:
+    """The frozen-model check must pass a model that declares frozen=True."""
+    probe_models: list[type[BaseModel]] = [FrozenProbeModel]
+
+    unfrozen_names = collect_unfrozen_model_names(probe_models)
+
+    assert unfrozen_names == []
+
+
+def test_every_pydantic_model_in_the_package_is_frozen() -> None:
+    """Every Pydantic model under chatagent must be frozen, as the conventions require."""
+    collected_models = collect_model_classes()
+
+    unfrozen_names = collect_unfrozen_model_names(collected_models)
+
+    failure_message = f"these Pydantic models are not frozen: {unfrozen_names}"
+
+    assert unfrozen_names == [], failure_message
+
+
+SCANNED_TEST_DIRECTORY_NAMES = ["sim", "scenarios", "golden"]
+
+
+def find_scanned_test_roots() -> list[pathlib.Path]:
+    """Return the test directories whose sources are scanned for banned calls."""
+    this_file = pathlib.Path(__file__).resolve()
+
+    repo_root = this_file.parents[2]
+
+    tests_root = repo_root / "tests"
+
+    scanned_roots: list[pathlib.Path] = []
+
+    for one_name in SCANNED_TEST_DIRECTORY_NAMES:
+        one_root = tests_root / one_name
+
+        scanned_roots.append(one_root)
+
+    return scanned_roots
+
+
+def test_opaque_dynamic_import_is_caught() -> None:
+    """A dynamic import whose module name is not a literal must be reported."""
+    computed_text = (
+        "import importlib\n\n\ndef load(name):\n    return importlib.import_module(name)\n"
+    )
+
+    computed_violations = scan_source_text(WORKER_PATH, computed_text)
+
+    computed_rules: list[str] = []
+
+    for one_violation in computed_violations:
+        computed_rules.append(one_violation.rule)
+
+    assert OPAQUE_DYNAMIC_IMPORT_RULE in computed_rules
+
+    dunder_text = "def load(name):\n    return __import__(name)\n"
+
+    dunder_violations = scan_source_text(WORKER_PATH, dunder_text)
+
+    dunder_rules: list[str] = []
+
+    for one_violation in dunder_violations:
+        dunder_rules.append(one_violation.rule)
+
+    assert OPAQUE_DYNAMIC_IMPORT_RULE in dunder_rules
+
+
+def test_literal_dynamic_import_is_allowed() -> None:
+    """A dynamic import naming an allowed module with a string literal must pass."""
+    literal_text = "import importlib\n\nmodule = importlib.import_module('json')\n"
+
+    literal_violations = scan_source_text(WORKER_PATH, literal_text)
+
+    assert literal_violations == []
+
+
+def test_scanned_test_directories_have_no_violations() -> None:
+    """The simulation, scenario and golden test trees must be free of banned calls."""
+    scanned_roots = find_scanned_test_roots()
+
+    found_violations: list[Violation] = []
+
+    for one_root in scanned_roots:
+        root_violations = scan_source_tree(one_root)
+
+        found_violations.extend(root_violations)
+
+    failure_message = f"the scanned test trees have convention violations: {found_violations}"
+
+    assert found_violations == [], failure_message

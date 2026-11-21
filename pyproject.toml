@@ -62,7 +62,7 @@ venv = ".venv"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
-addopts = "-m 'not live' --cov=chatagent --cov-report=term-missing"
+addopts = "-m 'not live' --strict-markers --cov=chatagent --cov-report=term-missing"
 markers = [
     "live: calls a real network service; deselected by default, run it with -m live",
     "slow: takes a long time to run",
