@@ -189,6 +189,7 @@ REQUIRED_MODULE_NAMES = [
     "chatagent.cli.simulate",
     "chatagent.domain",
     "chatagent.domain.chat_state",
+    "chatagent.domain.decisions",
     "chatagent.domain.events",
     "chatagent.domain.fields",
     "chatagent.domain.ids",

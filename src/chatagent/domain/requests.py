@@ -33,6 +33,7 @@ __all__ = [
     "RequestSpec",
     "RequestState",
     "Ticker",
+    "check_tickers_are_unique",
     "is_terminal",
 ]
 
@@ -47,6 +48,28 @@ TICKER_PATTERN = r"^[A-Z][A-Z0-9.\-]{0,9}$"
 CostClass = Literal["quick", "medium", "deep"]
 
 Ticker = Annotated[str, StringConstraints(pattern=TICKER_PATTERN)]
+
+
+def check_tickers_are_unique(tickers: tuple[str, ...]) -> None:
+    """Raise when a ticker tuple names the same ticker twice.
+
+    Shared by every model that carries tickers, so the rule cannot drift between them.
+
+    Args:
+        tickers: The tickers to check, in the order they were given.
+
+    Raises:
+        ValueError: If any ticker appears more than once.
+    """
+    seen_tickers: list[str] = []
+
+    for one_ticker in tickers:
+        if one_ticker in seen_tickers:
+            duplicate_message = f"tickers must not repeat, got {one_ticker} twice"
+
+            raise ValueError(duplicate_message)
+
+        seen_tickers.append(one_ticker)
 
 
 class RequestState(StrEnum):
@@ -100,15 +123,7 @@ class RequestSpec(BaseModel):
         Raises:
             ValueError: If tickers holds a duplicate.
         """
-        seen_tickers: list[str] = []
-
-        for one_ticker in self.tickers:
-            if one_ticker in seen_tickers:
-                duplicate_message = f"tickers must not repeat, got {one_ticker} twice"
-
-                raise ValueError(duplicate_message)
-
-            seen_tickers.append(one_ticker)
+        check_tickers_are_unique(self.tickers)
 
         return self
 
