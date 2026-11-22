@@ -36,6 +36,10 @@ DYNAMIC_IMPORT_NAMES = ["importlib.import_module", "__import__"]
 
 OPAQUE_DYNAMIC_IMPORT_RULE = "dynamic import whose module name is not a string literal"
 
+MODEL_COPY_UPDATE_RULE = (
+    "model_copy(update=...) does not re-validate the replaced fields, use domain.fields.evolve"
+)
+
 DOMAIN_BANNED_DECORATORS = {
     "types.coroutine": "domain: no generator-based coroutine",
     "asyncio.coroutine": "domain: no generator-based coroutine",
@@ -570,6 +574,44 @@ def collect_dynamic_import_violations(
     return found_violations
 
 
+def collect_model_copy_update_violations(relative_path: str, tree: ast.Module) -> list[Violation]:
+    """Return a violation for every model_copy call that replaces fields with an update keyword."""
+    found_violations: list[Violation] = []
+
+    all_nodes = ast.walk(tree)
+
+    for node in all_nodes:
+        if not isinstance(node, ast.Call):
+            continue
+
+        called_attribute = node.func
+
+        if not isinstance(called_attribute, ast.Attribute):
+            continue
+
+        attribute_is_model_copy = called_attribute.attr == "model_copy"
+
+        if not attribute_is_model_copy:
+            continue
+
+        call_has_update = False
+
+        for one_keyword in node.keywords:
+            keyword_is_update = one_keyword.arg == "update"
+
+            if keyword_is_update:
+                call_has_update = True
+
+        if not call_has_update:
+            continue
+
+        one_violation = Violation(relative_path, node.lineno, MODEL_COPY_UPDATE_RULE)
+
+        found_violations.append(one_violation)
+
+    return found_violations
+
+
 def collect_domain_decorator_violations(
     relative_path: str, tree: ast.Module, alias_table: dict[str, str]
 ) -> list[Violation]:
@@ -741,6 +783,13 @@ def scan_source_text(relative_path: str, source_text: str) -> list[Violation]:
 
     constant_table = collect_constant_strings(tree)
 
+    file_is_package = path_is_in_package(relative_path)
+
+    if file_is_package:
+        model_copy_violations = collect_model_copy_update_violations(relative_path, tree)
+
+        found_violations.extend(model_copy_violations)
+
     file_is_adapter = path_is_in_adapters(relative_path)
 
     if file_is_adapter:
@@ -761,8 +810,6 @@ def scan_source_text(relative_path: str, source_text: str) -> list[Violation]:
     )
 
     found_violations.extend(dynamic_violations)
-
-    file_is_package = path_is_in_package(relative_path)
 
     if file_is_package:
         opaque_violations = collect_opaque_dynamic_import_violations(
@@ -1550,6 +1597,46 @@ def test_literal_dynamic_import_is_allowed() -> None:
     literal_violations = scan_source_text(WORKER_PATH, literal_text)
 
     assert literal_violations == []
+
+
+def test_model_copy_update_is_caught() -> None:
+    """A model_copy that replaces fields must be reported, because the new values skip checks."""
+    update_text = (
+        "def bump(request, revision):\n"
+        "    return request.model_copy(update={'revision': revision})\n"
+    )
+
+    update_violations = scan_source_text(WORKER_PATH, update_text)
+
+    update_rules: list[str] = []
+
+    for one_violation in update_violations:
+        update_rules.append(one_violation.rule)
+
+    assert MODEL_COPY_UPDATE_RULE in update_rules
+
+
+def test_model_copy_update_is_caught_in_an_adapter() -> None:
+    """The ban reaches adapters too, which are exempt only from the clock and id rules."""
+    source_text = 'def refresh(model):\n    return model.model_copy(update={"a": 1})\n'
+
+    found_violations = scan_source_text(ADAPTER_PATH, source_text)
+
+    reported_rules: list[str] = []
+
+    for one_violation in found_violations:
+        reported_rules.append(one_violation.rule)
+
+    assert MODEL_COPY_UPDATE_RULE in reported_rules
+
+
+def test_bare_model_copy_is_allowed() -> None:
+    """A model_copy with no update keyword replaces nothing, so it cannot skip a validator."""
+    bare_text = "def clone(request):\n    return request.model_copy()\n"
+
+    bare_violations = scan_source_text(WORKER_PATH, bare_text)
+
+    assert bare_violations == []
 
 
 def test_scanned_test_directories_have_no_violations() -> None:

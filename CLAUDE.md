@@ -10,12 +10,21 @@ a fake.
 **`SPEC.md` is the source of truth.** Read it before acting on any part prompt. Never edit `SPEC.md`
 unless explicitly told to. If the spec and this file disagree, the spec wins and this file is wrong.
 
+**This file's own size cap is 200 lines.** Shorten the prose to stay under it, never a rule: a rule
+that no longer fits goes in full and something else gets tightened.
+
 ## Commands
 
-`make install` → `uv sync`. `make fmt` → `ruff format` then `ruff check --fix`. `make lint` →
-`ruff check` and `ruff format --check`. `make type` → `pyright` strict. `make imports` →
-`lint-imports`. `make test` → `pytest` with coverage. **`make check`** → lint + type + imports +
-test, the gate for every part. `make deep` → the suite under the deep Hypothesis profile.
+| Command | Does |
+| --- | --- |
+| `make install` | `uv sync` |
+| `make fmt` | `ruff format` then `ruff check --fix` |
+| `make lint` | `ruff check` and `ruff format --check` |
+| `make type` | `pyright` in strict mode |
+| `make imports` | `lint-imports`, the seven import contracts |
+| `make test` | `pytest` with branch coverage |
+| **`make check`** | lint + type + imports + test, the gate for every part |
+| `make deep` | the whole suite under the deep Hypothesis profile |
 
 Hypothesis profiles, chosen by `HYPOTHESIS_PROFILE`: `default` (derandomized, 200 examples) keeps
 `make check` reproducible; `deep` (randomized, 2000) is `make deep`. An unregistered name fails
@@ -34,8 +43,11 @@ loudly at conftest import rather than falling back.
    4.3 on add a fourth, **concurrency reviewer** (races, missing cancellation, unawaited tasks,
    anything that could post twice). Every finding is fixed or explicitly declined with a reason.
 5. **Gate.** `make check` must pass.
-6. **Report.** Print the report in the exact format below.
-7. **Verify.** The report is checked, then the part is committed.
+6. **Decisions.** Append this part's rows to `DECISIONS.md` (`date | part | decision | reason |
+   status`) **before** writing the report: one row for every spec deviation, every declined sweep
+   finding and every known limit, and a status change on any row this part supersedes.
+7. **Report.** Print the report in the exact format below.
+8. **Verify.** The report is checked, then the part is committed.
 
 ## Report format
 
@@ -60,16 +72,24 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 
 ## Design conventions
 
-- `domain/` is pure: no I/O, no asyncio, no clock or random calls. Never call `datetime.now()`,
-  `uuid4()`, `random` or `asyncio.sleep` outside adapters.
+- `domain/` is pure: no I/O, no asyncio, no clock or random calls.
+- Never call `datetime.now()`, `uuid4()`, `random` or `asyncio.sleep` outside adapters.
 - Every state change is a new event type in `events.py`, plus a state machine table row, plus a test.
-- Only `ChatActor` appends events or posts; workers and intake return values. Every log line
-  carries `chat_id`, `request_id`, `revision`.
+- Only `ChatActor` appends events or posts; workers and intake return values.
+- Every log line carries `chat_id`, `request_id`, `revision`.
 - Pydantic models are frozen and set `extra="forbid"`. Both are checked for every model in the
   package by `test_conventions.py`. No dicts crossing module boundaries.
-- `model_construct()` runs no validation and `model_copy(update=...)` does not re-validate the
-  fields it replaces. Neither is defended; build models through their constructors.
-- New tool: a Pydantic input model, registered in `tools.py`, a fixture in `market_fake.py`, a TTL.
+- `model_construct()` runs no validation at all: a known limit, not a defended path. Build models
+  through their constructors.
+- `model_copy(update=...)` does not re-validate the fields it replaces, so it is banned everywhere
+  under `src/chatagent/` by `test_conventions.py`, adapters included. Change a model with
+  `chatagent.domain.fields.evolve(model, **changes)`, which dumps it, overlays the changes and
+  re-validates, so every field alias and model validator runs again. A bare `model_copy()` replaces
+  nothing and stays allowed. It is an `ast` rule, so `model_copy(**changes)` with the update hidden
+  in a dict is evasion: a known limit rather than a defence.
+- A new tool means four things: a Pydantic input model for its arguments, registration of that
+  tool in `tools.py`, a deterministic fixture for it in `market_fake.py`, and a cache TTL chosen
+  for how fast that tool's data goes stale.
 - New platform: implement `ChatGateway` and pass the gateway contract tests in
   `tests/unit/test_gateway_contract.py`.
 
@@ -135,8 +155,10 @@ or names its own paths.
 
 ## Sweep scope
 
-- **Fix what an honest mistake would cause.** Deliberate evasion is a known limit, not a defence.
-- **Keep tests proportional:** at most about 3 cases per rule, unless it has real branches.
+- **Fix what an honest mistake would cause.** Deliberate evasion is a known limit, not a defence:
+  `getattr` tricks with a computed attribute, `eval`, `exec` and reaching through `sys.modules` all
+  slip past an `ast` scanner, and the answer is to write the limit down, not to chase it.
+- **Keep tests proportional:** at most about 3 cases per rule, unless the rule has real branches.
 
 ## Commits
 

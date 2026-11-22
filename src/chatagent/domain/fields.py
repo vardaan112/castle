@@ -6,15 +6,16 @@ constructors apply. Without them a model would accept an empty ``ChatId`` that t
 would have rejected. Fields that are not ids or timestamps, such as ``text`` and ``tickers``, carry
 their own constraints on the model instead.
 
-Two routes skip these aliases entirely and are known limits rather than defended paths:
-``model_construct()`` runs no validation at all, and ``model_copy(update=...)`` does not re-validate
-the fields it replaces.
+Two routes skip these aliases entirely. ``model_construct()`` runs no validation at all and is a
+known limit rather than a defended path. ``model_copy(update=...)`` does not re-validate the fields
+it replaces, so ``evolve`` below rebuilds the model through validation instead and
+``tests/unit/test_conventions.py`` rejects any ``model_copy(update=...)`` under ``src/chatagent``.
 """
 
 from datetime import datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
-from pydantic import AfterValidator
+from pydantic import AfterValidator, BaseModel
 
 from chatagent.domain.ids import (
     ArgsHash,
@@ -55,6 +56,7 @@ __all__ = [
     "UserIdField",
     "UtcDatetime",
     "WorkerIdField",
+    "evolve",
     "validated_utc_datetime",
 ]
 
@@ -111,3 +113,31 @@ SeqField = Annotated[Seq, AfterValidator(make_seq)]
 RevisionField = Annotated[Revision, AfterValidator(make_revision)]
 
 UtcDatetime = Annotated[datetime, AfterValidator(validated_utc_datetime)]
+
+
+def evolve[M: BaseModel](model: M, **changes: Any) -> M:
+    """Return a copy of a model with the given fields replaced, rebuilt through validation.
+
+    ``model_copy(update=...)`` writes the new values straight into the copy, so neither the field
+    aliases above nor any model validator ever sees them. This dumps the model, overlays the
+    changes and validates the result, so every validator runs again on the new value.
+
+    Args:
+        model: The model to rebuild.
+        **changes: The field values to overlay on the model's current fields.
+
+    Returns:
+        A new model of the same type, carrying the changes and fully validated.
+
+    Raises:
+        pydantic.ValidationError: If the model with the changes applied fails validation.
+    """
+    payload = model.model_dump()
+
+    payload.update(changes)
+
+    model_type = type(model)
+
+    evolved_model = model_type.model_validate(payload)
+
+    return evolved_model

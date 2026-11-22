@@ -1,4 +1,4 @@
-"""Tests for the Pydantic field aliases, especially the UTC datetime rule."""
+"""Tests for the Pydantic field aliases, the UTC datetime rule and the evolve helper."""
 
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
@@ -19,9 +19,19 @@ from chatagent.domain.fields import (
     UserIdField,
     UtcDatetime,
     WorkerIdField,
+    evolve,
     validated_utc_datetime,
 )
-from chatagent.domain.ids import make_chat_id
+from chatagent.domain.ids import (
+    make_chat_id,
+    make_message_id,
+    make_request_id,
+    make_revision,
+    make_seq,
+    make_user_id,
+)
+from chatagent.domain.messages import ChatMessage
+from chatagent.domain.requests import Request, RequestSpec, RequestState
 
 NON_UTC_OFFSET = timedelta(hours=5, minutes=30)
 
@@ -136,3 +146,111 @@ def test_field_alias_validates_through_its_own_constructor(
 
     with pytest.raises(ValidationError, match=expected_message):
         alias_adapter.validate_python(bad_value)
+
+
+def build_chat_message() -> ChatMessage:
+    """Return a valid ChatMessage the evolve tests can change one field of."""
+    built_message = ChatMessage(
+        message_id=make_message_id("msg-1"),
+        chat_id=make_chat_id("chat-1"),
+        sender=make_user_id("user-1"),
+        text="what is the price",
+        reply_to=None,
+        received_at=datetime(2026, 11, 21, 12, 0, tzinfo=UTC),
+        seq=make_seq(0),
+    )
+
+    return built_message
+
+
+def build_request() -> Request:
+    """Return a valid Request with a nested spec, a non-empty depends_on and two tickers."""
+    built_spec = RequestSpec(
+        question="what is the price",
+        tickers=("AAPL", "MSFT"),
+        as_of=datetime(2026, 11, 21, 12, 0, tzinfo=UTC),
+        cost_class="quick",
+    )
+
+    built_request = Request(
+        request_id=make_request_id("req-1"),
+        chat_id=make_chat_id("chat-1"),
+        requester=make_user_id("user-1"),
+        origin_message_id=make_message_id("msg-1"),
+        seq=make_seq(2),
+        revision=make_revision(3),
+        spec=built_spec,
+        state=RequestState.RUNNING,
+        depends_on=frozenset([make_request_id("req-0")]),
+        replaces=None,
+        posted_revision=None,
+    )
+
+    return built_request
+
+
+def test_evolve_applies_a_valid_change() -> None:
+    """A valid change comes back on a new model of the same concrete type."""
+    chat_message = build_chat_message()
+
+    evolved_message = evolve(chat_message, text="what is the close")
+
+    assert isinstance(evolved_message, ChatMessage)
+
+    assert evolved_message.text == "what is the close"
+
+    assert evolved_message.message_id == chat_message.message_id
+
+    assert chat_message.text == "what is the price"
+
+
+def test_evolve_rejects_a_change_model_copy_would_have_accepted() -> None:
+    """model_copy writes a blank id and an empty text straight in, and evolve refuses both."""
+    chat_message = build_chat_message()
+
+    bad_changes: dict[str, Any] = {"chat_id": "   ", "text": ""}
+
+    copied_message = chat_message.model_copy(update=bad_changes)
+
+    assert copied_message.chat_id == "   "
+
+    assert copied_message.text == ""
+
+    with pytest.raises(ValidationError):
+        evolve(chat_message, **bad_changes)
+
+
+def test_evolve_re_runs_model_level_validators() -> None:
+    """A change no field validator could catch is still rejected by the model validators."""
+    chat_message = build_chat_message()
+
+    self_reply_id = chat_message.message_id
+
+    copied_message = chat_message.model_copy(update={"reply_to": self_reply_id})
+
+    assert copied_message.reply_to == copied_message.message_id
+
+    with pytest.raises(ValidationError, match="reply_to must not equal message_id"):
+        evolve(chat_message, reply_to=self_reply_id)
+
+    request = build_request()
+
+    with pytest.raises(ValidationError, match="posted_revision must be None"):
+        evolve(request, posted_revision=make_revision(3))
+
+
+def test_evolve_with_no_changes_returns_an_equal_model() -> None:
+    """An unchanged evolve round-trips a nested spec, a frozenset and a tuple of tickers."""
+    request = build_request()
+
+    evolved_request = evolve(request)
+
+    assert evolved_request == request
+
+    assert evolved_request is not request
+
+    assert evolved_request.spec == request.spec
+
+    assert evolved_request.depends_on == request.depends_on
+
+    assert evolved_request.spec.tickers == request.spec.tickers
