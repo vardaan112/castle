@@ -25,3 +25,5 @@ htmlcov/
 *.sqlite-shm
 
 .DS_Store
+
+.reports/

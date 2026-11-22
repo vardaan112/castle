@@ -1,4 +1,4 @@
-.PHONY: install fmt lint type imports test check
+.PHONY: install fmt lint type imports test deep check
 
 install:
 	uv sync
@@ -19,5 +19,8 @@ imports:
 
 test:
 	uv run pytest
+
+deep:
+	HYPOTHESIS_PROFILE=deep uv run pytest
 
 check: lint type imports test

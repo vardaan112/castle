@@ -9,19 +9,23 @@ from hypothesis.strategies import SearchStrategy
 
 from chatagent.domain.ids import (
     MAX_ID_LENGTH,
+    ArgsHash,
     ChatId,
     EventId,
     MessageId,
     ModelCallId,
+    PostKey,
     RequestId,
     Revision,
     Seq,
     UserId,
     WorkerId,
+    make_args_hash,
     make_chat_id,
     make_event_id,
     make_message_id,
     make_model_call_id,
+    make_post_key,
     make_request_id,
     make_revision,
     make_seq,
@@ -60,6 +64,10 @@ EVENT_IDS: SearchStrategy[EventId] = USABLE_ID_TEXT.map(make_event_id)
 WORKER_IDS: SearchStrategy[WorkerId] = USABLE_ID_TEXT.map(make_worker_id)
 
 MODEL_CALL_IDS: SearchStrategy[ModelCallId] = USABLE_ID_TEXT.map(make_model_call_id)
+
+POST_KEYS: SearchStrategy[PostKey] = USABLE_ID_TEXT.map(make_post_key)
+
+ARGS_HASHES: SearchStrategy[ArgsHash] = USABLE_ID_TEXT.map(make_args_hash)
 
 RAW_SEQ_NUMBERS: SearchStrategy[int] = st.integers(min_value=0, max_value=MAX_COUNTER_VALUE)
 

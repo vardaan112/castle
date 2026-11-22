@@ -1,8 +1,28 @@
-"""Shared pytest fixtures and the guard that keeps the guardrail suites from being skipped."""
+"""Hypothesis profiles and the guard that keeps the guardrail suites from being skipped."""
 
+import os
 import pathlib
 
 import pytest
+from hypothesis import settings
+
+DEFAULT_PROFILE_NAME = "default"
+
+DEEP_PROFILE_NAME = "deep"
+
+PROFILE_ENVIRONMENT_VARIABLE = "HYPOTHESIS_PROFILE"
+
+DEFAULT_MAX_EXAMPLES = 200
+
+DEEP_MAX_EXAMPLES = 2000
+
+settings.register_profile(DEFAULT_PROFILE_NAME, derandomize=True, max_examples=DEFAULT_MAX_EXAMPLES)
+
+settings.register_profile(DEEP_PROFILE_NAME, derandomize=False, max_examples=DEEP_MAX_EXAMPLES)
+
+REQUESTED_PROFILE_NAME = os.environ.get(PROFILE_ENVIRONMENT_VARIABLE, DEFAULT_PROFILE_NAME)
+
+settings.load_profile(REQUESTED_PROFILE_NAME)
 
 SMOKE_TEST_FILE_NAME = "test_smoke_imports.py"
 

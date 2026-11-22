@@ -15,7 +15,11 @@ unless explicitly told to. If the spec and this file disagree, the spec wins and
 `make install` → `uv sync`. `make fmt` → `ruff format` then `ruff check --fix`. `make lint` →
 `ruff check` and `ruff format --check`. `make type` → `pyright` strict. `make imports` →
 `lint-imports`. `make test` → `pytest` with coverage. **`make check`** → lint + type + imports +
-test, the gate for every part.
+test, the gate for every part. `make deep` → the suite under the deep Hypothesis profile.
+
+Hypothesis profiles, chosen by `HYPOTHESIS_PROFILE`: `default` (derandomized, 200 examples) keeps
+`make check` reproducible; `deep` (randomized, 2000) is `make deep`. An unregistered name fails
+loudly at conftest import rather than falling back.
 
 ## The loop for every part
 
@@ -56,16 +60,16 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 
 ## Design conventions
 
-- `domain/` is pure: no I/O, no asyncio, no clock or random calls.
-- Never call `datetime.now()`, `uuid4()`, `random` or `asyncio.sleep` outside adapters.
-- Every state change is a new event type in `events.py`, plus a row in the state machine table, plus
-  a test.
-- Only `ChatActor` appends events or posts. Workers and intake return values.
-- Pydantic models are frozen (checked for every model in the package by `test_conventions.py`).
-  No dicts crossing module boundaries.
-- Every log line carries `chat_id`, `request_id`, `revision`.
-- New tool: add a Pydantic input model, register it in `tools.py`, add a fixture in
-  `market_fake.py`, add a cache TTL.
+- `domain/` is pure: no I/O, no asyncio, no clock or random calls. Never call `datetime.now()`,
+  `uuid4()`, `random` or `asyncio.sleep` outside adapters.
+- Every state change is a new event type in `events.py`, plus a state machine table row, plus a test.
+- Only `ChatActor` appends events or posts; workers and intake return values. Every log line
+  carries `chat_id`, `request_id`, `revision`.
+- Pydantic models are frozen and set `extra="forbid"`. Both are checked for every model in the
+  package by `test_conventions.py`. No dicts crossing module boundaries.
+- `model_construct()` runs no validation and `model_copy(update=...)` does not re-validate the
+  fields it replaces. Neither is defended; build models through their constructors.
+- New tool: a Pydantic input model, registered in `tools.py`, a fixture in `market_fake.py`, a TTL.
 - New platform: implement `ChatGateway` and pass the gateway contract tests in
   `tests/unit/test_gateway_contract.py`.
 
@@ -95,19 +99,18 @@ rebound imports (`tests/unit/` is not scanned):
 - `asyncio.sleep`, `time.sleep`
 - `importlib.import_module` or `__import__` whose module name is not a string literal
 
-Take the time from the injected `Clock`, ids from the injected `IdGen`, randomness from the seeded
-generator the simulation owns.
+Take the time from the injected `Clock`, ids from `IdGen`, randomness from the simulation's seeded
+generator.
 
 ## `domain/` is stricter still
 
-`src/chatagent/domain/` additionally has **no `async def`, no `await`**, no `@types.coroutine`, no
-`open`/`print`/`input`, and imports none of `asyncio`, `aiosqlite`, `httpx`, `anthropic`, `fastapi`,
-`structlog`, `io`, `logging`, `os`, `pathlib`, `shutil`, `socket`, `sqlite3`, `subprocess`,
-`tempfile`. That is what "pure: no I/O" means here.
-
-The remaining indirection (`getattr` with a computed attribute, `eval`, `exec`, `sys.modules`,
-`operator.attrgetter`) defeats any `ast` scanner: it is a known limit, not a defended one. Do not
-reach for it to get around these rules.
+`src/chatagent/domain/` additionally has **no `async def`, no `await`**, no `@types.coroutine` and
+no `open`/`print`/`input`. Its imports are an **allow-list**, not a deny-list: only `__future__`,
+`typing`, `enum`, `datetime`, `dataclasses`, `collections.abc`, `functools`, `re`, `pydantic` and
+`chatagent.domain.*` (a relative import may not leave the package). Anything else fails the
+conventions test, `math` and `json` included. Indirection (`getattr` with a computed attribute,
+`eval`, `exec`, `sys.modules`, `attrgetter`) defeats any `ast` scanner: a known limit, not a
+defended one.
 
 ## Import layering
 
@@ -124,18 +127,16 @@ inward. Only `app` and `cli` wire adapters. Seven `lint-imports` contracts in `p
 | only the actor appends events | `intake`, `workers` import no `ports.event_store` |
 | everything else depends inward | layers `app \| cli` > `actor` > `intake \| workers \| outbox` > `ports` > `domain`; no outward or sibling imports |
 
-Every `chatagent` subpackage must be named by at least one contract, and contract a must forbid
-`domain` from importing every other one; `test_conventions.py` reads `pyproject.toml` and fails when
+Every `chatagent` subpackage must be named by at least one contract, and the "domain is pure
+(project)" contract must forbid `domain` from importing every other one; `test_conventions.py` reads `pyproject.toml` and fails when
 a new subpackage escapes both. `tests/conftest.py` fails any run in which `test_smoke_imports.py` or
 `test_conventions.py` is renamed, ignored, skipped or fully deselected, unless the run is `-m live`
 or names its own paths.
 
 ## Sweep scope
 
-- **Fix what an honest mistake would cause.** Deliberate evasion (`getattr` tricks, `eval`, `exec`,
-  `sys.modules`) is listed as a known limit; do not build defences for it.
-- **Keep tests proportional:** at most about 3 test cases per rule, unless the rule has real
-  branches.
+- **Fix what an honest mistake would cause.** Deliberate evasion is a known limit, not a defence.
+- **Keep tests proportional:** at most about 3 cases per rule, unless it has real branches.
 
 ## Commits
 
