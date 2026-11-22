@@ -12,10 +12,12 @@ from chatagent.domain.ids import (
     FIRST_SEQ,
     MAX_ID_LENGTH,
     Revision,
+    make_args_hash,
     make_chat_id,
     make_event_id,
     make_message_id,
     make_model_call_id,
+    make_post_key,
     make_request_id,
     make_revision,
     make_seq,
@@ -25,10 +27,12 @@ from chatagent.domain.ids import (
     next_seq,
 )
 from tests.strategies import (
+    ARGS_HASHES,
     CHAT_IDS,
     EVENT_IDS,
     MESSAGE_IDS,
     MODEL_CALL_IDS,
+    POST_KEYS,
     REQUEST_IDS,
     REVISIONS,
     SEQS,
@@ -44,6 +48,8 @@ ID_CONSTRUCTORS: list[tuple[str, Callable[[str], str]]] = [
     ("EventId", make_event_id),
     ("WorkerId", make_worker_id),
     ("ModelCallId", make_model_call_id),
+    ("PostKey", make_post_key),
+    ("ArgsHash", make_args_hash),
 ]
 
 REJECTED_ID_TEXTS = [
@@ -60,6 +66,8 @@ ID_STRATEGY_TABLE: list[tuple[str, SearchStrategy[str], Callable[[str], str]]] =
     ("EVENT_IDS", EVENT_IDS, make_event_id),
     ("WORKER_IDS", WORKER_IDS, make_worker_id),
     ("MODEL_CALL_IDS", MODEL_CALL_IDS, make_model_call_id),
+    ("POST_KEYS", POST_KEYS, make_post_key),
+    ("ARGS_HASHES", ARGS_HASHES, make_args_hash),
 ]
 
 
@@ -110,7 +118,9 @@ def test_id_constructor_rejects_text_that_is_too_long() -> None:
     with pytest.raises(ValueError, match="ChatId must be at most 128 characters"):
         make_chat_id(too_long_text)
 
-    padded_too_long_text = "a" * MAX_ID_LENGTH + " "
+    longest_allowed_body = "a" * MAX_ID_LENGTH
+
+    padded_too_long_text = longest_allowed_body + " "
 
     with pytest.raises(ValueError, match="at most 128 characters, got 129"):
         make_chat_id(padded_too_long_text)

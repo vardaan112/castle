@@ -8,7 +8,7 @@ import tomllib
 from typing import Any, NamedTuple
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 import chatagent
 
@@ -66,6 +66,19 @@ DOMAIN_BANNED_BUILTIN_RULES = {
 }
 
 PACKAGE_PATH_PREFIX = "chatagent/"
+
+DOMAIN_ALLOWED_IMPORTS = [
+    "__future__",
+    "typing",
+    "enum",
+    "datetime",
+    "dataclasses",
+    "collections.abc",
+    "functools",
+    "re",
+    "pydantic",
+    "chatagent.domain",
+]
 
 ADAPTERS_PATH_PREFIX = "chatagent/adapters/"
 
@@ -621,6 +634,76 @@ def collect_domain_builtin_violations(relative_path: str, tree: ast.Module) -> l
     return found_violations
 
 
+def module_is_allowed_in_domain(module_path: str) -> bool:
+    """Report whether a dotted module path is on the domain allow-list."""
+    for one_allowed in DOMAIN_ALLOWED_IMPORTS:
+        if module_path == one_allowed:
+            return True
+
+        allowed_prefix = one_allowed + "."
+
+        if module_path.startswith(allowed_prefix):
+            return True
+
+    return False
+
+
+def collect_domain_allow_list_violations(relative_path: str, tree: ast.Module) -> list[Violation]:
+    """Return a violation for every domain import that is not on the allow-list."""
+    found_violations: list[Violation] = []
+
+    all_nodes = ast.walk(tree)
+
+    for node in all_nodes:
+        if isinstance(node, ast.Import):
+            for one_alias in node.names:
+                module_path = one_alias.name
+
+                module_is_allowed = module_is_allowed_in_domain(module_path)
+
+                if module_is_allowed:
+                    continue
+
+                rule_text = "domain: import not on the allow-list: " + module_path
+
+                one_violation = Violation(relative_path, node.lineno, rule_text)
+
+                found_violations.append(one_violation)
+
+        if isinstance(node, ast.ImportFrom):
+            if node.level > 1:
+                escape_text = "." * node.level
+
+                rule_text = "domain: relative import leaves the domain package: " + escape_text
+
+                one_violation = Violation(relative_path, node.lineno, rule_text)
+
+                found_violations.append(one_violation)
+
+                continue
+
+            if node.level == 1:
+                continue
+
+            module_path = node.module
+
+            if module_path is None:
+                continue
+
+            module_is_allowed = module_is_allowed_in_domain(module_path)
+
+            if module_is_allowed:
+                continue
+
+            rule_text = "domain: import not on the allow-list: " + module_path
+
+            one_violation = Violation(relative_path, node.lineno, rule_text)
+
+            found_violations.append(one_violation)
+
+    return found_violations
+
+
 def collect_domain_async_violations(relative_path: str, tree: ast.Module) -> list[Violation]:
     """Return a violation for every async construct found inside the pure domain package."""
     found_violations: list[Violation] = []
@@ -702,6 +785,10 @@ def scan_source_text(relative_path: str, source_text: str) -> list[Violation]:
         builtin_violations = collect_domain_builtin_violations(relative_path, tree)
 
         found_violations.extend(builtin_violations)
+
+        allow_list_violations = collect_domain_allow_list_violations(relative_path, tree)
+
+        found_violations.extend(allow_list_violations)
 
         domain_import_violations = collect_banned_import_violations(
             relative_path, tree, DOMAIN_BANNED_IMPORT_ROOTS, "domain: banned import "
@@ -998,6 +1085,63 @@ def test_async_outside_domain_is_allowed() -> None:
     assert found_violations == []
 
 
+def test_domain_import_outside_the_allow_list_is_caught() -> None:
+    """A stdlib module that is not on the domain allow-list must be reported."""
+    source_text = "import math\n"
+
+    found_violations = scan_source_text(DOMAIN_PATH, source_text)
+
+    reported_rules: list[str] = []
+
+    for one_violation in found_violations:
+        reported_rules.append(one_violation.rule)
+
+    assert "domain: import not on the allow-list: math" in reported_rules
+
+
+def test_domain_relative_import_that_leaves_the_package_is_caught() -> None:
+    """A relative import reaching out of domain must be reported by the scanner too."""
+    source_text = "from ..ports.clock import Clock\n"
+
+    found_violations = scan_source_text(DOMAIN_PATH, source_text)
+
+    reported_rules: list[str] = []
+
+    for one_violation in found_violations:
+        reported_rules.append(one_violation.rule)
+
+    assert "domain: relative import leaves the domain package: .." in reported_rules
+
+
+def test_domain_relative_import_inside_the_package_is_accepted() -> None:
+    """A relative import that stays inside domain is fine."""
+    source_text = "from .ids import ChatId\n"
+
+    found_violations = scan_source_text(DOMAIN_PATH, source_text)
+
+    assert found_violations == []
+
+
+def test_domain_imports_on_the_allow_list_are_accepted() -> None:
+    """The allow-listed modules and intra-domain imports must pass."""
+    source_text = (
+        "from __future__ import annotations\n"
+        "import datetime\n"
+        "import enum\n"
+        "import re\n"
+        "from collections.abc import Sequence\n"
+        "from dataclasses import dataclass\n"
+        "from functools import cached_property\n"
+        "from typing import Annotated\n"
+        "from pydantic import BaseModel\n"
+        "from chatagent.domain.ids import ChatId\n"
+    )
+
+    found_violations = scan_source_text(DOMAIN_PATH, source_text)
+
+    assert found_violations == []
+
+
 def test_domain_library_import_is_allowed_outside_domain() -> None:
     """Importing structlog is fine outside the domain package."""
     source_text = "import structlog\n"
@@ -1181,7 +1325,15 @@ class FrozenProbeModel(BaseModel, frozen=True):
 
 
 class LooseProbeModel(BaseModel):
-    """An unfrozen model, used to prove the frozen-model check rejects it."""
+    """An unfrozen, permissive model, used to prove both conventions checks reject it."""
+
+    value: int
+
+
+class StrictProbeModel(BaseModel):
+    """A model that forbids unknown fields, used to prove the extra-fields check accepts it."""
+
+    model_config = ConfigDict(extra="forbid")
 
     value: int
 
@@ -1274,6 +1426,62 @@ def test_frozen_model_check_accepts_a_frozen_model() -> None:
     unfrozen_names = collect_unfrozen_model_names(probe_models)
 
     assert unfrozen_names == []
+
+
+def collect_models_allowing_extra_fields(model_classes: list[type[BaseModel]]) -> list[str]:
+    """Return the qualified name of every given model that does not forbid unknown fields."""
+    permissive_names: list[str] = []
+
+    for one_model in model_classes:
+        model_config = one_model.model_config
+
+        extra_setting = model_config.get("extra")
+
+        if extra_setting == "forbid":
+            continue
+
+        separator_and_name = "." + one_model.__name__
+
+        qualified_name = one_model.__module__ + separator_and_name
+
+        permissive_names.append(qualified_name)
+
+    return permissive_names
+
+
+def test_extra_fields_check_rejects_a_permissive_model() -> None:
+    """The extra-fields check must name a model that does not forbid unknown fields."""
+    probe_models: list[type[BaseModel]] = [LooseProbeModel]
+
+    permissive_names = collect_models_allowing_extra_fields(probe_models)
+
+    name_count = len(permissive_names)
+
+    assert name_count == 1
+
+    reported_name = permissive_names[0]
+
+    assert reported_name.endswith("LooseProbeModel")
+
+
+def test_extra_fields_check_accepts_a_strict_model() -> None:
+    """The extra-fields check must pass a model that forbids unknown fields."""
+    probe_models: list[type[BaseModel]] = [StrictProbeModel]
+
+    permissive_names = collect_models_allowing_extra_fields(probe_models)
+
+    assert permissive_names == []
+
+
+def test_every_pydantic_model_in_the_package_forbids_extra_fields() -> None:
+    """Every Pydantic model under chatagent must forbid unknown fields."""
+    collected_models = collect_model_classes()
+
+    permissive_names = collect_models_allowing_extra_fields(collected_models)
+
+    failure_message = f"these Pydantic models do not forbid unknown fields: {permissive_names}"
+
+    assert permissive_names == [], failure_message
 
 
 def test_every_pydantic_model_in_the_package_is_frozen() -> None:

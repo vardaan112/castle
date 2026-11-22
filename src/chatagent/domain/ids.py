@@ -11,6 +11,36 @@ carry methods, so the successor of a counter is a module-level function rather t
 
 from typing import NewType
 
+__all__ = [
+    "FIRST_REVISION",
+    "FIRST_SEQ",
+    "MAX_ID_LENGTH",
+    "ArgsHash",
+    "ChatId",
+    "EventId",
+    "MessageId",
+    "ModelCallId",
+    "PostKey",
+    "RequestId",
+    "Revision",
+    "Seq",
+    "UserId",
+    "WorkerId",
+    "make_args_hash",
+    "make_chat_id",
+    "make_event_id",
+    "make_message_id",
+    "make_model_call_id",
+    "make_post_key",
+    "make_request_id",
+    "make_revision",
+    "make_seq",
+    "make_user_id",
+    "make_worker_id",
+    "next_revision",
+    "next_seq",
+]
+
 ChatId = NewType("ChatId", str)
 
 RequestId = NewType("RequestId", str)
@@ -25,13 +55,17 @@ WorkerId = NewType("WorkerId", str)
 
 ModelCallId = NewType("ModelCallId", str)
 
+PostKey = NewType("PostKey", str)
+
+ArgsHash = NewType("ArgsHash", str)
+
 Seq = NewType("Seq", int)
 
 Revision = NewType("Revision", int)
 
-FIRST_SEQ = Seq(0)
+FIRST_SEQ: Seq = Seq(0)
 
-FIRST_REVISION = Revision(1)
+FIRST_REVISION: Revision = Revision(1)
 
 MAX_ID_LENGTH = 128
 
@@ -129,6 +163,24 @@ def make_model_call_id(raw: str) -> ModelCallId:
     model_call_id = ModelCallId(validated_text)
 
     return model_call_id
+
+
+def make_post_key(raw: str) -> PostKey:
+    """Return a validated PostKey, or raise ValueError when the text is not a usable key."""
+    validated_text = _validated_id_text(raw, PostKey.__name__)
+
+    post_key = PostKey(validated_text)
+
+    return post_key
+
+
+def make_args_hash(raw: str) -> ArgsHash:
+    """Return a validated ArgsHash, or raise ValueError when the text is not a usable hash."""
+    validated_text = _validated_id_text(raw, ArgsHash.__name__)
+
+    args_hash = ArgsHash(validated_text)
+
+    return args_hash
 
 
 def make_seq(n: int) -> Seq:
