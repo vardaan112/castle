@@ -1,9 +1,12 @@
 """The error types the pure domain raises.
 
 Every error the domain raises inherits ``DomainError``, so a caller can catch the whole domain's
-failures in one place without also swallowing a bug in its own code. ``IllegalTransition`` is the
-only one so far: the state machine raises it for a move no rule allows, and the actor logs it and
-drops the event rather than letting the chat die.
+failures in one place without also swallowing a bug in its own code. There are two of them, one
+per layer of rules. ``IllegalTransition`` is a rejected move inside one request: the state machine
+raises it for a move no rule allows, and the actor logs it and drops the event rather than letting
+the chat die. ``StateError`` is a breach of what the chat's own log already says, such as a message
+arriving out of its stamped order or a post key used twice, which the projection raises while
+folding.
 
 A chat-level event handed to the state machine is deliberately not one of these errors. It is a
 caller mistake rather than a rejected move, so it raises ``ValueError`` instead, which keeps
@@ -16,6 +19,7 @@ from chatagent.domain.requests import RequestState
 __all__ = [
     "DomainError",
     "IllegalTransition",
+    "StateError",
 ]
 
 
@@ -75,3 +79,21 @@ class IllegalTransition(DomainError):
         message = _illegal_transition_message(self.state, self.event_type, self.reason)
 
         return message
+
+
+class StateError(DomainError):
+    """An event that contradicts what its chat's event log already says about the chat.
+
+    A rejected move inside one request is an ``IllegalTransition``. This is the other kind: the
+    chat as a whole cannot take the event. The projection raises it when the event belongs to
+    another chat, when a message arrives out of the order it was stamped with or repeats an id,
+    when an event names a request the chat never created, when a post key is intended or confirmed
+    twice or confirmed without being intended, when a user is asked a second clarifying question
+    while the first is still open or a question is closed that was never open, and when a
+    clarification's window runs backwards.
+
+    All but the last of those are impossible in a log the actor wrote, so one means a corrupted or
+    mis-routed log rather than a race. The exception is the backwards window: ``events.py`` does
+    not validate ``ClarificationAsked.expires_at`` against ``at``, so that event is one an actor
+    can write and the projection is the layer that refuses it.
+    """
