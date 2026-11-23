@@ -95,9 +95,10 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 
 ## Naming
 
-This repo follows **PEP 8 naming**, enforced by ruff's `N` rules with no ignores. It overrides any
-personal or global style rule: `snake_case` for functions, locals and parameters, `UPPER_SNAKE` for
-module constants, `CapWords` for classes.
+This repo follows **PEP 8 naming**, enforced by ruff's `N` rules, with exactly one per-file
+ignore: N818 on `domain/errors.py`, because the spec fixes the name `IllegalTransition` and a
+`# noqa` would be a comment. PEP 8 overrides any personal or global style rule: `snake_case` for
+functions, locals and parameters, `UPPER_SNAKE` for module constants, `CapWords` for classes.
 
 Everything else about style still holds: no comments (docstrings are not comments), one operation
 per line with every intermediate value named, a named result returned rather than an expression,

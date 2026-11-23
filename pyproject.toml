@@ -51,6 +51,7 @@ convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["D"]
+"src/chatagent/domain/errors.py" = ["N818"]
 
 [tool.pyright]
 include = ["src", "tests"]
