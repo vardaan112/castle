@@ -108,8 +108,9 @@ chained builtins such as `any`/`all`/`zip`), and blank lines between logical blo
 ## Banned calls outside `src/chatagent/adapters/`
 
 Enforced by `tests/unit/test_conventions.py`, which parses every file under `src/`, `tests/sim/`,
-`tests/scenarios/` and `tests/golden/` with `ast` and resolves aliased, `from`-style, star and
-rebound imports (`tests/unit/` is not scanned):
+`tests/scenarios/` and `tests/golden/`, plus `tests/histories.py` and `tests/strategies.py` because
+the simulation imports them, with `ast`, resolving aliased, `from`-style, star and rebound imports
+(`tests/unit/` is not scanned):
 
 - `datetime.now`, `datetime.utcnow`, `datetime.today`, `date.today`
 - `time.time`, `time.time_ns`, `time.monotonic`, `time.monotonic_ns`, `time.perf_counter`,
