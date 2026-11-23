@@ -1544,6 +1544,8 @@ def test_every_pydantic_model_in_the_package_is_frozen() -> None:
 
 SCANNED_TEST_DIRECTORY_NAMES = ["sim", "scenarios", "golden"]
 
+SCANNED_TEST_FILE_NAMES = ["histories.py", "strategies.py"]
+
 
 def find_scanned_test_roots() -> list[pathlib.Path]:
     """Return the test directories whose sources are scanned for banned calls."""
@@ -1561,6 +1563,28 @@ def find_scanned_test_roots() -> list[pathlib.Path]:
         scanned_roots.append(one_root)
 
     return scanned_roots
+
+
+def find_scanned_test_files() -> list[pathlib.Path]:
+    """Return the individual test modules whose sources are scanned for banned calls.
+
+    Returns:
+        The paths of the shared strategy modules that the simulation and later parts import.
+    """
+    this_file = pathlib.Path(__file__).resolve()
+
+    repo_root = this_file.parents[2]
+
+    tests_root = repo_root / "tests"
+
+    scanned_files: list[pathlib.Path] = []
+
+    for one_name in SCANNED_TEST_FILE_NAMES:
+        one_file = tests_root / one_name
+
+        scanned_files.append(one_file)
+
+    return scanned_files
 
 
 def test_opaque_dynamic_import_is_caught() -> None:
@@ -1651,5 +1675,27 @@ def test_scanned_test_directories_have_no_violations() -> None:
         found_violations.extend(root_violations)
 
     failure_message = f"the scanned test trees have convention violations: {found_violations}"
+
+    assert found_violations == [], failure_message
+
+
+def test_scanned_test_modules_have_no_violations() -> None:
+    """The shared strategy modules must be free of banned calls: the simulation imports them."""
+    scanned_files = find_scanned_test_files()
+
+    found_violations: list[Violation] = []
+
+    for one_file in scanned_files:
+        assert one_file.exists(), f"a scanned test module is missing: {one_file}"
+
+        source_text = one_file.read_text(encoding="utf-8")
+
+        relative_text = one_file.name
+
+        file_violations = scan_source_text(relative_text, source_text)
+
+        found_violations.extend(file_violations)
+
+    failure_message = f"the scanned test modules have convention violations: {found_violations}"
 
     assert found_violations == [], failure_message
