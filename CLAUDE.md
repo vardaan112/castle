@@ -10,9 +10,8 @@ a fake.
 **`SPEC.md` is the source of truth.** Read it before acting on any part prompt. Never edit `SPEC.md`
 unless explicitly told to. If the spec and this file disagree, the spec wins and this file is wrong.
 
-**One session per checkout.** Two Claude sessions shared this checkout once and each read the
-other's writes as its own subagent misbehaving; the test files were overwritten five times. A
-second session takes its own copy of the tree, or waits for the first to finish.
+**One session per checkout.** Two sessions shared this tree once, each read the other's writes as a
+misbehaving subagent, and test files were overwritten five times. A second session takes its own copy.
 
 **This file's own size cap is 200 lines.** Shorten the prose to stay under it, never a rule: a rule
 that no longer fits goes in full and something else gets tightened.
@@ -51,10 +50,16 @@ profile, so that number caps the deep run too.
    4.3 on add a fourth, **concurrency reviewer** (races, missing cancellation, unawaited tasks,
    anything that could post twice). Every finding is fixed or explicitly declined with a reason.
 5. **Gate.** `make check` must pass.
-6. **Decisions.** Append this part's rows to `DECISIONS.md` (`date | part | decision | reason |
-   status`) **before** writing the report: one row for every spec deviation, every declined sweep
-   finding and every known limit, and a status change on any row this part supersedes.
-7. **Report.** Print the report in the exact format below.
+6. **Decisions.** Append this part's rows **before** writing the report, and change the status of
+   any row this part supersedes. Two files, and which one a row goes in is not a style choice:
+   `DECISIONS.md` (`date | part | decision | reason | status`) takes **spec deviations and design
+   rulings**, plus a question nobody can answer yet, marked `NEEDS-REVIEW`. `KNOWN_LIMITS.md`
+   (`area | limit | why accepted | what would fix it`) takes **declined sweep findings and known
+   limits**. The fourth column is the point of the split: a limit nobody wrote an exit for is a
+   limit that becomes a defect later, discovered by whoever trips over it.
+7. **Report.** Print the report in the exact format below, and write it to `.reports/part-X.Y.md`.
+   **`.reports/` is gitignored and never committed**: a report is working notes, not a repo
+   artifact, and an explicit `sl add` overrides the ignore, which is how three once got tracked.
 8. **Verify.** The report is checked, then the part is committed.
 
 ## Report format
@@ -94,9 +99,8 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 - Every log line carries `chat_id`, `request_id`, `revision`.
 - Pydantic models are frozen and set `extra="forbid"`. Both are checked for every model in the
   package by `test_conventions.py`. No dicts crossing module boundaries.
-- `model_construct()` runs no validation at all: a known limit, not a defended path. Build models
-  through their constructors. A test may use it only to build a deliberately invalid input no
-  constructor would accept, and says which rule it is evading.
+- `model_construct()` runs no validation: build models through their constructors. A test may use
+  it only for a deliberately invalid input, and says which rule it evades.
 - Tests build every domain value and event through `tests/builders.py`, the one place that names
   a model's fields for a test of anything other than that model: a model's own unit test builds
   its own subject, because the validation a builder routes around is what that test is about.
