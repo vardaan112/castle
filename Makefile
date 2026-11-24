@@ -23,7 +23,7 @@ test:
 coverage:
 	uv run coverage report --include='*/chatagent/domain/*' --fail-under=100
 	uv run coverage report --include='*/chatagent/ports/*' --fail-under=100
-	uv run coverage report --include='*/adapters/clock_fake.py,*/adapters/clock_real.py,*/adapters/ids_fake.py,*/adapters/ids_real.py,*/adapters/store_memory.py' --fail-under=100
+	uv run coverage report --include='*/adapters/clock_fake.py,*/adapters/clock_real.py,*/adapters/ids_fake.py,*/adapters/ids_real.py,*/adapters/store_memory.py,*/adapters/gateway_memory.py,*/adapters/store_sqlite.py,*/adapters/_subscriptions.py,*/adapters/model_scripted.py,*/adapters/model_recorded.py' --fail-under=100
 	uv run coverage report --fail-under=90
 
 deep:
