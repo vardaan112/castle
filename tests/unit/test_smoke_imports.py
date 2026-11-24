@@ -180,6 +180,8 @@ REQUIRED_MODULE_NAMES = [
     "chatagent.adapters.model_anthropic",
     "chatagent.adapters.model_scripted",
     "chatagent.adapters.store_memory",
+    "chatagent.adapters._subscriptions",
+    "chatagent.adapters.model_recorded",
     "chatagent.adapters.store_redpanda",
     "chatagent.adapters.store_sqlite",
     "chatagent.app",

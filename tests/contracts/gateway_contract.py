@@ -836,6 +836,37 @@ async def test_a_post_quoting_a_message_the_gateway_never_saw_is_rejected(
     assert harness.records() == records_before
 
 
+async def test_a_reaction_to_a_message_the_gateway_never_saw_is_rejected(
+    harness: GatewayHarness,
+) -> None:
+    """An emoji on a message the platform does not know is permanent, and records nothing.
+
+    The post half of this is pinned above, and the two are one rule: a send naming a message the
+    platform never delivered is refused for good. Without this half a gateway could drop the check
+    on ``react`` alone and no test would notice, and part 6.5 would retry an ack that can never
+    land until its attempt budget ran out.
+    """
+    await establish_chat(harness, CHAT_ID)
+
+    records_before = harness.records()
+
+    one_reaction = make_reaction(
+        post_key=make_post_key("r-1:1:ack"),
+        chat_id=CHAT_ID,
+        message_id=UNKNOWN_MESSAGE_ID,
+        emoji=EYES_EMOJI,
+    )
+
+    with pytest.raises(RejectedSendError) as raised:
+        await harness.gateway.react(one_reaction)
+
+    rejection_reason = raised.value.reason
+
+    assert len(rejection_reason) > 0
+
+    assert harness.records() == records_before
+
+
 async def test_a_post_may_quote_a_message_the_gateway_delivered(harness: GatewayHarness) -> None:
     """Answering the question that was asked is the normal case, so it must be allowed."""
     seed = await establish_chat(harness, CHAT_ID)
@@ -1025,10 +1056,17 @@ async def test_a_hundred_concurrent_posts_over_fifty_keys_record_fifty_posts(
 
 
 @given(script=SCRIPTS)
-async def test_the_record_is_in_call_completion_order_with_distinct_ids(
+async def test_the_record_is_in_call_completion_order_with_rising_ids(
     gateway_harness_factory: HarnessFactory, script: list[str]
 ) -> None:
-    """However calls interleave, the record is in the order they finished, with no id reused.
+    """However calls interleave, the record is in the order they finished, with ids that rise.
+
+    Distinct is not enough, and this is the half the shared counter exists for. Ids that are all
+    different but out of platform order would mean the transcript and the ids disagree about which
+    message the platform took first, so a reader sorting by id would get a different conversation
+    from a reader reading the transcript. A gateway that mints an id before a suspension point and
+    appends its entry after one has exactly that defect while keeping every id distinct, so only
+    comparing neighbours catches it — and that shape passed all 2043 tests before this assertion.
 
     The expected order is built by the calls themselves as each one returns, so the property holds
     a gateway to completion order rather than to the order this test launched the calls in. A
@@ -1077,3 +1115,10 @@ async def test_the_record_is_in_call_completion_order_with_distinct_ids(
         distinct_assigned = set(assigned_ids)
 
         assert len(distinct_assigned) == len(assigned_ids)
+
+        for one_index in range(1, len(assigned_ids)):
+            previous_id = assigned_ids[one_index - 1]
+
+            this_id = assigned_ids[one_index]
+
+            assert this_id > previous_id

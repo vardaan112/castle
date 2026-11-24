@@ -23,12 +23,13 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import aiosqlite
 import pytest
 
-from chatagent.adapters.store_sqlite import SqliteEventStore
+from chatagent.adapters.store_sqlite import COMMIT_SQL, SqliteEventStore
 from chatagent.domain.events import Event, parse_event
 from chatagent.domain.fields import canonical_json
-from chatagent.domain.ids import ChatId
+from chatagent.domain.ids import ChatId, make_chat_id
 from chatagent.ports.event_store import (
     ConcurrencyError,
     DuplicateEventError,
@@ -55,6 +56,8 @@ DATABASE_FILE_NAME = "events.db"
 SCHEMA_VERSION_KEY = "schema_version"
 
 SUPPORTED_SCHEMA_VERSION = "1"
+
+LONG_PARK_SECONDS = 3600.0
 
 EXPECTED_EVENT_COLUMNS = [
     ("chat_id", "TEXT", 1),
@@ -306,6 +309,56 @@ def insert_event_row_outside(
         connection.close()
 
 
+def create_nocase_events_table(database_path: pathlib.Path) -> None:
+    """Create an ``events`` table whose ``chat_id`` is case insensitive, as a foreign writer may.
+
+    ``CREATE TABLE IF NOT EXISTS`` leaves a table that already exists alone, so a store opened on
+    this file reads it with this collation rather than the one the adapter declares. That is the
+    file the adapter's Python sort in ``chats`` exists for.
+
+    Args:
+        database_path: The file to create the table in, which must not hold one already.
+    """
+    connection = connect_outside(database_path)
+
+    statement = (
+        "CREATE TABLE events ("
+        "chat_id TEXT NOT NULL COLLATE NOCASE, "
+        "version INTEGER NOT NULL, "
+        "event_id TEXT NOT NULL UNIQUE, "
+        "type TEXT NOT NULL, "
+        "at TEXT NOT NULL, "
+        "payload_json TEXT NOT NULL, "
+        "PRIMARY KEY (chat_id, version))"
+    )
+
+    try:
+        connection.execute(statement)
+    finally:
+        connection.close()
+
+
+def chat_ids_in_file_order(database_path: pathlib.Path) -> list[str]:
+    """Return the distinct chat ids in the order the file's own collation sorts them.
+
+    Args:
+        database_path: The file to read.
+
+    Returns:
+        The chat ids, as ``ORDER BY chat_id`` inside the database returned them.
+    """
+    statement = "SELECT DISTINCT chat_id FROM events ORDER BY chat_id"
+
+    rows = query_outside(database_path, statement)
+
+    chat_ids: list[str] = []
+
+    for one_row in rows:
+        chat_ids.append(str(one_row[0]))
+
+    return chat_ids
+
+
 def take_write_lock(database_path: pathlib.Path) -> sqlite3.Connection:
     """Hold the file's write lock from outside the store, the way another writer would.
 
@@ -379,6 +432,28 @@ async def both_still_running(first_task: asyncio.Task[int], second_task: asyncio
     both_are_pending = first_is_pending and second_is_pending
 
     return both_are_pending
+
+
+async def still_running(append_task: asyncio.Task[int]) -> bool:
+    """Give one append time to reach the point where it blocks, and report that it did.
+
+    A test that cancels an append, or that edits the batch an append is holding, has to know the
+    append really is in flight: an append that has not started yet proves nothing about either.
+    Waiting with a timeout and finding it still pending is that proof.
+
+    Args:
+        append_task: The append to watch.
+
+    Returns:
+        Whether the append was still unfinished when the wait timed out.
+    """
+    watched = [append_task]
+
+    await asyncio.wait(watched, timeout=BLOCKED_PROBE_SECONDS)
+
+    is_pending = not append_task.done()
+
+    return is_pending
 
 
 async def settle_appends(
@@ -1024,3 +1099,284 @@ async def test_five_thousand_single_event_appends_stay_inside_a_loose_ceiling(
     assert reopened_version == BULK_APPEND_COUNT
 
     assert stored_versions(tail) == [BULK_APPEND_COUNT]
+
+
+async def test_a_cancellation_at_the_commit_leaves_the_store_usable(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A cancellation delivered at the COMMIT must not poison the store, and does not.
+
+    ``aiosqlite`` queues a statement on its worker thread before its only await, so a cancellation
+    at the COMMIT await lands *after* the commit has run. Two things follow, and this test pins
+    both. The store stays usable, because the rollback that follows tolerates there being no open
+    transaction to roll back — which is the arm of ``_roll_back_any_open_transaction`` that nothing
+    else reaches. And the batch **is** durable while the caller is told the append was cancelled,
+    so the fan-out never runs and no subscriber ever hears those events.
+
+    The second half is a known limit rather than a fixed defect: closing it means making the commit
+    and the publish one uncancellable step, and `KNOWN_LIMITS.md` carries the row. This test is
+    here so the behaviour cannot change silently in either direction.
+    """
+    database_path = tmp_path / "commit-cancel.db"
+
+    async with open_store_on(database_path) as store:
+        batch = build_events(CHAT_ID, 3, "cancelled-commit")
+
+        original_execute = aiosqlite.Connection.execute
+
+        reached_commit = asyncio.Event()
+
+        async def execute_and_park(
+            self: aiosqlite.Connection, sql: Any, parameters: Any = None
+        ) -> Any:
+            if parameters is None:
+                result = await original_execute(self, sql)
+            else:
+                result = await original_execute(self, sql, parameters)
+
+            if str(sql) == COMMIT_SQL:
+                reached_commit.set()
+
+                await asyncio.sleep(LONG_PARK_SECONDS)
+
+            return result
+
+        with pytest.MonkeyPatch.context() as patcher:
+            patcher.setattr(aiosqlite.Connection, "execute", execute_and_park)
+
+            appending = asyncio.create_task(store.append(CHAT_ID, batch, 0))
+
+            await reached_commit.wait()
+
+            appending.cancel()
+
+            with pytest.raises(asyncio.CancelledError):
+                await appending
+
+        committed_version = await store.version(CHAT_ID)
+
+        assert committed_version == 3
+
+        later_version = await store.append(CHAT_ID, build_events(CHAT_ID, 1, "after-cancel"), 3)
+
+        assert later_version == 4
+
+
+async def test_an_append_cancelled_before_it_commits_leaves_the_store_usable(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A cancelled append must roll its transaction back, or this store never appends again.
+
+    ``BEGIN IMMEDIATE`` runs on ``aiosqlite``'s worker thread, and cancelling the coroutine that
+    waits for it does not stop that thread: the transaction ends up open with nobody waiting on
+    it. One connection cannot hold two transactions, so an append that leaves its own open breaks
+    the store for good, and every later append dies on its own ``BEGIN`` with a raw
+    ``sqlite3.OperationalError`` instead of doing what the caller asked. What this test pins is
+    the pair: the file keeps exactly the rows it had, and the next append still works.
+    """
+    database_path = database_file(tmp_path)
+
+    seed_events = build_events(CHAT_ID, 2, "seed")
+
+    async with open_store_on(database_path) as store:
+        await store.append(CHAT_ID, seed_events, 0)
+
+        before = await store.read(CHAT_ID)
+
+        blocker = take_write_lock(database_path)
+
+        doomed_batch = build_events(CHAT_ID, 3, "doomed")
+
+        doomed_task = start_append(store, CHAT_ID, doomed_batch, 2)
+
+        was_blocked = await still_running(doomed_task)
+
+        doomed_task.cancel()
+
+        release_write_lock(blocker)
+
+        with pytest.raises(asyncio.CancelledError):
+            await doomed_task
+
+        assert was_blocked
+
+        after_cancel = await store.read(CHAT_ID)
+
+        assert canonical_texts(after_cancel) == canonical_texts(before)
+
+        unchanged_version = await store.version(CHAT_ID)
+
+        assert unchanged_version == 2
+
+        next_batch = [build_event("next-0", CHAT_ID, 20)]
+
+        new_version = await store.append(CHAT_ID, next_batch, 2)
+
+        assert new_version == 3
+
+    stored_rows = event_rows_of(database_path)
+
+    assert len(stored_rows) == 3
+
+    for one_row in stored_rows:
+        assert not str(one_row[2]).startswith("doomed-")
+
+    async with open_store_on(database_path) as reopened:
+        after_reopen = await reopened.read(CHAT_ID)
+
+    assert stored_event_ids(after_reopen) == ["seed-0", "seed-1", "next-0"]
+
+
+async def test_editing_the_batch_while_the_append_is_in_flight_changes_nothing(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The batch is copied before the first ``await``, so the caller's list stays the caller's.
+
+    This store reads the batch after several suspension points — the write lock, the version
+    query, every insert — so unlike the in-memory store it really can be handed a list that
+    changes underneath it. An outside writer holds the file's write lock, which parks the append
+    on its ``BEGIN`` with the copy already taken; a store that kept the caller's list instead
+    would write the event that was added during the wait.
+    """
+    database_path = database_file(tmp_path)
+
+    batch: list[Event] = [build_event("kept-0", CHAT_ID, 0)]
+
+    async with open_store_on(database_path) as store:
+        blocker = take_write_lock(database_path)
+
+        append_task = start_append(store, CHAT_ID, batch, 0)
+
+        was_blocked = await still_running(append_task)
+
+        sneaked_event = build_event("sneaked-0", CHAT_ID, 1)
+
+        batch.append(sneaked_event)
+
+        release_write_lock(blocker)
+
+        new_version = await append_task
+
+        assert was_blocked
+
+        assert new_version == 1
+
+        stored_events = await store.read(CHAT_ID)
+
+        assert stored_event_ids(stored_events) == ["kept-0"]
+
+    stored_rows = event_rows_of(database_path)
+
+    assert len(stored_rows) == 1
+
+    one_row = stored_rows[0]
+
+    assert str(one_row[2]) == "kept-0"
+
+
+async def test_the_at_column_holds_the_timestamp_an_operator_can_read(
+    tmp_path: pathlib.Path,
+) -> None:
+    """``at`` is the one column ``read`` never looks at, so only the file can pin what it holds.
+
+    Every event this adapter returns is rebuilt from ``payload_json``, which means a store that
+    wrote nonsense into ``at`` would pass every test about appends, reads and round trips while
+    the column an operator queries the table by said something else entirely. The point of the
+    column is that it agrees with the payload, so that is what is asserted: it parses, it is
+    aware, and it is the event's own timestamp.
+    """
+    database_path = database_file(tmp_path)
+
+    stamped_at = datetime(2026, 3, 1, 12, 30, 45, 123456, tzinfo=UTC)
+
+    one_event = build_event_stamped_at("at-0", CHAT_ID, stamped_at)
+
+    async with open_store_on(database_path) as store:
+        await store.append(CHAT_ID, [one_event], 0)
+
+    stored_rows = event_rows_of(database_path)
+
+    assert len(stored_rows) == 1
+
+    one_row = stored_rows[0]
+
+    at_text = str(one_row[4])
+
+    recovered_at = datetime.fromisoformat(at_text)
+
+    assert recovered_at.tzinfo is not None
+
+    assert recovered_at.utcoffset() == timedelta(0)
+
+    assert recovered_at == stamped_at
+
+    payload_text = str(one_row[5])
+
+    parsed_event = parse_event(payload_text)
+
+    assert recovered_at == parsed_event.at
+
+
+async def test_chats_is_sorted_in_python_whatever_collation_the_file_carries(
+    tmp_path: pathlib.Path,
+) -> None:
+    """``chats`` answers in code-point order, so two stores on one file cannot disagree on it.
+
+    SQLite's ``BINARY`` collation and Python's code-point order agree on every string either can
+    hold, so a file this adapter created cannot tell the two sorts apart and an ``ORDER BY``
+    would look correct. A file whose ``events.chat_id`` another writer declared ``COLLATE
+    NOCASE`` can tell them apart, and ``CREATE TABLE IF NOT EXISTS`` means the store opens that
+    table as it found it. The last assertion is what keeps this test honest: the database really
+    does sort these two ids the other way round.
+    """
+    database_path = database_file(tmp_path)
+
+    create_nocase_events_table(database_path)
+
+    upper_chat_id = make_chat_id("CHAT-b")
+
+    lower_chat_id = make_chat_id("chat-A")
+
+    async with open_store_on(database_path) as store:
+        upper_batch = [build_event("upper-0", upper_chat_id, 0)]
+
+        await store.append(upper_chat_id, upper_batch, 0)
+
+        lower_batch = [build_event("lower-0", lower_chat_id, 1)]
+
+        await store.append(lower_chat_id, lower_batch, 0)
+
+        listed_chats = await store.chats()
+
+    expected_chats = [upper_chat_id, lower_chat_id]
+
+    assert listed_chats == expected_chats
+
+    file_order = chat_ids_in_file_order(database_path)
+
+    assert file_order == [lower_chat_id, upper_chat_id]
+
+
+async def test_closing_the_store_twice_is_allowed(tmp_path: pathlib.Path) -> None:
+    """``aclose`` says a second close does nothing, and nothing else here would notice if it did.
+
+    A store is closed by its own ``aclose`` and by whatever context manager owns it, so the two
+    can both fire on one store. If the second close raised, that would surface as a failure in
+    whichever teardown ran last rather than as anything about the store.
+    """
+    database_path = database_file(tmp_path)
+
+    store = await SqliteEventStore.open(database_path)
+
+    batch = build_events(CHAT_ID, 1, "a")
+
+    await store.append(CHAT_ID, batch, 0)
+
+    await store.aclose()
+
+    await store.aclose()
+
+    async with open_store_on(database_path) as reopened:
+        after_reopen = await reopened.read(CHAT_ID)
+
+    assert stored_event_ids(after_reopen) == ["a-0"]

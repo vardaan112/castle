@@ -22,9 +22,11 @@ replay breaks. So the tests assert on its content, field by field, and assert it
 enough to read in a pytest failure rather than being two JSON blobs.
 """
 
+import asyncio
 import json
 import pathlib
 
+import pydantic
 import pytest
 from pydantic import JsonValue
 
@@ -53,12 +55,16 @@ from chatagent.ports.model import (
     RateLimitedError,
     ServerError,
     TextBlock,
+    ToolChoice,
+    ToolSpec,
     request_hash,
 )
 from tests.builders import (
     make_model_message,
     make_model_request,
     make_model_response,
+    make_named_tool_choice,
+    make_recorded_call,
     make_text_block,
     make_tool_spec,
 )
@@ -1127,3 +1133,552 @@ async def test_a_recording_saves_to_a_file_and_loads_back_the_same_calls(
     from_text_path = load_recorded_calls(str(text_target))
 
     assert from_text_path == tuple(calls)
+
+
+QUOTE_TOOL = make_tool_spec(
+    name="quote", description="one quote for one ticker", input_schema=None, strict=True
+)
+
+NAMED_QUOTE_CHOICE = make_named_tool_choice(tool="quote")
+
+OTHER_MODEL = "claude-haiku-four"
+
+MAX_SHOWN_VALUE_LENGTH = 120
+
+LONG_RECORDED_SYSTEM = "r" * 300
+
+LONG_WANTED_SYSTEM = "q" * 300
+
+THIS_FORMAT_VERSION_TEXT = '"format_version":1'
+
+LATER_FORMAT_VERSION_TEXT = '"format_version":2'
+
+UNRECORDED_FAILURE_CLASSES = [ValueError, asyncio.CancelledError]
+
+
+class FutureProviderError(ModelError):
+    """A provider failure from outside the port's closed taxonomy, as a later build might add."""
+
+
+class GatedClient:
+    """A client whose first call cannot finish until its second call has, with no clock at all."""
+
+    def __init__(self, responses: tuple[ModelResponse, ...]) -> None:
+        """Hold one response per call and the gate the first call waits on.
+
+        Args:
+            responses: One response per call, in the order the calls start.
+        """
+        self._responses = responses
+
+        self._started_count = 0
+
+        self._second_call_finished = asyncio.Event()
+
+    async def create(self, request: ModelRequest) -> ModelResponse:
+        """Answer one call, making the first one wait until a later one has finished.
+
+        Args:
+            request: The call to answer.
+
+        Returns:
+            The response for this call's place in the start order.
+        """
+        call_index = self._started_count
+
+        self._started_count = self._started_count + 1
+
+        if call_index == 0:
+            await self._second_call_finished.wait()
+
+            first_response = self._responses[0]
+
+            return first_response
+
+        self._second_call_finished.set()
+
+        later_response = self._responses[call_index]
+
+        return later_response
+
+
+def record_of(request: ModelRequest, answer: str, call_id: str) -> RecordedCall:
+    """Return one recorded successful call, built through the builder rather than by recording.
+
+    The tests below need two or three recordings whose requests they chose field by field, which
+    is what a builder is for; the recording model has its own tests above.
+
+    Args:
+        request: The request the call was made with.
+        answer: The text the recorded response carries.
+        call_id: The record's own model call id, which a miss message names.
+
+    Returns:
+        The record.
+    """
+    recorded_call = make_recorded_call(
+        format_version=EXPECTED_FORMAT_VERSION,
+        model_call_id=call_id,
+        request_hash=request_hash(request),
+        request=request,
+        outcome=response_saying(answer),
+    )
+
+    return recorded_call
+
+
+def request_with_settings(
+    *, tools: tuple[ToolSpec, ...], tool_choice: ToolChoice, temperature: float
+) -> ModelRequest:
+    """Return the standard request with the three settings no other test on this page varies.
+
+    Args:
+        tools: The tools offered to the model.
+        tool_choice: Whether and which tool the model must call.
+        temperature: The sampling temperature.
+
+    Returns:
+        The request, identical in every other field.
+    """
+    question_block = make_text_block(text="what is NVDA doing?")
+
+    question_message = make_model_message(role="user", content=(question_block,))
+
+    built = make_model_request(
+        purpose=BASE_PURPOSE,
+        model=BASE_MODEL,
+        system=BASE_SYSTEM,
+        messages=(question_message,),
+        tools=tools,
+        tool_choice=tool_choice,
+        max_tokens=BASE_MAX_TOKENS,
+        temperature=temperature,
+    )
+
+    return built
+
+
+def detailed_request(
+    *, purpose: str, model_name: str, question: str, system: str, max_tokens: int
+) -> ModelRequest:
+    """Return a one-message request with every field a closeness test varies.
+
+    Args:
+        purpose: Which caller the request is for.
+        model_name: The model the request names.
+        question: The one user message's text.
+        system: The system prompt.
+        max_tokens: The token budget.
+
+    Returns:
+        The request.
+    """
+    question_block = make_text_block(text=question)
+
+    question_message = make_model_message(role="user", content=(question_block,))
+
+    built = make_model_request(
+        purpose=purpose,
+        model=model_name,
+        system=system,
+        messages=(question_message,),
+        tools=(),
+        tool_choice="auto",
+        max_tokens=max_tokens,
+        temperature=0.0,
+    )
+
+    return built
+
+
+async def test_a_miss_names_the_three_settings_nothing_else_makes_differ() -> None:
+    """Every field of a request is in the miss diff, including the last three.
+
+    The diff names the *first* differing field, and that claim holds only while the diff compares
+    every field the hash is taken from. A field left out of the comparison is not a diff with a
+    gap in it: a miss that differed only in that field reports the *first* field instead, with two
+    identical values, which reads as a diff that explains nothing. Only a test that misses on the
+    field can catch that, and these three are the fields no other test here makes differ.
+    """
+    cases = [
+        (
+            request_with_settings(tools=(), tool_choice="auto", temperature=0.0),
+            request_with_settings(tools=(QUOTE_TOOL,), tool_choice="auto", temperature=0.0),
+            "tool count: recorded '0', requested '1'",
+        ),
+        (
+            request_with_settings(tools=(), tool_choice="auto", temperature=0.0),
+            request_with_settings(tools=(), tool_choice=NAMED_QUOTE_CHOICE, temperature=0.0),
+            "tool_choice: recorded 'auto'",
+        ),
+        (
+            request_with_settings(tools=(), tool_choice="auto", temperature=0.0),
+            request_with_settings(tools=(), tool_choice="auto", temperature=0.5),
+            "temperature: recorded '0.0', requested '0.5'",
+        ),
+    ]
+
+    for one_case in cases:
+        recorded_request = one_case[0]
+
+        wanted_request = one_case[1]
+
+        expected_fragment = one_case[2]
+
+        one_record = record_of(recorded_request, "the recorded answer", "mc_only")
+
+        replayed = RecordedModel([one_record])
+
+        with pytest.raises(RecordingMissError) as raised:
+            await replayed.create(wanted_request)
+
+        assert expected_fragment in str(raised.value), expected_fragment
+
+
+async def test_the_closest_recording_is_the_one_that_agrees_on_the_most_fields() -> None:
+    """With more than one recording, the diff is against the nearest, and names which it was.
+
+    A miss against one recording cannot tell one closeness rule from another, because any rule at
+    all picks the only candidate. These two are built so that counting every field that agrees and
+    counting only the fields that agree *before* the first difference choose differently: the near
+    recording differs in the very first field and in nothing else, the far one agrees on that
+    field and differs in four others. A replay that stopped counting at the first difference, or
+    that picked the worst match, would explain the miss against a recording that has almost
+    nothing to do with it.
+    """
+    wanted_request = detailed_request(
+        purpose="intake",
+        model_name=BASE_MODEL,
+        question="gold",
+        system=BASE_SYSTEM,
+        max_tokens=BASE_MAX_TOKENS,
+    )
+
+    near_request = detailed_request(
+        purpose="worker",
+        model_name=BASE_MODEL,
+        question="gold",
+        system=BASE_SYSTEM,
+        max_tokens=BASE_MAX_TOKENS,
+    )
+
+    far_request = detailed_request(
+        purpose="intake",
+        model_name=OTHER_MODEL,
+        question="bonds",
+        system="answer in three lines",
+        max_tokens=256,
+    )
+
+    near_record = record_of(near_request, "the near answer", "mc_near")
+
+    far_record = record_of(far_request, "the far answer", "mc_far")
+
+    replayed = RecordedModel([near_record, far_record])
+
+    with pytest.raises(RecordingMissError) as raised:
+        await replayed.create(wanted_request)
+
+    message = str(raised.value)
+
+    assert "mc_near" in message
+
+    assert "purpose: recorded 'worker', requested 'intake'" in message
+
+    assert OTHER_MODEL not in message
+
+
+async def test_a_tie_for_the_closest_recording_goes_to_the_earlier_one() -> None:
+    """Two recordings equally close are not a coin toss: the one recorded first is reported.
+
+    The tie-break is the difference between a miss message that reads the same on every run and
+    one that depends on an index. Both of these recordings differ from the wanted request in
+    exactly one field, so only the order they were recorded in can choose between them.
+    """
+    wanted_request = detailed_request(
+        purpose=BASE_PURPOSE,
+        model_name=BASE_MODEL,
+        question="gold",
+        system=BASE_SYSTEM,
+        max_tokens=BASE_MAX_TOKENS,
+    )
+
+    first_request = detailed_request(
+        purpose="intake",
+        model_name=BASE_MODEL,
+        question="gold",
+        system=BASE_SYSTEM,
+        max_tokens=BASE_MAX_TOKENS,
+    )
+
+    second_request = detailed_request(
+        purpose=BASE_PURPOSE,
+        model_name=OTHER_MODEL,
+        question="gold",
+        system=BASE_SYSTEM,
+        max_tokens=BASE_MAX_TOKENS,
+    )
+
+    first_record = record_of(first_request, "the first answer", "mc_first")
+
+    second_record = record_of(second_request, "the second answer", "mc_second")
+
+    replayed = RecordedModel([first_record, second_record])
+
+    with pytest.raises(RecordingMissError) as raised:
+        await replayed.create(wanted_request)
+
+    message = str(raised.value)
+
+    assert "mc_first" in message
+
+    assert "purpose: recorded 'intake', requested 'worker'" in message
+
+    assert OTHER_MODEL not in message
+
+
+async def test_a_miss_cuts_both_long_values_short_and_says_which_side_is_which() -> None:
+    """A long field is cut on both sides of the diff, and each side keeps its own label.
+
+    ``test_a_miss_is_short_enough_to_read_in_a_pytest_failure`` misses on a short field, so the cut
+    is never exercised there and a diff that printed a whole four-thousand-character system prompt
+    would pass it. This misses on a long one, which is what a real replay breaks on. It also pins
+    which of the two values is the recorded one: a diff that labelled them the other way round
+    would send a developer to change the side that was already right.
+    """
+    recorded_request = detailed_request(
+        purpose=BASE_PURPOSE,
+        model_name=BASE_MODEL,
+        question="gold",
+        system=LONG_RECORDED_SYSTEM,
+        max_tokens=BASE_MAX_TOKENS,
+    )
+
+    wanted_request = detailed_request(
+        purpose=BASE_PURPOSE,
+        model_name=BASE_MODEL,
+        question="gold",
+        system=LONG_WANTED_SYSTEM,
+        max_tokens=BASE_MAX_TOKENS,
+    )
+
+    one_record = record_of(recorded_request, "the recorded answer", "mc_only")
+
+    replayed = RecordedModel([one_record])
+
+    with pytest.raises(RecordingMissError) as raised:
+        await replayed.create(wanted_request)
+
+    message = str(raised.value)
+
+    shown_recorded = LONG_RECORDED_SYSTEM[:MAX_SHOWN_VALUE_LENGTH]
+
+    shown_wanted = LONG_WANTED_SYSTEM[:MAX_SHOWN_VALUE_LENGTH]
+
+    expected_fragment = f"system: recorded {shown_recorded!r}, requested {shown_wanted!r}"
+
+    assert expected_fragment in message
+
+    assert len(message) <= MAX_MISS_MESSAGE_LENGTH
+
+
+async def test_a_miss_names_the_purpose_before_a_differing_system_prompt() -> None:
+    """Purpose is read first, so a system prompt that also differs stays out of the message.
+
+    ``test_a_miss_names_the_purpose_before_the_message_when_both_differ`` pins this for a message.
+    A system prompt is the other field long enough to bury the answer, and it sits after purpose
+    and model in the order for the same reason.
+    """
+    recorded_request = detailed_request(
+        purpose="worker",
+        model_name=BASE_MODEL,
+        question="gold",
+        system="answer in one line",
+        max_tokens=BASE_MAX_TOKENS,
+    )
+
+    wanted_request = detailed_request(
+        purpose="intake",
+        model_name=BASE_MODEL,
+        question="gold",
+        system="answer in three lines",
+        max_tokens=BASE_MAX_TOKENS,
+    )
+
+    one_record = record_of(recorded_request, "the recorded answer", "mc_only")
+
+    replayed = RecordedModel([one_record])
+
+    with pytest.raises(RecordingMissError) as raised:
+        await replayed.create(wanted_request)
+
+    message = str(raised.value)
+
+    assert "purpose: recorded 'worker', requested 'intake'" in message
+
+    assert "one line" not in message
+
+    assert "three lines" not in message
+
+
+async def test_a_replay_keys_on_the_request_and_not_on_the_stored_hash() -> None:
+    """The stored hash is a grep handle, not the key, so a wrong one cannot misdirect a replay.
+
+    ``RecordedCall.request_hash`` is written down so a developer can find a call in a JSONL file
+    by the hash a miss printed. Nothing recomputes it on load, so a file whose hashes were edited
+    by hand, or written by a build whose rendering has since moved, would miss on every call if
+    the index were keyed by that field. It is keyed by the hash of the request it holds instead.
+    """
+    recorded_request = plain_request("what is NVDA doing?")
+
+    wanted_response = response_saying("the recorded answer")
+
+    mislabelled_call = make_recorded_call(
+        format_version=EXPECTED_FORMAT_VERSION,
+        model_call_id="mc_mislabelled",
+        request_hash="0" * 64,
+        request=recorded_request,
+        outcome=wanted_response,
+    )
+
+    replayed = RecordedModel([mislabelled_call])
+
+    served = await replayed.create(plain_request("what is NVDA doing?"))
+
+    assert served == wanted_response
+
+
+async def test_a_recording_written_by_a_later_format_is_refused_rather_than_read() -> None:
+    """``format_version`` is load-bearing, and rejection is the whole of what it does today.
+
+    The field is there so a recording written by a later build can be rejected or migrated.
+    Nothing migrates yet, so the ``Literal[1]`` that refuses an unknown version is its entire
+    behaviour: widened to a plain ``int``, a file written by a format that moved a response's
+    shape would load and replay as though this build had recorded it. When a migration does
+    arrive, this is the test to change, with a reason.
+    """
+    one_record = record_of(plain_request("what is NVDA doing?"), "the recorded answer", "mc_only")
+
+    this_version_text = dump_recorded_calls([one_record])
+
+    later_version_text = this_version_text.replace(
+        THIS_FORMAT_VERSION_TEXT, LATER_FORMAT_VERSION_TEXT
+    )
+
+    assert later_version_text != this_version_text
+
+    with pytest.raises(pydantic.ValidationError):
+        parse_recorded_calls(later_version_text)
+
+
+async def test_a_blank_line_in_a_recording_is_refused_rather_than_skipped() -> None:
+    """A recording with a hole in it is a truncated or badly merged file, and it has to be loud.
+
+    Every line is parsed, blank ones included. Skipping them would read a file that lost a line to
+    a bad merge as a complete recording one call short, and the replay would then miss on a call
+    that *was* recorded, reporting the one failure a recording exists to rule out as its opposite.
+    """
+    first_record = record_of(plain_request("first question"), "first", "mc_first")
+
+    second_record = record_of(plain_request("second question"), "second", "mc_second")
+
+    whole_text = dump_recorded_calls([first_record, second_record])
+
+    assert len(parse_recorded_calls(whole_text)) == 2
+
+    holed_text = whole_text.replace("\n", "\n\n", 1)
+
+    with pytest.raises(pydantic.ValidationError):
+        parse_recorded_calls(holed_text)
+
+
+@pytest.mark.parametrize("failure_class", UNRECORDED_FAILURE_CLASSES)
+async def test_a_failure_that_is_not_a_model_error_propagates_unrecorded(
+    failure_class: type[BaseException],
+) -> None:
+    """Only a provider failure belongs in a transcript, and a cancellation is not one.
+
+    ``create`` records a ``ModelError`` and re-raises it. Anything else is not this module's to
+    describe: a cancellation is the system taking the call away, and a ``ValueError`` out of a
+    broken adapter is a bug, and a replay should reproduce neither. Widened to ``BaseException``,
+    the recorder would look the class up in the port's closed taxonomy, fail to find it, and
+    replace the cancellation with a ``KeyError``, which is how a cancel stops being a cancel.
+    """
+
+    def raise_the_failure(request: ModelRequest) -> ModelResponse:
+        failure = failure_class("not a provider failure")
+
+        raise failure
+
+    steps: tuple[ScriptStep, ...] = (raise_the_failure,)
+
+    scripted = ScriptedModel(steps)
+
+    sink: list[RecordedCall] = []
+
+    recorder = recorder_over(scripted, sink)
+
+    with pytest.raises(failure_class):
+        await recorder.create(plain_request("does this fail?"))
+
+    assert len(sink) == 0
+
+
+async def test_a_model_error_outside_the_taxonomy_stops_the_recording_loudly() -> None:
+    """A failure class the port does not name must not be written down as something else.
+
+    The taxonomy is closed because part 6.5's retry rules read the class, so flattening an unknown
+    subclass into the base ``ModelError`` would record a failure that replays as a different retry
+    decision from the one the provider forced. The lookup raises instead, naming the class it
+    could not place, with the original failure still on the raised error's context.
+    """
+    future_error = FutureProviderError("from a provider this build predates")
+
+    steps: tuple[ScriptStep, ...] = (future_error,)
+
+    scripted = ScriptedModel(steps)
+
+    sink: list[RecordedCall] = []
+
+    recorder = recorder_over(scripted, sink)
+
+    with pytest.raises(KeyError) as raised:
+        await recorder.create(plain_request("does this fail?"))
+
+    assert "FutureProviderError" in str(raised.value)
+
+    assert len(sink) == 0
+
+
+async def test_concurrent_recordings_keep_their_ids_in_the_order_the_calls_started() -> None:
+    """The sink holds completion order and the ids hold start order, so one recovers the other.
+
+    ``RecordingModel`` awaits the inner client, so under concurrency the call that finishes first
+    is appended first and a transcript read straight off the sink is in completion order. The id is
+    minted *before* the call for exactly that reason: sorting by it recovers the order the calls
+    were made in. Minted after the call instead, both orders would be completion order and the
+    order the calls were started in would be gone for good.
+    """
+    slow_response = response_saying("the slow answer")
+
+    quick_response = response_saying("the quick answer")
+
+    gated = GatedClient((slow_response, quick_response))
+
+    sink: list[RecordedCall] = []
+
+    recorder = recorder_over(gated, sink)
+
+    slow_request = plain_request("the slow question")
+
+    quick_request = plain_request("the quick question")
+
+    await asyncio.gather(recorder.create(slow_request), recorder.create(quick_request))
+
+    assert len(sink) == 2
+
+    assert sink[0].request == quick_request
+
+    assert sink[1].request == slow_request
+
+    assert sink[1].model_call_id < sink[0].model_call_id

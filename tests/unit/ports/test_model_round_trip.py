@@ -18,10 +18,11 @@ module and compared: a new model on the port fails here instead of shipping unte
 import pydantic
 import pytest
 from hypothesis import given
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 
 import chatagent.ports.model
 from chatagent.ports.model import (
+    CONTENT_BLOCK_ADAPTER,
     ContentBlock,
     ModelMessage,
     ModelRequest,
@@ -42,7 +43,12 @@ from tests.strategies import (
     TOOL_SPECS,
 )
 
-CONTENT_BLOCK_ADAPTER: TypeAdapter[ContentBlock] = TypeAdapter(ContentBlock)
+"""The port exports the adapter now, so this file imports it rather than building a second one.
+
+It built its own while ``ContentBlock`` was a bare union with no adapter to import, which meant
+every caller that read a block from text defined its own discrimination. One adapter in the port is
+what makes the discriminator the port's rule rather than each caller's.
+"""
 
 TOOL_CHOICE_ADAPTER: TypeAdapter[ToolChoice] = TypeAdapter(ToolChoice)
 
@@ -218,3 +224,34 @@ def test_every_port_model_is_covered_by_a_round_trip_property() -> None:
     declared_names = declared_port_model_names()
 
     assert declared_names == COVERED_PORT_MODEL_NAMES
+
+
+def test_a_block_payload_with_no_type_key_is_refused() -> None:
+    """A content block is told apart by its ``type`` key, never by its field shape.
+
+    Before ``ContentBlock`` carried ``Field(discriminator="type")`` a bare union resolved a payload
+    by trying each arm, so a block with no ``type`` at all was accepted and matched on shape. That
+    was harmless only while the three arms had disjoint required fields: a fourth arm duplicating
+    an existing one's fields made a payload resolve to whichever pydantic preferred, with no error
+    and nothing in the file deciding it. A hand-written golden JSONL is the plausible source of a
+    ``type``-less block, which is why this is the port's rule rather than a serialiser's habit.
+    """
+    text_shaped_without_a_type: dict[str, JsonValue] = {"text": "no type key here"}
+
+    with pytest.raises(ValidationError):
+        CONTENT_BLOCK_ADAPTER.validate_python(text_shaped_without_a_type)
+
+    tool_shaped_without_a_type: dict[str, JsonValue] = {
+        "id": "toolu_1",
+        "name": "quote",
+        "input": 1,
+    }
+
+    with pytest.raises(ValidationError):
+        CONTENT_BLOCK_ADAPTER.validate_python(tool_shaped_without_a_type)
+
+    properly_typed: dict[str, JsonValue] = {"type": "text", "text": "no type key here"}
+
+    accepted = CONTENT_BLOCK_ADAPTER.validate_python(properly_typed)
+
+    assert isinstance(accepted, TextBlock)

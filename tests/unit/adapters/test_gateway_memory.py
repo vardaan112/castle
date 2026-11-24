@@ -11,8 +11,11 @@ it and a person reads it to see whether the bot answered the right question, so 
 is written out line by line here: it breaks on any whitespace change, and that is what it is for.
 """
 
+import asyncio
 import re
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
+from typing import cast
 
 import pytest
 
@@ -64,6 +67,26 @@ UNKNOWN_MESSAGE_ID = make_message_id("msg_999999")
 RETRY_AFTER_SECONDS = 1.5
 
 SCRIPTED_FAILURE_COUNT = 2
+
+NEGATIVE_FAILURE_COUNT = -1
+
+INCOMING_TIMEOUT_SECONDS = 5.0
+
+MISSING_QUOTE_LINE = (
+    "[09:15:01] msg_000002 bot [r-1:1:full] (reply to msg_000001 "
+    '"(not in this transcript)"): AAPL is up 1.2%.'
+)
+
+RULED_ENTRY_FIELDS = [
+    "at",
+    "chat_id",
+    "kind",
+    "message_id",
+    "post_key",
+    "reply_to",
+    "sender",
+    "text",
+]
 
 GOLDEN_LINES = [
     "[09:15:00] msg_000001 alice: What is AAPL doing?",
@@ -213,6 +236,41 @@ async def react_once(gateway: MemoryGateway, key_text: str, message_id: MessageI
     await gateway.react(one_reaction)
 
 
+async def take_incoming(gateway: MemoryGateway, count: int) -> list[InboundMessage]:
+    """Return the next messages the gateway's stream delivers, then close the stream.
+
+    ``incoming`` never ends, so a read that never arrives would hang instead of failing and an
+    iteration to exhaustion would never return. Every read is given a deadline, and the stream is
+    closed on the way out whether the reads finished or timed out. The port declares an
+    ``AsyncIterator``, which has no closing operation of its own, so closing means the async
+    generator protocol's ``aclose``, the same reading the gateway contract takes.
+
+    Args:
+        gateway: The gateway to listen to.
+        count: How many messages to take.
+
+    Returns:
+        The messages it yielded, in the order it yielded them.
+    """
+    stream = gateway.incoming()
+
+    generator = cast(AsyncGenerator[InboundMessage, None], stream)
+
+    taken: list[InboundMessage] = []
+
+    try:
+        for _index in range(count):
+            pending = anext(stream)
+
+            one_message = await asyncio.wait_for(pending, INCOMING_TIMEOUT_SECONDS)
+
+            taken.append(one_message)
+    finally:
+        await generator.aclose()
+
+    return taken
+
+
 async def test_inject_stamps_received_at_from_the_injected_clock() -> None:
     """The arrival time is the clock's reading, not the wall clock's."""
     clock, gateway = open_gateway()
@@ -348,6 +406,67 @@ async def test_the_id_sequence_is_shared_by_every_chat() -> None:
     second_number = id_number_of(in_second_chat.message_id)
 
     assert second_number == first_number + 1
+
+
+async def test_incoming_delivers_what_arrived_before_anyone_listened() -> None:
+    """A conversation scripted before the first ``incoming`` call is still delivered, in order.
+
+    The gateway contract opens the stream before every inject, because the port does not rule
+    whether a gateway buffers, so this adapter's own promise to buffer is held here. The actor
+    opens the stream at startup and a scenario scripts its messages first, so a gateway that
+    dropped whatever arrived before anyone subscribed would lose the opening turn of every
+    scripted chat and the loss would look like an actor bug.
+    """
+    _clock, gateway = open_gateway()
+
+    first = await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="what is AAPL doing?", reply_to=None
+    )
+
+    second = await inject_one(gateway, chat_id=CHAT_ID, sender=BOB, text="and NVDA?", reply_to=None)
+
+    delivered = await take_incoming(gateway, 2)
+
+    assert delivered == [first, second]
+
+
+async def test_inject_takes_its_reply_to_as_given() -> None:
+    """A delivered message may quote anything, because a delivery is not a send to refuse.
+
+    A member can reply to a message from before the slice of history a test scripts, and the
+    platform still delivers it. A gateway that ran the ``reply_to`` check over an inject as well
+    would turn that line of history into a hard failure, and the symmetry with ``post`` is exactly
+    the mistake that reads like a tidy-up.
+    """
+    _clock, gateway = open_gateway()
+
+    delivered = await inject_one(
+        gateway, chat_id=CHAT_ID, sender=BOB, text="and NVDA?", reply_to=UNKNOWN_MESSAGE_ID
+    )
+
+    assert delivered.reply_to == UNKNOWN_MESSAGE_ID
+
+    inbound_entries = entries_of_kind(gateway, INBOUND_KIND)
+
+    assert len(inbound_entries) == 1
+
+    assert inbound_entries[0].reply_to == UNKNOWN_MESSAGE_ID
+
+
+def test_a_transcript_entry_declares_exactly_the_ruled_fields() -> None:
+    """The eight ruled fields, and nothing besides them.
+
+    ``TranscriptEntry`` is exempt from the builder registry, which is the thing that holds every
+    other model's field list to a named list in both directions. Without this, a field could be
+    added, renamed or dropped and only the tests that happen to read that field would notice,
+    which for an added field is none of them: a transcript is a product surface, and a field that
+    nothing names is a field nothing renders or asserts on.
+    """
+    declared_names = sorted(TranscriptEntry.model_fields)
+
+    expected_names = sorted(RULED_ENTRY_FIELDS)
+
+    assert declared_names == expected_names
 
 
 async def test_an_inbound_entry_records_the_sender_and_no_post_key() -> None:
@@ -595,6 +714,112 @@ async def test_a_rejected_quote_does_not_spend_a_scripted_failure() -> None:
     assert post_entries[0].message_id == posted_id
 
 
+async def test_a_replayed_post_key_does_not_spend_a_scripted_failure() -> None:
+    """A repeat of a key already posted is answered from the record, so it cannot fail.
+
+    This is the outbox's crash path: ``PostIntended``, the post lands, the process dies before
+    ``PostConfirmed``, and the retry under the same key has to come back with the same id. A
+    gateway that spent its armed failure before looking the key up would raise on that retry, and
+    the budget the test armed for the *next* send would be gone as well, so both halves are
+    asserted here.
+    """
+    _clock, gateway = open_gateway()
+
+    await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="what is AAPL doing?", reply_to=None
+    )
+
+    first_id = await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    gateway.fail_next(1, TransientSendError(None))
+
+    replayed_id = await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    assert replayed_id == first_id
+
+    assert len(entries_of_kind(gateway, POST_KIND)) == 1
+
+    with pytest.raises(TransientSendError):
+        await post_one(gateway, "r-2:1:full", "NVDA is down 0.4%.", None)
+
+
+async def test_a_replayed_reaction_key_does_not_spend_a_scripted_failure() -> None:
+    """A repeat of a reaction key is answered from the record too, so it cannot fail either.
+
+    The same crash path as a replayed post: the ack landed, the confirmation did not, and the
+    retry must be a quiet no-op rather than a failure, with the armed budget still waiting for the
+    next send that really reaches the platform.
+    """
+    _clock, gateway = open_gateway()
+
+    delivered = await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="what is AAPL doing?", reply_to=None
+    )
+
+    await react_once(gateway, "r-1:1:ack", delivered.message_id)
+
+    gateway.fail_next(1, TransientSendError(None))
+
+    await react_once(gateway, "r-1:1:ack", delivered.message_id)
+
+    assert len(entries_of_kind(gateway, REACTION_KIND)) == 1
+
+    with pytest.raises(TransientSendError):
+        await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+
+async def test_fail_next_replaces_the_budget_it_finds() -> None:
+    """Arming again replaces whatever was left rather than adding to it.
+
+    The module records this reading of the API as a known limit, and this is the test that holds
+    the code to it. A test that re-armed in the middle of a retry sequence against the other
+    reading would see a send fail for a failure it had already scripted away, and the failure
+    would look like the retry logic under test rather than like the arming.
+    """
+    _clock, gateway = open_gateway()
+
+    await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="what is AAPL doing?", reply_to=None
+    )
+
+    gateway.fail_next(SCRIPTED_FAILURE_COUNT, TransientSendError(None))
+
+    gateway.fail_next(1, TransientSendError(RETRY_AFTER_SECONDS))
+
+    with pytest.raises(TransientSendError) as raised:
+        await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    assert raised.value.retry_after == RETRY_AFTER_SECONDS
+
+    posted_id = await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    post_entries = entries_of_kind(gateway, POST_KIND)
+
+    assert len(post_entries) == 1
+
+    assert post_entries[0].message_id == posted_id
+
+
+async def test_a_negative_scripted_count_fails_nothing() -> None:
+    """A count below zero arms nothing, exactly as zero does, rather than failing one send.
+
+    The docstring promises that a count of zero or less arms nothing, and a test computing a
+    count from a loop variable can reach below zero without meaning to. Rounding that up to one
+    failure would fail a send no test asked to fail.
+    """
+    _clock, gateway = open_gateway()
+
+    await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="what is AAPL doing?", reply_to=None
+    )
+
+    gateway.fail_next(NEGATIVE_FAILURE_COUNT, TransientSendError(None))
+
+    await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    assert len(entries_of_kind(gateway, POST_KIND)) == 1
+
+
 async def test_render_transcript_renders_the_scripted_chat_exactly() -> None:
     """A fixed five-entry chat renders to exactly the text pinned at the top of this module.
 
@@ -657,3 +882,47 @@ async def test_render_transcript_shows_the_quoted_question_in_full() -> None:
     quoted_question_count = rendered.count("What is AAPL doing?")
 
     assert quoted_question_count == 2
+
+
+async def test_render_transcript_names_a_quote_it_cannot_resolve() -> None:
+    """A slice that leaves the quoted message out still renders, and says the quote is missing.
+
+    A report renders one chat's share of a gateway, which is a slice, so a ``reply_to`` whose
+    message is outside the slice is the ordinary case rather than a corrupt transcript. Rendering
+    the id with empty words would read as a quote of an empty message, and raising would take a
+    whole scenario report down. The words are pinned because a reader has to be able to tell this
+    line from a quote of a message that really was blank.
+    """
+    clock, gateway = open_gateway()
+
+    first = await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="What is AAPL doing?", reply_to=None
+    )
+
+    await clock.advance(ONE_SECOND)
+
+    await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", first.message_id)
+
+    entries = gateway.transcript()
+
+    without_the_question = entries[1:]
+
+    rendered = render_transcript(without_the_question)
+
+    assert rendered == MISSING_QUOTE_LINE
+
+
+def test_render_transcript_of_an_empty_transcript_is_an_empty_string() -> None:
+    """A gateway that recorded nothing renders as nothing, not as a placeholder line.
+
+    A scenario report joins one rendering per chat, and a placeholder for a chat with no traffic
+    would read as a line of that chat. The function promises an empty string for no entries, and
+    the golden above cannot say anything about the case where there are none.
+    """
+    _clock, gateway = open_gateway()
+
+    entries = gateway.transcript()
+
+    rendered = render_transcript(entries)
+
+    assert rendered == ""

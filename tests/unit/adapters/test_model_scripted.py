@@ -399,3 +399,49 @@ async def test_an_expectation_that_returns_false_stops_the_call() -> None:
         await scripted.create(request_asking("anything"))
 
     assert len(scripted.calls) == 1
+
+
+async def test_a_rejected_request_leaves_its_step_for_the_next_call() -> None:
+    """A rejection says nothing about the script, so the step it did not serve is still there.
+
+    ``create`` records the request, then checks it, then serves a step, and the order is the whole
+    claim: a rejected call consumes no step. If a rejection took one, a suite whose expectation
+    caught one bad request would then fail on an exhausted script several calls later, and the
+    developer would be told the script is too short rather than that one request was wrong.
+
+    The message is pinned here too, because it is what a developer reads: it names which call was
+    rejected and what the request was for, the way the exhaustion message names its own two
+    numbers.
+    """
+
+    def refuse_the_unwanted_question(request: ModelRequest) -> bool:
+        first_message = request.messages[0]
+
+        first_block = first_message.content[0]
+
+        assert isinstance(first_block, TextBlock)
+
+        verdict = first_block.text != "unwanted"
+
+        return verdict
+
+    only_response = response_saying("the only answer")
+
+    steps: tuple[ScriptStep, ...] = (only_response,)
+
+    scripted = ScriptedModel(steps, expectation=refuse_the_unwanted_question)
+
+    with pytest.raises(ExpectationFailedError) as raised:
+        await scripted.create(request_asking("unwanted"))
+
+    message = str(raised.value)
+
+    assert "1" in message
+
+    assert "worker" in message
+
+    served = await scripted.create(request_asking("wanted"))
+
+    assert served == only_response
+
+    assert len(scripted.calls) == 2

@@ -73,6 +73,24 @@ def test_both_gateway_failures_share_one_base() -> None:
     assert isinstance(rejected, GatewayError)
 
 
+def test_a_permanent_rejection_is_not_a_transient_failure() -> None:
+    """The two gateway failures are siblings, so neither is caught by the other's except clause.
+
+    Sharing one base is checked above; this is the other half, and it is the half that decides
+    behaviour. Part 6.5 retries a ``TransientSendError`` and gives up on a ``RejectedSendError``.
+    If either subclassed the other, one ``except`` would swallow the wrong one: a permanent
+    rejection would be retried until the attempt budget ran out, which is the single outcome this
+    split exists to prevent.
+    """
+    transient = TransientSendError()
+
+    rejected = RejectedSendError("reply_to names a message this gateway has not seen")
+
+    assert not isinstance(rejected, TransientSendError)
+
+    assert not isinstance(transient, RejectedSendError)
+
+
 def test_a_rate_limited_error_carries_the_wait_the_provider_asked_for() -> None:
     """The provider's own retry guidance is the best information available, so it is kept."""
     raised = RateLimitedError(RETRY_AFTER_SECONDS)
