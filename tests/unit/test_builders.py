@@ -19,6 +19,7 @@ from typing import Any, get_args
 import pytest
 from pydantic import BaseModel
 
+from chatagent.adapters.model_recorded import ErrorRecord, RecordedCall
 from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.events import EVENT_TYPE_NAMES, Event
 from chatagent.domain.messages import ChatMessage, InboundMessage, OutgoingPost, Reaction
@@ -37,6 +38,7 @@ from chatagent.ports.model import (
 from tests.builders import (
     EVENT_BUILDERS,
     make_chat_message,
+    make_error_record,
     make_inbound_message,
     make_intake_decision,
     make_model_message,
@@ -45,6 +47,7 @@ from tests.builders import (
     make_named_tool_choice,
     make_outgoing_post,
     make_reaction,
+    make_recorded_call,
     make_request,
     make_request_spec,
     make_stored_event,
@@ -64,6 +67,7 @@ ValueBuilder = Callable[..., Any]
 VALUE_BUILDER_EXEMPTIONS = [
     "ChatState",
     "OpenQuestion",
+    "TranscriptEntry",
 ]
 
 VALUE_BUILDERS: list[tuple[type[BaseModel], ValueBuilder]] = [
@@ -83,6 +87,8 @@ VALUE_BUILDERS: list[tuple[type[BaseModel], ValueBuilder]] = [
     (Request, make_request),
     (IntakeDecision, make_intake_decision),
     (StoredEvent, make_stored_event),
+    (ErrorRecord, make_error_record),
+    (RecordedCall, make_recorded_call),
 ]
 
 

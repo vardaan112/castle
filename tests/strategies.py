@@ -1,4 +1,11 @@
-"""Shared Hypothesis strategies for the chatagent domain value types.
+"""Shared Hypothesis strategies for the chatagent domain value types and the port value types.
+
+The model port's values live here too, at the end of the module. They are not domain types, but
+they are frozen pydantic values built through ``tests/builders.py`` exactly like the domain's, and
+part 2.6's hash and round-trip properties, part 2.7's workers and any later recording test all
+want the same request strategy. A second strategies module would have had to restate the same
+builder-routing rule and the same closed-set-read-from-``src`` rule, so one module keeps both.
+
 
 Every strategy builds its values through ``tests/builders.py``, which is the one place in the test
 suite that names a model's fields, so a value drawn in any test has already passed the same
@@ -26,6 +33,7 @@ from typing import get_args
 
 from hypothesis import strategies as st
 from hypothesis.strategies import SearchStrategy
+from pydantic import BaseModel, JsonValue
 
 from chatagent.domain.decisions import (
     KINDS_REQUIRING_A_QUESTION,
@@ -106,6 +114,18 @@ from chatagent.domain.requests import (
     RequestSpec,
     RequestState,
 )
+from chatagent.ports.model import (
+    ContentBlock,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    NamedToolChoice,
+    TextBlock,
+    ToolChoice,
+    ToolResultBlock,
+    ToolSpec,
+    ToolUseBlock,
+)
 from tests.builders import (
     make_amend_rejected,
     make_burst_collected,
@@ -118,6 +138,10 @@ from tests.builders import (
     make_intake_decided,
     make_intake_decision,
     make_message_received,
+    make_model_message,
+    make_model_request,
+    make_model_response,
+    make_named_tool_choice,
     make_outgoing_post,
     make_post_confirmed,
     make_post_intended,
@@ -131,7 +155,11 @@ from tests.builders import (
     make_request_unblocked,
     make_result_discarded,
     make_result_ready,
+    make_text_block,
     make_tool_called,
+    make_tool_result_block,
+    make_tool_spec,
+    make_tool_use_block,
     make_worker_failed,
     make_worker_started,
     make_worker_steered,
@@ -1311,3 +1339,327 @@ ALL_EVENT_STRATEGIES: list[SearchStrategy[Event]] = [
 ]
 
 EVENTS: SearchStrategy[Event] = st.one_of(ALL_EVENT_STRATEGIES)
+
+
+MAX_JSON_LEAVES = 6
+
+MAX_JSON_CONTAINER_SIZE = 3
+
+MAX_JSON_TEXT_LENGTH = 12
+
+MAX_JSON_INTEGER = 1_000_000
+
+MAX_MODEL_TEXT_LENGTH = 40
+
+MAX_BLOCK_ID_LENGTH = 16
+
+MAX_BLOCKS_PER_MESSAGE = 3
+
+MAX_MESSAGES_PER_REQUEST = 3
+
+MAX_TOOLS_PER_REQUEST = 2
+
+MAX_TOKEN_BUDGET = 200_000
+
+MAX_TOKEN_COUNT = 1_000_000
+
+MIN_TEMPERATURE = 0.0
+
+MAX_TEMPERATURE = 1.0
+
+JSON_TEXTS: SearchStrategy[str] = st.text(max_size=MAX_JSON_TEXT_LENGTH)
+
+JSON_LEAVES: SearchStrategy[JsonValue] = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(min_value=-MAX_JSON_INTEGER, max_value=MAX_JSON_INTEGER),
+    st.floats(allow_nan=False, allow_infinity=False),
+    JSON_TEXTS,
+)
+
+
+def extend_json(children: SearchStrategy[JsonValue]) -> SearchStrategy[JsonValue]:
+    """Return the strategy for one more level of JSON around an inner strategy.
+
+    ``canonical_json`` has no rendering for a non-string object key and no rendering for bytes, so
+    the only containers here are a list and an object whose keys are strings, which is also all
+    JSON itself has.
+
+    Args:
+        children: The strategy for the values one level down.
+
+    Returns:
+        Lists and objects of those values.
+    """
+    json_lists = st.lists(children, max_size=MAX_JSON_CONTAINER_SIZE)
+
+    json_objects = st.dictionaries(JSON_TEXTS, children, max_size=MAX_JSON_CONTAINER_SIZE)
+
+    extended = st.one_of(json_lists, json_objects)
+
+    return extended
+
+
+JSON_VALUES: SearchStrategy[JsonValue] = st.recursive(
+    JSON_LEAVES, extend_json, max_leaves=MAX_JSON_LEAVES
+)
+
+
+def literal_values_of(model_type: type[BaseModel], field_name: str) -> list[str]:
+    """Return the members of one model field's ``Literal`` annotation.
+
+    The closed sets on the model port are written inline on the fields rather than as named
+    aliases, so this reads them off the model the way the strategies above read a named alias with
+    ``get_args``: a fourth purpose or a fifth stop reason is drawn from the moment it is declared,
+    instead of being missed by a list repeated here.
+
+    Args:
+        model_type: The model whose field to read.
+        field_name: The field whose ``Literal`` members are wanted.
+
+    Returns:
+        The members, as text.
+    """
+    field_info = model_type.model_fields[field_name]
+
+    annotation = field_info.annotation
+
+    members = get_args(annotation)
+
+    values: list[str] = []
+
+    for one_member in members:
+        values.append(str(one_member))
+
+    return values
+
+
+def tool_choice_names() -> list[ToolChoice]:
+    """Return the three bare tool choices, read off the ``ToolChoice`` alias.
+
+    The alias is a union of a ``Literal`` and a model, so the names come from the first arm. A
+    fourth bare choice is drawn as soon as it is added to the alias.
+
+    Returns:
+        The bare choices, in the order the alias declares them.
+    """
+    union_members = get_args(ToolChoice)
+
+    literal_member = union_members[0]
+
+    literal_values = get_args(literal_member)
+
+    names: list[ToolChoice] = []
+
+    for one_value in literal_values:
+        names.append(one_value)
+
+    return names
+
+
+MODEL_PURPOSE_VALUES = literal_values_of(ModelRequest, "purpose")
+
+MODEL_ROLE_VALUES = literal_values_of(ModelMessage, "role")
+
+STOP_REASON_VALUES = literal_values_of(ModelResponse, "stop_reason")
+
+TOOL_CHOICE_NAME_VALUES = tool_choice_names()
+
+MODEL_PURPOSES: SearchStrategy[str] = st.sampled_from(MODEL_PURPOSE_VALUES)
+
+MODEL_ROLES: SearchStrategy[str] = st.sampled_from(MODEL_ROLE_VALUES)
+
+STOP_REASONS: SearchStrategy[str] = st.sampled_from(STOP_REASON_VALUES)
+
+MODEL_TEXTS: SearchStrategy[str] = st.text(max_size=MAX_MODEL_TEXT_LENGTH)
+
+BLOCK_IDS: SearchStrategy[str] = st.text(max_size=MAX_BLOCK_ID_LENGTH)
+
+MODEL_NAMES: SearchStrategy[str] = st.text(max_size=MAX_BLOCK_ID_LENGTH)
+
+TOKEN_BUDGETS: SearchStrategy[int] = st.integers(min_value=1, max_value=MAX_TOKEN_BUDGET)
+
+TOKEN_COUNTS: SearchStrategy[int] = st.integers(min_value=0, max_value=MAX_TOKEN_COUNT)
+
+TEMPERATURES: SearchStrategy[float] = st.floats(
+    min_value=MIN_TEMPERATURE, max_value=MAX_TEMPERATURE
+)
+
+
+@st.composite
+def draw_text_block(draw: st.DrawFn) -> TextBlock:
+    """Draw one block of plain model text."""
+    text = draw(MODEL_TEXTS)
+
+    block = make_text_block(text=text)
+
+    return block
+
+
+@st.composite
+def draw_tool_use_block(draw: st.DrawFn) -> ToolUseBlock:
+    """Draw the model asking for one tool, with arbitrary JSON arguments."""
+    block_id = draw(BLOCK_IDS)
+
+    tool_name = draw(TOOL_NAMES)
+
+    tool_input = draw(JSON_VALUES)
+
+    block = make_tool_use_block(id=block_id, name=tool_name, input=tool_input)
+
+    return block
+
+
+@st.composite
+def draw_tool_result_block(draw: st.DrawFn) -> ToolResultBlock:
+    """Draw what one tool returned, under the id the model asked with."""
+    tool_use_id = draw(BLOCK_IDS)
+
+    content = draw(MODEL_TEXTS)
+
+    is_error = draw(st.booleans())
+
+    block = make_tool_result_block(tool_use_id=tool_use_id, content=content, is_error=is_error)
+
+    return block
+
+
+TEXT_BLOCKS: SearchStrategy[TextBlock] = draw_text_block()
+
+TOOL_USE_BLOCKS: SearchStrategy[ToolUseBlock] = draw_tool_use_block()
+
+TOOL_RESULT_BLOCKS: SearchStrategy[ToolResultBlock] = draw_tool_result_block()
+
+CONTENT_BLOCKS: SearchStrategy[ContentBlock] = st.one_of(
+    TEXT_BLOCKS, TOOL_USE_BLOCKS, TOOL_RESULT_BLOCKS
+)
+
+
+@st.composite
+def draw_block_tuple(draw: st.DrawFn) -> tuple[ContentBlock, ...]:
+    """Draw a short tuple of content blocks, which may be empty."""
+    block_list = draw(st.lists(CONTENT_BLOCKS, max_size=MAX_BLOCKS_PER_MESSAGE))
+
+    block_tuple = tuple(block_list)
+
+    return block_tuple
+
+
+BLOCK_TUPLES: SearchStrategy[tuple[ContentBlock, ...]] = draw_block_tuple()
+
+
+@st.composite
+def draw_model_message(draw: st.DrawFn) -> ModelMessage:
+    """Draw one turn of a model conversation."""
+    role = draw(MODEL_ROLES)
+
+    content = draw(BLOCK_TUPLES)
+
+    message = make_model_message(role=role, content=content)
+
+    return message
+
+
+MODEL_MESSAGES: SearchStrategy[ModelMessage] = draw_model_message()
+
+
+@st.composite
+def draw_tool_spec(draw: st.DrawFn) -> ToolSpec:
+    """Draw one tool offered to the model, whose input schema is arbitrary JSON."""
+    tool_name = draw(TOOL_NAMES)
+
+    description = draw(MODEL_TEXTS)
+
+    input_schema = draw(JSON_VALUES)
+
+    strict = draw(st.booleans())
+
+    spec = make_tool_spec(
+        name=tool_name, description=description, input_schema=input_schema, strict=strict
+    )
+
+    return spec
+
+
+TOOL_SPECS: SearchStrategy[ToolSpec] = draw_tool_spec()
+
+
+@st.composite
+def draw_named_tool_choice(draw: st.DrawFn) -> NamedToolChoice:
+    """Draw a demand that the model call one particular tool."""
+    tool_name = draw(TOOL_NAMES)
+
+    choice = make_named_tool_choice(tool=tool_name)
+
+    return choice
+
+
+NAMED_TOOL_CHOICES: SearchStrategy[NamedToolChoice] = draw_named_tool_choice()
+
+BARE_TOOL_CHOICES: SearchStrategy[ToolChoice] = st.sampled_from(TOOL_CHOICE_NAME_VALUES)
+
+TOOL_CHOICES: SearchStrategy[ToolChoice] = st.one_of(BARE_TOOL_CHOICES, NAMED_TOOL_CHOICES)
+
+
+@st.composite
+def draw_model_request(draw: st.DrawFn) -> ModelRequest:
+    """Draw everything one model call is, including an empty conversation and no tools."""
+    purpose = draw(MODEL_PURPOSES)
+
+    model_name = draw(MODEL_NAMES)
+
+    system = draw(MODEL_TEXTS)
+
+    message_list = draw(st.lists(MODEL_MESSAGES, max_size=MAX_MESSAGES_PER_REQUEST))
+
+    messages = tuple(message_list)
+
+    tool_list = draw(st.lists(TOOL_SPECS, max_size=MAX_TOOLS_PER_REQUEST))
+
+    tools = tuple(tool_list)
+
+    tool_choice = draw(TOOL_CHOICES)
+
+    max_tokens = draw(TOKEN_BUDGETS)
+
+    temperature = draw(TEMPERATURES)
+
+    request = make_model_request(
+        purpose=purpose,
+        model=model_name,
+        system=system,
+        messages=messages,
+        tools=tools,
+        tool_choice=tool_choice,
+        max_tokens=max_tokens,
+        temperature=temperature,
+    )
+
+    return request
+
+
+MODEL_REQUESTS: SearchStrategy[ModelRequest] = draw_model_request()
+
+
+@st.composite
+def draw_model_response(draw: st.DrawFn) -> ModelResponse:
+    """Draw what one model call returned, including what it cost."""
+    stop_reason = draw(STOP_REASONS)
+
+    content = draw(BLOCK_TUPLES)
+
+    input_tokens = draw(TOKEN_COUNTS)
+
+    output_tokens = draw(TOKEN_COUNTS)
+
+    response = make_model_response(
+        stop_reason=stop_reason,
+        content=content,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+    )
+
+    return response
+
+
+MODEL_RESPONSES: SearchStrategy[ModelResponse] = draw_model_response()

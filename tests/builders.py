@@ -44,6 +44,7 @@ from typing import Any
 
 from pydantic import JsonValue
 
+from chatagent.adapters.model_recorded import ErrorRecord, RecordedCall
 from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.events import (
     AmendRejected,
@@ -966,3 +967,38 @@ def make_stored_event(
     stored_event = StoredEvent(**arguments)
 
     return stored_event
+
+
+def make_error_record(*, error_type: str, message: str, retry_after: float | None) -> ErrorRecord:
+    """Return one model failure as a recording stores it."""
+    arguments: dict[str, Any] = {
+        "error_type": error_type,
+        "message": message,
+        "retry_after": retry_after,
+    }
+
+    recorded_error = ErrorRecord(**arguments)
+
+    return recorded_error
+
+
+def make_recorded_call(
+    *,
+    format_version: int,
+    model_call_id: str,
+    request_hash: str,
+    request: ModelRequest,
+    outcome: Any,
+) -> RecordedCall:
+    """Return one recorded model call, whose outcome is a response or a stored failure."""
+    arguments: dict[str, Any] = {
+        "format_version": format_version,
+        "model_call_id": model_call_id,
+        "request_hash": request_hash,
+        "request": request,
+        "outcome": outcome,
+    }
+
+    recorded_call = RecordedCall(**arguments)
+
+    return recorded_call

@@ -1,0 +1,220 @@
+"""Every value the model port defines survives a trip through JSON unchanged.
+
+A recording is JSON on disk, so every one of these models is written and read back on every
+replay. A field that does not survive the trip turns a replay into a miss, or worse into a
+*different* request that still hashes the same because the hash was taken before the trip.
+
+The two unions are the part worth testing rather than assuming. ``ContentBlock`` and
+``ToolChoice`` are read back from text with nothing but the payload to go on, so each arm has to
+come back as its own class: a ``ToolUseBlock`` that returned as a ``TextBlock`` would be a quiet
+corruption rather than an error, and an unknown block type has to be refused rather than guessed
+at.
+
+``test_every_port_model_is_covered_by_a_round_trip_property`` is the net under the list. The
+properties below can only cover the models they name, so the set of names is read off the port
+module and compared: a new model on the port fails here instead of shipping untested.
+"""
+
+import pydantic
+import pytest
+from hypothesis import given
+from pydantic import BaseModel, TypeAdapter
+
+import chatagent.ports.model
+from chatagent.ports.model import (
+    ContentBlock,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    NamedToolChoice,
+    TextBlock,
+    ToolChoice,
+    ToolResultBlock,
+    ToolSpec,
+    ToolUseBlock,
+)
+from tests.strategies import (
+    CONTENT_BLOCKS,
+    MODEL_MESSAGES,
+    MODEL_REQUESTS,
+    MODEL_RESPONSES,
+    TOOL_CHOICES,
+    TOOL_SPECS,
+)
+
+CONTENT_BLOCK_ADAPTER: TypeAdapter[ContentBlock] = TypeAdapter(ContentBlock)
+
+TOOL_CHOICE_ADAPTER: TypeAdapter[ToolChoice] = TypeAdapter(ToolChoice)
+
+PORT_MODULE_NAME = "chatagent.ports.model"
+
+COVERED_PORT_MODEL_NAMES = {
+    "TextBlock",
+    "ToolUseBlock",
+    "ToolResultBlock",
+    "ModelMessage",
+    "ToolSpec",
+    "NamedToolChoice",
+    "ModelRequest",
+    "ModelResponse",
+}
+
+UNKNOWN_BLOCK_JSON = '{"type":"image","source":"nowhere"}'
+
+
+@given(MODEL_REQUESTS)
+def test_a_request_round_trips_through_json(request: ModelRequest) -> None:
+    """A request written to a recording and read back is the same request."""
+    dumped_text = request.model_dump_json()
+
+    loaded_request = ModelRequest.model_validate_json(dumped_text)
+
+    assert loaded_request == request
+
+
+@given(MODEL_RESPONSES)
+def test_a_response_round_trips_through_json(response: ModelResponse) -> None:
+    """A response written to a recording and read back is the same response."""
+    dumped_text = response.model_dump_json()
+
+    loaded_response = ModelResponse.model_validate_json(dumped_text)
+
+    assert loaded_response == response
+
+
+@given(MODEL_MESSAGES)
+def test_a_message_round_trips_through_json(message: ModelMessage) -> None:
+    """One turn of a conversation survives the trip, blocks and all."""
+    dumped_text = message.model_dump_json()
+
+    loaded_message = ModelMessage.model_validate_json(dumped_text)
+
+    assert loaded_message == message
+
+
+@given(TOOL_SPECS)
+def test_a_tool_spec_round_trips_through_json(spec: ToolSpec) -> None:
+    """A tool's arbitrary JSON schema survives the trip without being reshaped."""
+    dumped_text = spec.model_dump_json()
+
+    loaded_spec = ToolSpec.model_validate_json(dumped_text)
+
+    assert loaded_spec == spec
+
+
+@given(CONTENT_BLOCKS)
+def test_a_content_block_round_trips_as_its_own_class(block: ContentBlock) -> None:
+    """Each arm of the block union comes back as the class it went in as.
+
+    The equality check already implies the class, because a pydantic model is unequal to a model
+    of another class, and the class is asserted on its own as well: that is the failure a reader
+    of this test wants named when a union stops discriminating.
+    """
+    dumped_bytes = CONTENT_BLOCK_ADAPTER.dump_json(block)
+
+    dumped_text = dumped_bytes.decode()
+
+    loaded_block = CONTENT_BLOCK_ADAPTER.validate_json(dumped_text)
+
+    assert type(loaded_block) is type(block)
+
+    assert loaded_block == block
+
+
+@given(TOOL_CHOICES)
+def test_a_tool_choice_round_trips_through_json(tool_choice: ToolChoice) -> None:
+    """A bare choice stays a string and a named choice stays a model."""
+    dumped_bytes = TOOL_CHOICE_ADAPTER.dump_json(tool_choice)
+
+    dumped_text = dumped_bytes.decode()
+
+    loaded_choice = TOOL_CHOICE_ADAPTER.validate_json(dumped_text)
+
+    assert type(loaded_choice) is type(tool_choice)
+
+    assert loaded_choice == tool_choice
+
+
+def test_each_block_type_is_read_back_as_the_class_its_type_key_names() -> None:
+    """The three block types are told apart by the ``type`` key, one case each.
+
+    The property above draws blocks and would pass if two arms were confused in a way the draws
+    happened not to reach, so the three cases are also named here: a tool result read back as a
+    tool use would be a silently wrong replay.
+    """
+    text_block = TextBlock(text="hello")
+
+    tool_use_block = ToolUseBlock(id="toolu_01", name="quote", input=None)
+
+    tool_result_block = ToolResultBlock(tool_use_id="toolu_01", content="done", is_error=False)
+
+    blocks: list[ContentBlock] = [text_block, tool_use_block, tool_result_block]
+
+    expected_types: list[type[ContentBlock]] = [TextBlock, ToolUseBlock, ToolResultBlock]
+
+    block_count = len(blocks)
+
+    for one_index in range(block_count):
+        one_block = blocks[one_index]
+
+        dumped_bytes = CONTENT_BLOCK_ADAPTER.dump_json(one_block)
+
+        loaded_block = CONTENT_BLOCK_ADAPTER.validate_json(dumped_bytes.decode())
+
+        assert type(loaded_block) is expected_types[one_index]
+
+
+def test_an_unknown_block_type_is_refused_rather_than_guessed_at() -> None:
+    """A recording from a later build that holds a block this one does not know must not load.
+
+    Guessing would put an unknown block into a request that then hashes as something it is not.
+    """
+    with pytest.raises(pydantic.ValidationError):
+        CONTENT_BLOCK_ADAPTER.validate_json(UNKNOWN_BLOCK_JSON)
+
+
+def test_a_named_tool_choice_is_not_read_back_as_a_bare_one() -> None:
+    """The two arms of the tool choice union have different JSON shapes and stay apart."""
+    named_choice = NamedToolChoice(tool="quote")
+
+    dumped_bytes = TOOL_CHOICE_ADAPTER.dump_json(named_choice)
+
+    loaded_choice = TOOL_CHOICE_ADAPTER.validate_json(dumped_bytes.decode())
+
+    assert isinstance(loaded_choice, NamedToolChoice)
+
+    assert loaded_choice.tool == "quote"
+
+
+def declared_port_model_names() -> set[str]:
+    """Return the names of every pydantic model the model port defines itself.
+
+    Returns:
+        The class names, with models imported from elsewhere left out.
+    """
+    declared_names: set[str] = set()
+
+    module_values = vars(chatagent.ports.model)
+
+    for one_name in module_values:
+        one_value = module_values[one_name]
+
+        if not isinstance(one_value, type):
+            continue
+
+        if not issubclass(one_value, BaseModel):
+            continue
+
+        if one_value.__module__ != PORT_MODULE_NAME:
+            continue
+
+        declared_names.add(one_name)
+
+    return declared_names
+
+
+def test_every_port_model_is_covered_by_a_round_trip_property() -> None:
+    """A ninth model on the port fails here rather than shipping with no round trip at all."""
+    declared_names = declared_port_model_names()
+
+    assert declared_names == COVERED_PORT_MODEL_NAMES
