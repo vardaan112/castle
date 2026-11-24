@@ -10,6 +10,10 @@ a fake.
 **`SPEC.md` is the source of truth.** Read it before acting on any part prompt. Never edit `SPEC.md`
 unless explicitly told to. If the spec and this file disagree, the spec wins and this file is wrong.
 
+**One session per checkout.** Two Claude sessions shared this checkout once and each read the
+other's writes as its own subagent misbehaving; the test files were overwritten five times. A
+second session takes its own copy of the tree, or waits for the first to finish.
+
 **This file's own size cap is 200 lines.** Shorten the prose to stay under it, never a rule: a rule
 that no longer fits goes in full and something else gets tightened.
 
@@ -23,12 +27,16 @@ that no longer fits goes in full and something else gets tightened.
 | `make type` | `pyright` in strict mode |
 | `make imports` | `lint-imports`, the seven import contracts |
 | `make test` | `pytest` with branch coverage |
-| **`make check`** | lint + type + imports + test, the gate for every part |
+| `make coverage` | the two coverage gates, over the data `make test` left behind |
+| **`make check`** | lint + type + imports + test + coverage, the gate for every part |
 | `make deep` | the whole suite under the deep Hypothesis profile |
 
 Hypothesis profiles, chosen by `HYPOTHESIS_PROFILE`: `default` (derandomized, 200 examples) keeps
 `make check` reproducible; `deep` (randomized, 2000) is `make deep`. An unregistered name fails
-loudly at conftest import rather than falling back.
+loudly at conftest import rather than falling back. A property that generates a whole chat history
+takes `@slow_property` from `tests/conftest.py`: 40 examples under `default`, the profile's own
+2000 under `deep`. Never write `@settings(max_examples=N)` on a test — it **overrides** the
+profile, so that number caps the deep run too.
 
 ## The loop for every part
 
@@ -63,8 +71,11 @@ loudly at conftest import rather than falling back.
 - Open questions for Krish:
 ```
 
-Coverage bar: `domain/` and `outbox` 100% branch coverage; everything else 90% line coverage.
-Adapters that hit the network are excluded and tested by contract tests with fakes.
+Coverage bar, enforced by `make coverage` rather than by reading the report: **100% line and
+branch on `domain/`**, **90% overall**, as two `coverage report --fail-under` runs. A
+`--fail-under=100` must really be 100, so a single partial branch fails the gate. `outbox` is held
+to 100% by this file and is not in the gate yet. Adapters that hit the network are excluded and
+tested by contract tests with fakes.
 
 This repo is **Sapling**, not git: there is no `.git`. The report format above is reproduced from
 the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; likewise `sl status` for
@@ -75,12 +86,21 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 - `domain/` is pure: no I/O, no asyncio, no clock or random calls.
 - Never call `datetime.now()`, `uuid4()`, `random` or `asyncio.sleep` outside adapters.
 - Every state change is a new event type in `events.py`, plus a state machine table row, plus a test.
+- `ChatState.version` and the `EventStore`'s versions both count **events applied**, so an empty
+  chat is version 0 and the first event in a chat has version 1.
 - Only `ChatActor` appends events or posts; workers and intake return values.
 - Every log line carries `chat_id`, `request_id`, `revision`.
 - Pydantic models are frozen and set `extra="forbid"`. Both are checked for every model in the
   package by `test_conventions.py`. No dicts crossing module boundaries.
 - `model_construct()` runs no validation at all: a known limit, not a defended path. Build models
-  through their constructors.
+  through their constructors. A test may use it only to build a deliberately invalid input no
+  constructor would accept, and says which rule it is evading.
+- Tests build every domain value and event through `tests/builders.py`, the one place that names
+  a model's fields for a test of anything other than that model: a model's own unit test builds
+  its own subject, because the validation a builder routes around is what that test is about.
+  No builder has a default or a positional parameter: each caller passes every field, so the
+  choosing stays in the caller's own file, and `tests/unit/test_builders.py` holds the builders to
+  the models in both directions.
 - `model_copy(update=...)` does not re-validate the fields it replaces, so it is banned everywhere
   under `src/chatagent/` by `test_conventions.py`, adapters included. Change a model with
   `chatagent.domain.fields.evolve(model, **changes)`, which dumps it, overlays the changes and

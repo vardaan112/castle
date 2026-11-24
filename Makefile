@@ -1,4 +1,4 @@
-.PHONY: install fmt lint type imports test deep check
+.PHONY: install fmt lint type imports test coverage deep check
 
 install:
 	uv sync
@@ -20,7 +20,11 @@ imports:
 test:
 	uv run pytest
 
+coverage:
+	uv run coverage report --include='*/chatagent/domain/*' --fail-under=100
+	uv run coverage report --fail-under=90
+
 deep:
 	HYPOTHESIS_PROFILE=deep uv run pytest
 
-check: lint type imports test
+check: lint type imports test coverage
