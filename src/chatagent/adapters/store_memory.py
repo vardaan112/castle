@@ -22,20 +22,17 @@ section had to await inside it — a disk write, a network round trip — the lo
 from interleaving, but the readers below would then need it too: ``read``, ``version`` and
 ``chats`` take no lock, which is safe only because a commit here cannot be observed half-done.
 
-**Subscriptions buffer without a bound.** Each subscriber gets its own unbounded queue, filled with
-``put_nowait``, which never blocks, never waits on a consumer and never fails. That is what makes
-"every subscriber gets every event" and "closing a subscriber never affects an append" both true at
-once, and the price is memory: a subscriber that never reads holds every event appended since it
-subscribed until its iterator is closed. A bounded queue would have to choose between dropping
-events and stalling the writer, and both are worse for a log whose only subscriber is the UI event
-panel. A subscription is reaped in the iterator's ``finally``, so closing it, breaking out of the
-loop and letting it be finalised all unregister the queue and free the backlog; a ``subscribe()``
-whose iterator is never started and never closed keeps its queue until the store itself is dropped.
+**Subscriptions live in ``_subscriptions.py``.** The fan-out is the part of ``subscribe`` that has
+nothing to do with where a store keeps its events, so both this adapter and the SQLite one hold a
+``SubscriptionHub`` and that module carries the reasoning about unbounded buffering and about why
+its ``publish`` is synchronous. Here the hub is filled from inside the locked critical section,
+which is why one append's events reach every subscriber contiguously and in order.
 """
 
 import asyncio
 from collections.abc import AsyncIterator, Sequence
 
+from chatagent.adapters._subscriptions import SubscriptionHub
 from chatagent.domain.events import Event
 from chatagent.domain.ids import ChatId, EventId
 from chatagent.ports.event_store import (
@@ -58,9 +55,7 @@ class MemoryEventStore:
 
         self._stored_event_ids: set[EventId] = set()
 
-        self._subscriptions: dict[int, asyncio.Queue[StoredEvent]] = {}
-
-        self._next_subscription_id = 0
+        self._subscription_hub = SubscriptionHub()
 
         self._append_lock = asyncio.Lock()
 
@@ -157,37 +152,9 @@ class MemoryEventStore:
             An async iterator of stored events, in global append order. Closing it unregisters the
             subscription and frees whatever backlog it was still holding.
         """
-        subscription_id = self._next_subscription_id
-
-        self._next_subscription_id = subscription_id + 1
-
-        queue: asyncio.Queue[StoredEvent] = asyncio.Queue()
-
-        self._subscriptions[subscription_id] = queue
-
-        subscription_iterator = self._drain(subscription_id, queue)
+        subscription_iterator = self._subscription_hub.subscribe()
 
         return subscription_iterator
-
-    async def _drain(
-        self, subscription_id: int, queue: asyncio.Queue[StoredEvent]
-    ) -> AsyncIterator[StoredEvent]:
-        """Yield one subscriber's events until the iterator is closed.
-
-        Args:
-            subscription_id: The key this subscription is registered under.
-            queue: The subscription's own queue, which appends fill.
-
-        Yields:
-            Each event appended after this subscription started, in global append order.
-        """
-        try:
-            while True:
-                stored_event = await queue.get()
-
-                yield stored_event
-        finally:
-            self._subscriptions.pop(subscription_id, None)
 
     def _append_while_locked(
         self, chat_id: ChatId, events: Sequence[Event], expected_version: int
@@ -314,19 +281,9 @@ class MemoryEventStore:
 
             self._stored_event_ids.add(one_stored_event.event.event_id)
 
-        self._publish(committed_events)
+        self._subscription_hub.publish(committed_events)
 
         return next_version
-
-    def _publish(self, committed_events: list[StoredEvent]) -> None:
-        """Hand one batch of stored events to every live subscriber, in order.
-
-        Args:
-            committed_events: The events just stored, in the order they were stored.
-        """
-        for one_stored_event in committed_events:
-            for one_queue in self._subscriptions.values():
-                one_queue.put_nowait(one_stored_event)
 
 
 _IMPLEMENTS_EVENT_STORE: type[EventStore] = MemoryEventStore

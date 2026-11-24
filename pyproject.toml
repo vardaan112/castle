@@ -19,6 +19,7 @@ dev = [
     "pytest",
     "pytest-asyncio",
     "pytest-cov",
+    "pytest-timeout",
     "hypothesis",
     "ruff",
     "pyright",
@@ -63,6 +64,9 @@ venv = ".venv"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 python_files = ["test_*.py", "*_contract.py"]
+filterwarnings = ["error"]
+timeout = 120
+timeout_method = "thread"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-m 'not live' --strict-markers --cov=chatagent --cov-report=term-missing"

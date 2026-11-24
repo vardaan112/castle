@@ -523,3 +523,29 @@ def test_canonical_json_renders_a_real_domain_model() -> None:
     )
 
     assert canonical_text == expected_text
+
+
+def test_evolve_can_change_a_field_named_model() -> None:
+    """A model with a field called ``model`` must still be evolvable.
+
+    ``evolve``'s first parameter is named ``model`` too, so without the positional-only slash the
+    keyword collides with it and the call raises ``TypeError``. ``ModelRequest`` in the model port
+    has exactly that field, and because ``model_copy(update=...)`` is banned under ``src/`` there
+    would be no sanctioned way to change it at all. A ``pydantic`` model is used here rather than
+    importing a port, so the test stays inside ``domain/``.
+    """
+
+    class CarriesAModelField(BaseModel):
+        model_config = ConfigDict(frozen=True, extra="forbid")
+
+        model: str
+
+        label: str
+
+    original = CarriesAModelField(model="first", label="unchanged")
+
+    changed = evolve(original, model="second")
+
+    assert changed.model == "second"
+
+    assert changed.label == "unchanged"

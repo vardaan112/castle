@@ -11,6 +11,8 @@ iteration order, so two **equal** values can produce different bytes.
 """
 
 import asyncio
+import pathlib
+import tempfile
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -22,6 +24,7 @@ from hypothesis import strategies as st
 from pydantic import BaseModel, ValidationError
 
 from chatagent.adapters.store_memory import MemoryEventStore
+from chatagent.adapters.store_sqlite import SqliteEventStore
 from chatagent.domain.chat_state import fold
 from chatagent.domain.events import Event
 from chatagent.domain.fields import canonical_json
@@ -51,7 +54,15 @@ APPEND_BUDGET_SECONDS = 30.0
 
 RACING_APPEND_COUNT = 50
 
-BUFFER_PROBE_COUNT = 5000
+BUFFER_PROBE_COUNT = 1000
+"""How many appends to make behind a subscriber that never reads.
+
+The purpose is to make a store with a *bounded* queue block inside its critical section, which a
+thousand does as well as five thousand: the point is to overrun any plausible bound, not to measure
+throughput. It was five thousand until part 2.4 measured that the two SQLite parametrizations of
+this constant cost 4.9 s of a 120 s gate between them, which is a tenth of the whole budget spent
+on a factor of five that buys nothing.
+"""
 
 MIN_BATCH_SIZE = 1
 
@@ -72,7 +83,36 @@ async def open_memory_store() -> AsyncGenerator[EventStore]:
     yield store
 
 
-EVENT_STORE_FACTORIES = [pytest.param(open_memory_store, id="memory")]
+@asynccontextmanager
+async def open_sqlite_store() -> AsyncGenerator[EventStore]:
+    """Open a SQLite store on a temporary file of its own, and close it afterwards.
+
+    The factory makes its own temporary directory rather than taking ``tmp_path``, because the
+    factory fixture is module-scoped and a function-scoped fixture cannot reach it. That is also
+    what gives the Hypothesis property a fresh file per example.
+
+    An aiosqlite connection's worker thread is not a daemon, so a store that is never closed stops
+    the interpreter exiting at all: the ``finally`` here is what keeps a failing test a failure
+    rather than a hang with no output.
+
+    Yields:
+        A store holding nothing, backed by a file that outlives neither the test nor the store.
+    """
+    with tempfile.TemporaryDirectory() as directory_name:
+        database_path = pathlib.Path(directory_name) / "events.db"
+
+        store = await SqliteEventStore.open(database_path)
+
+        try:
+            yield store
+        finally:
+            await store.aclose()
+
+
+EVENT_STORE_FACTORIES = [
+    pytest.param(open_memory_store, id="memory"),
+    pytest.param(open_sqlite_store, id="sqlite"),
+]
 
 
 @pytest.fixture(scope="module", params=EVENT_STORE_FACTORIES)
@@ -1043,3 +1083,64 @@ async def test_a_history_appended_in_random_batches_reads_back_and_folds_the_sam
         known_chats = await store.chats()
 
         assert known_chats == [history.chat_id]
+
+
+async def test_an_empty_append_with_a_stale_version_is_still_refused(
+    event_store: EventStore,
+) -> None:
+    """An empty batch is still held to ``expected_version``, because the caller's bug is the point.
+
+    The port says so in as many words: a caller who names the wrong version has a bug whether or
+    not it brought any events, and accepting it quietly hides the second writer the check exists to
+    catch. Nothing tested it — the empty-append test only ever passes a correct version — which is
+    how a store could have waived the check for empty batches and stayed green.
+    """
+    first_batch = build_events(CHAT_ID, 2, "stale")
+
+    await event_store.append(CHAT_ID, first_batch, 0)
+
+    no_events: list[Event] = []
+
+    with pytest.raises(ConcurrencyError) as refusal:
+        await event_store.append(CHAT_ID, no_events, 0)
+
+    assert refusal.value.expected_version == 0
+
+    assert refusal.value.actual_version == 2
+
+    unchanged_version = await event_store.version(CHAT_ID)
+
+    assert unchanged_version == 2
+
+
+async def test_a_batch_breaking_two_rules_reports_the_version_conflict_first(
+    event_store: EventStore,
+) -> None:
+    """When a batch is both stale and holds a duplicate id, the version conflict is what is raised.
+
+    The precedence is deliberate and documented in the memory store — version, then chat, then ids
+    — because a stale version means a second writer and that is the more urgent fact: the duplicate
+    may only exist *because* the caller was working from an old read. Nothing tested the ordering,
+    so a store was free to report either, and a mutant that moved the version check after the write
+    survived every contract test.
+    """
+    first_batch = build_events(CHAT_ID, 2, "both")
+
+    await event_store.append(CHAT_ID, first_batch, 0)
+
+    repeat_of_a_stored_event = first_batch[0]
+
+    doubly_invalid = [repeat_of_a_stored_event]
+
+    with pytest.raises(ConcurrencyError) as refusal:
+        await event_store.append(CHAT_ID, doubly_invalid, 0)
+
+    assert refusal.value.actual_version == 2
+
+    unchanged_version = await event_store.version(CHAT_ID)
+
+    assert unchanged_version == 2
+
+    unchanged_read = await event_store.read(CHAT_ID)
+
+    assert stored_event_ids(unchanged_read) == stored_event_ids(await event_store.read(CHAT_ID))

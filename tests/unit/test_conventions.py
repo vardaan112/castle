@@ -925,6 +925,27 @@ def collect_subpackage_names() -> list[str]:
     return collected_names
 
 
+def load_pytest_options() -> dict[str, Any]:
+    """Return the pytest settings declared in pyproject.toml.
+
+    Returns:
+        The ``[tool.pytest.ini_options]`` table.
+    """
+    source_root = find_source_tree_root()
+
+    repo_root = source_root.parent
+
+    config_path = repo_root / "pyproject.toml"
+
+    config_text = config_path.read_text(encoding="utf-8")
+
+    config_table = tomllib.loads(config_text)
+
+    pytest_options: dict[str, Any] = config_table["tool"]["pytest"]["ini_options"]
+
+    return pytest_options
+
+
 def load_import_contracts() -> list[dict[str, Any]]:
     """Return the import-linter contracts declared in pyproject.toml."""
     source_root = find_source_tree_root()
@@ -1828,3 +1849,40 @@ def test_no_source_file_parses_a_post_key_to_find_a_request() -> None:
     )
 
     assert findings == [], failure_message
+
+
+def test_the_suite_treats_warnings_as_errors() -> None:
+    """A warning has to fail the build, and nothing else in the suite can notice if it stops.
+
+    Deleting ``filterwarnings = ["error"]`` makes every test strictly more permissive, so no test
+    fails and the setting's loss is invisible. That is the same shape as the coverage bars a report
+    merely asserted: a guarantee nothing checks is a guarantee that quietly goes away. This reads
+    the setting out of ``pyproject.toml`` the way the import contracts are already read.
+    """
+    pytest_options = load_pytest_options()
+
+    declared_filters = pytest_options.get("filterwarnings")
+
+    missing_message = (
+        "pyproject.toml must set filterwarnings = ['error'] under [tool.pytest.ini_options], so a "
+        "warning fails the build instead of scrolling past"
+    )
+
+    assert declared_filters is not None, missing_message
+
+    filter_list: list[str] = list(declared_filters)
+
+    assert "error" in filter_list, missing_message
+
+    ignoring_filters: list[str] = []
+
+    for one_filter in filter_list:
+        if one_filter.startswith("ignore"):
+            ignoring_filters.append(one_filter)
+
+    suppression_message = (
+        f"pyproject.toml suppresses warnings without a recorded reason: {ignoring_filters}. Every "
+        f"suppression needs a DECISIONS.md row saying why, so add the row and then list it here."
+    )
+
+    assert ignoring_filters == [], suppression_message

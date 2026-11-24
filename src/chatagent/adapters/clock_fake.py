@@ -26,6 +26,7 @@ single instant forever does not let either of them finish.
 """
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable, Sized
 from datetime import UTC, datetime, timedelta
 
@@ -69,6 +70,31 @@ def _ready_callback_count(running_loop: asyncio.AbstractEventLoop) -> int:
     queued_count = len(ready_queue)
 
     return queued_count
+
+
+def _reject_negative_seconds_without_leaking(awaitable: object, seconds: float) -> None:
+    """Reject a negative budget, closing the awaitable first so nothing is left un-awaited.
+
+    A caller who passes a bare coroutine with a negative budget gets the right error either way, but
+    raising before the coroutine is ever awaited leaves it un-awaited, which Python reports as a
+    ``RuntimeWarning``. Under ``filterwarnings = ["error"]`` that warning becomes a second,
+    confusing failure on top of the real one, so the coroutine is closed here. A task or a future
+    is already scheduled and is left alone: closing it is not this function's business.
+
+    Args:
+        awaitable: The work the caller handed over, which may be a coroutine.
+        seconds: The budget the caller asked for.
+
+    Raises:
+        ValueError: If seconds is negative.
+    """
+    if seconds >= ZERO_SECONDS:
+        return
+
+    if inspect.iscoroutine(awaitable):
+        awaitable.close()
+
+    _check_seconds_not_negative(seconds)
 
 
 def _as_utc_instant(moment: datetime) -> datetime:
@@ -356,7 +382,7 @@ class FakeClock:
             TimeoutError: If the deadline passes first.
             ValueError: If seconds is negative.
         """
-        _check_seconds_not_negative(seconds)
+        _reject_negative_seconds_without_leaking(awaitable, seconds)
 
         deadline = self._now + timedelta(seconds=seconds)
 

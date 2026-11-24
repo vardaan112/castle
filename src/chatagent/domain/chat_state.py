@@ -45,17 +45,24 @@ unrepresentable. ``unblockable`` is the other side of the same rule and delibera
 mirror: creation refuses a dependency that has already finished, while a waiting request is
 unblocked only once every dependency has.
 
-Two pure helpers read the state and change nothing. ``unblockable`` names the waiting requests the
-actor may queue, which it does in part 4.2, and ``requeue_on_recovery`` names the running requests
-part 9.1 starts again. Both walk ``request_order``, so the ids come back in ``seq`` order and
-cannot disagree with it.
+Three pure helpers read the state and change nothing. ``unblockable`` names the waiting requests
+the actor may queue, which it does in part 4.2, and ``requeue_on_recovery`` names the running
+requests part 9.1 starts again. Both walk ``request_order``, so the ids come back in ``seq`` order
+and cannot disagree with it. ``request_for_platform_message`` answers which request one of the
+bot's own messages carried the answer to, which part 4.1's reply-to rule asks of every reply.
 
 Nothing here de-duplicates by ``event_id``. Spec section 5 puts ``event_id UNIQUE`` in the store,
 so ids are unique by construction in part 2.3 and a log that replays one event twice is a broken
 store rather than something the projection absorbs; ``version`` therefore counts events applied.
-Nothing here parses a ``post_key`` to find the request a post answers either: ``PostIntended``
-carries ``request_id`` outright, and the whole event stays in ``pending_posts`` until its post is
-confirmed.
+
+Nothing here parses a ``post_key`` either. ``PostIntended`` carries ``request_id`` outright, the
+whole event stays in ``pending_posts`` until its post is confirmed, and ``post_requests`` keeps
+the key-to-request mapping afterwards, which is what ``request_for_platform_message`` reads to
+walk from one of the bot's own messages back to the request it answered. Spec section 9 writes
+the key as ``f"{request_id}:{revision}:{part}"``, so splitting it on a colon would answer the
+same question in one line and is exactly what this module does not do: the format belongs to the
+outbox, and a parsed key would be a second source of truth about which request a post answered
+that drifts the moment the outbox changes it.
 
 ``ChatState`` holds real dictionaries, so ``frozen=True`` stops a field being rebound and stops
 nothing else: the dictionaries inside a frozen state stay mutable. Nothing here mutates one, every
@@ -130,6 +137,7 @@ __all__ = [
     "OpenQuestion",
     "empty",
     "fold",
+    "request_for_platform_message",
     "requeue_on_recovery",
     "unblockable",
 ]
@@ -284,6 +292,12 @@ class ChatState(BaseModel):
     worker produced survives a rebuild and the release decision can stay pure. Every other index
     is keyed the way its events name it, and no field carries a default, so a new one fails loudly
     at every construction site rather than defaulting into silence.
+
+    ``post_requests`` says which request each post answers, or ``None`` for one that answers no
+    single request, such as an ack. It is written when the post is intended and **kept** when the
+    post is confirmed, which is the point of it: ``pending_posts`` loses the entry at that moment,
+    and the question "which request did this message of ours answer" is asked long afterwards,
+    when somebody replies to it.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -309,6 +323,8 @@ class ChatState(BaseModel):
     pending_posts: dict[PostKeyField, PostIntended]
 
     confirmed_posts: dict[PostKeyField, MessageIdField]
+
+    post_requests: dict[PostKeyField, RequestIdField | None]
 
     bot_messages: dict[MessageIdField, PostKeyField]
 
@@ -352,41 +368,42 @@ def _request_order_with(state: ChatState, created: Request) -> tuple[RequestId, 
     Intake runs as a separate task per burst, so two decisions can come back in the other order
     and a created request can carry a lower ``seq`` than one already in the order. Sorting by the
     stamped position rather than appending keeps the order in ``seq`` order whichever way the
-    decisions land, and the position in the current order breaks a tie between two requests that
-    came from the same message.
+    decisions land.
+
+    There is no tie-break, because a tie cannot arrive: ``_check_seq_is_not_already_taken`` has
+    already refused a request at a position another one holds, so ``seq`` is a key over this
+    chat's requests and sorting by it alone is a total order. Part 1.6 broke a tie by position in
+    the current order instead, which claimed an order for two requests that the outbox had no
+    order for; the sweep found the claim unexercised, and the answer was the rule rather than a
+    better tie-break.
 
     Args:
         state: The state before the request was created.
-        created: The request the creation event carries.
+        created: The request the creation event carries, at a seq no other request holds.
 
     Returns:
         Every request id, the new one included, in the order their messages arrived.
     """
-    orderable_entries: list[tuple[Seq, int, RequestId]] = []
-
-    position = 0
+    request_id_by_seq: dict[Seq, RequestId] = {}
 
     for existing_id in state.request_order:
         existing_request = state.requests[existing_id]
 
-        existing_entry = (existing_request.seq, position, existing_id)
+        request_id_by_seq[existing_request.seq] = existing_id
 
-        orderable_entries.append(existing_entry)
+    request_id_by_seq[created.seq] = created.request_id
 
-        position = position + 1
+    ordered_seqs: list[Seq] = []
 
-    created_entry = (created.seq, position, created.request_id)
+    for one_seq in request_id_by_seq:
+        ordered_seqs.append(one_seq)
 
-    orderable_entries.append(created_entry)
-
-    orderable_entries.sort()
+    ordered_seqs.sort()
 
     ordered_ids: list[RequestId] = []
 
-    for one_entry in orderable_entries:
-        entry_request_id = one_entry[2]
-
-        ordered_ids.append(entry_request_id)
+    for one_seq in ordered_seqs:
+        ordered_ids.append(request_id_by_seq[one_seq])
 
     new_order = tuple(ordered_ids)
 
@@ -412,6 +429,7 @@ class _StateChanges(TypedDict, total=False):
     open_questions: dict[UserId, OpenQuestion]
     pending_posts: dict[PostKey, PostIntended]
     confirmed_posts: dict[PostKey, MessageId]
+    post_requests: dict[PostKey, RequestId | None]
     bot_messages: dict[MessageId, PostKey]
 
 
@@ -612,6 +630,35 @@ def _check_request_comes_from_a_received_message(state: ChatState, created: Requ
         raise StateError(mismatched_message)
 
 
+def _check_seq_is_not_already_taken(state: ChatState, created: Request) -> None:
+    """Raise unless the arrival position a request claims is one no other request of ours holds.
+
+    ``seq`` is the request's place in the chat's arrival order, and spec section 9 releases
+    answers strictly by it, so two requests at one position are two requests the outbox has no
+    order for. In the real system a message originates at most one request and a request takes its
+    message's ``seq``, so a duplicate is a log no actor could have written. Enforcing it here
+    makes ``seq`` a key over this chat's requests, which is what lets ``_request_order_with`` sort
+    by it with no tie-break and what makes a cycle through ``depends_on`` unrepresentable.
+
+    Args:
+        state: The state before the creation.
+        created: The request the creation event carries.
+
+    Raises:
+        StateError: If another request of this chat is already stamped with that seq.
+    """
+    for one_request_id in state.request_order:
+        one_request = state.requests[one_request_id]
+
+        if one_request.seq == created.seq:
+            taken_message = (
+                f"request {created.request_id} is stamped seq {created.seq}, which request "
+                f"{one_request_id} already holds"
+            )
+
+            raise StateError(taken_message)
+
+
 def _check_dependencies_can_still_finish(state: ChatState, created: Request) -> None:
     """Raise unless every request this one waits for exists, is unfinished and came earlier.
 
@@ -683,8 +730,8 @@ def _request_created_changes(state: ChatState, event: RequestCreated) -> _StateC
 
     Raises:
         StateError: If this chat has already created a request with that id, the origin message is
-            unknown or stamped with another position, or a dependency is unknown, finished or not
-            earlier than the request.
+            unknown or stamped with another position, another request already holds that position,
+            or a dependency is unknown, finished or not earlier than the request.
         IllegalTransition: If the request is not a consistent new request.
     """
     created_id = event.request.request_id
@@ -697,6 +744,8 @@ def _request_created_changes(state: ChatState, event: RequestCreated) -> _StateC
         raise StateError(duplicate_message)
 
     _check_request_comes_from_a_received_message(state, event.request)
+
+    _check_seq_is_not_already_taken(state, event.request)
 
     _check_dependencies_can_still_finish(state, event.request)
 
@@ -717,14 +766,19 @@ def _post_intended_changes(state: ChatState, event: PostIntended) -> _StateChang
     A post key is the outbox's promise that one post is sent once, so a key that is already
     pending or already confirmed means the promise was made twice.
 
+    ``post_requests`` is written here from the event's own ``request_id``, which is ``None`` for a
+    post that answers no single request. The whole event is in ``pending_posts`` as well, so the
+    mapping is a second copy of one field of it for as long as the post is pending; what it is for
+    is afterwards, because ``PostConfirmed`` drops the pending entry and keeps this one.
+
     Args:
         state: The state before the event.
         event: The PostIntended event.
 
     Returns:
-        The new pending posts, plus the new request index and held answers when the post names a
-        request. A full answer moves its request to POSTED, which is one of the three moments an
-        answer stops being held.
+        The new pending posts and the new key-to-request mapping, plus the new request index and
+        held answers when the post names a request. A full answer moves its request to POSTED,
+        which is one of the three moments an answer stops being held.
 
     Raises:
         StateError: If the post key is already pending or already confirmed, or the post names a
@@ -749,9 +803,14 @@ def _post_intended_changes(state: ChatState, event: PostIntended) -> _StateChang
 
     new_pending_posts = _mapping_with(state.pending_posts, post_key, event)
 
-    changes: _StateChanges = {"pending_posts": new_pending_posts}
-
     answered_request_id = event.request_id
+
+    new_post_requests = _mapping_with(state.post_requests, post_key, answered_request_id)
+
+    changes: _StateChanges = {
+        "pending_posts": new_pending_posts,
+        "post_requests": new_post_requests,
+    }
 
     if answered_request_id is not None:
         posted_changes = _transition_changes(state, answered_request_id, event)
@@ -770,6 +829,12 @@ def _post_confirmed_changes(state: ChatState, event: PostConfirmed) -> _StateCha
     id of the message it reacted to, which belongs to a person. Indexing that would claim a user's
     message was written by the bot, and two reactions on one message would claim it twice, so a
     reaction moves to ``confirmed_posts`` and is left out of ``bot_messages``.
+
+    ``post_requests`` is deliberately not touched. The pending entry goes, because the outbox is
+    done with it, and the mapping from the key to the request it answered stays, because that is
+    what a reply to one of the bot's own messages has to be resolved against later, long after the
+    post was confirmed. Dropping it here would make ``request_for_platform_message`` answer only
+    for posts that are still in flight, which is precisely the set it is never asked about.
 
     Args:
         state: The state before the event.
@@ -894,6 +959,49 @@ def _clarification_closed_changes(
     return changes
 
 
+def _attempts_after_worker_started(state: ChatState, event: WorkerStarted) -> dict[RequestId, int]:
+    """Return the attempt counts after one worker started, refusing a number out of step.
+
+    The count is the chat's own, so the attempt a worker carries has to be the one after it: spec
+    section 5 re-queues a running request "at attempt + 1", and section 8's retry budget is spent
+    by attempts, so a number that disagrees with the count means the budget is being spent against
+    a different ledger than the one being checked.
+
+    A hedge is numbered against the same counter as any other attempt, because it is one: it runs
+    a second worker, it costs a second model call, and the budget has to see both. That also makes
+    the pair ordered, since the second of two workers started from one stale read of the counter
+    would otherwise claim the number the first already took.
+
+    Args:
+        state: The state before the event.
+        event: The WorkerStarted event, whose attempt must be the next one for its request.
+
+    Returns:
+        The attempt counts with this request's raised by one.
+
+    Raises:
+        StateError: If the attempt is not one past the count this chat has recorded.
+    """
+    request_id = event.request_id
+
+    previous_attempts = state.attempts.get(request_id, 0)
+
+    expected_attempt = previous_attempts + 1
+
+    if event.attempt != expected_attempt:
+        out_of_step_message = (
+            f"worker {event.worker_id} started request {request_id} as attempt {event.attempt} "
+            f"while this chat has recorded {previous_attempts} attempts and expects "
+            f"attempt {expected_attempt}"
+        )
+
+        raise StateError(out_of_step_message)
+
+    new_attempts = _mapping_with(state.attempts, request_id, expected_attempt)
+
+    return new_attempts
+
+
 def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChanges:
     """Return the changes an event that names one request makes to the request index.
 
@@ -901,6 +1009,11 @@ def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChan
     before this function, because they only raise the version: spec section 5 rebuilds a chat by
     folding every event from version 0, so a projection that refused to replay an event which by
     rule changes nothing would turn a harmless inconsistency into a chat that can never be rebuilt.
+
+    The attempt number is checked after the move, not before. Whether a worker may start this
+    request at all belongs to the state machine, so a start that no state allows is still reported
+    as the illegal transition it is rather than as a counter that is out of step, and the counter
+    is only read once the start is one the rules admit.
 
     Args:
         state: The state before the event.
@@ -910,7 +1023,8 @@ def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChan
         The new request index and held answers, plus the new attempt counts when a worker started.
 
     Raises:
-        StateError: If this chat has never created the request the event names.
+        StateError: If this chat has never created the request the event names, or a worker
+            started it at an attempt that is not the next one.
         IllegalTransition: If no rule allows the event in the request's current state.
     """
     request_id = event.request_id
@@ -918,11 +1032,7 @@ def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChan
     changes = _transition_changes(state, request_id, event)
 
     if isinstance(event, WorkerStarted):
-        previous_attempts = state.attempts.get(request_id, 0)
-
-        started_attempts = previous_attempts + 1
-
-        new_attempts = _mapping_with(state.attempts, request_id, started_attempts)
+        new_attempts = _attempts_after_worker_started(state, event)
 
         changes["attempts"] = new_attempts
 
@@ -1071,6 +1181,8 @@ def empty(chat_id: ChatId) -> ChatState:
 
     no_confirmed_posts: dict[PostKey, MessageId] = {}
 
+    no_post_requests: dict[PostKey, RequestId | None] = {}
+
     no_bot_messages: dict[MessageId, PostKey] = {}
 
     empty_state = ChatState(
@@ -1085,6 +1197,7 @@ def empty(chat_id: ChatId) -> ChatState:
         open_questions=no_open_questions,
         pending_posts=no_pending_posts,
         confirmed_posts=no_confirmed_posts,
+        post_requests=no_post_requests,
         bot_messages=no_bot_messages,
     )
 
@@ -1178,7 +1291,8 @@ def unblockable(state: ChatState) -> tuple[RequestId, ...]:
     is recorded rather than decided here.
 
     The walk is over ``request_order``, which is kept in seq order, so the ids come back in seq
-    order with the same tie-break between two requests at one seq.
+    order, and no two of them share a seq because the fold refuses a request at a position
+    another one holds.
 
     Args:
         state: The state to read.
@@ -1234,3 +1348,38 @@ def requeue_on_recovery(state: ChatState) -> tuple[RequestId, ...]:
     to_requeue = tuple(running_ids)
 
     return to_requeue
+
+
+def request_for_platform_message(state: ChatState, message_id: MessageId) -> RequestId | None:
+    """Return the request one of the bot's own messages answered, or None if it answered none.
+
+    The route is two lookups the fold has already recorded: ``bot_messages`` takes the platform id
+    the gateway gave a post back to the post key it was sent under, and ``post_requests`` takes
+    that key to the request the post answered. Part 4.1 reads it to tell what a reply to one of
+    our messages is a reply *to*.
+
+    The key is not parsed. Spec section 9 writes it as ``f"{request_id}:{revision}:{part}"``, so
+    splitting it on the first colon would get the same answer with no state at all, and that is
+    the thing this function exists not to do: the format belongs to the outbox, nothing validates
+    it, and a parsed key would be a second source of truth about which request a post answered
+    that goes wrong silently the moment the outbox changes the format or a request id contains a
+    colon. ``PostIntended`` carries the request outright, so the mapping is carried in state.
+
+    Args:
+        state: The state to read.
+        message_id: A platform message id, which may be one of the bot's or one of a person's.
+
+    Returns:
+        The request the post answered, or None when this chat never sent a post under that id, or
+        the post it sent answered no one request, which is every ack, status and reaction.
+    """
+    post_key = state.bot_messages.get(message_id)
+
+    if post_key is None:
+        no_post_of_ours = None
+
+        return no_post_of_ours
+
+    answered_request_id = state.post_requests.get(post_key)
+
+    return answered_request_id

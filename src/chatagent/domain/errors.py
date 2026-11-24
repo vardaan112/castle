@@ -88,13 +88,14 @@ class StateError(DomainError):
     chat as a whole cannot take the event. The projection raises it when the event belongs to
     another chat; when a message arrives out of the order it was stamped with or repeats an id;
     when an event names a request the chat never created, or creates one it has already created;
-    when a request is created from a message the chat never received or at a seq that message does
-    not carry; when a request is created on a dependency that does not exist, has already
-    finished, or is not earlier than the request itself; when a request is unblocked while a
-    dependency of its own has not finished; when a post key is intended while already pending or
-    already confirmed, or confirmed without having been intended; and when a user is asked a
-    second clarifying question while the first is still open, or a question is closed that was
-    never open.
+    when a request is created from a message the chat never received, at a seq that message does
+    not carry, or at a seq another request of the same chat already holds; when a request is
+    created on a dependency that does not exist, has already finished, or is not earlier than the
+    request itself; when a request is unblocked while a dependency of its own has not finished;
+    when a worker starts a request at any attempt but the one after the chat's own count of them;
+    when a post key is intended while already pending or already confirmed, or confirmed without
+    having been intended; and when a user is asked a second clarifying question while the first is
+    still open, or a question is closed that was never open.
 
     All of those are impossible in a log the actor wrote, so one means a corrupted or mis-routed
     log rather than a race. A clarification whose window runs backwards used to be the exception,

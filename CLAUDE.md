@@ -10,9 +10,8 @@ a fake.
 **`SPEC.md` is the source of truth.** Read it before acting on any part prompt. Never edit `SPEC.md`
 unless explicitly told to. If the spec and this file disagree, the spec wins and this file is wrong.
 
-**One session per checkout.** Two Claude sessions shared this checkout once and each read the
-other's writes as its own subagent misbehaving; the test files were overwritten five times. A
-second session takes its own copy of the tree, or waits for the first to finish.
+**One session per checkout.** Two sessions shared this tree once, each read the other's writes as a
+misbehaving subagent, and test files were overwritten five times. A second session takes its own copy.
 
 **This file's own size cap is 200 lines.** Shorten the prose to stay under it, never a rule: a rule
 that no longer fits goes in full and something else gets tightened.
@@ -28,15 +27,15 @@ that no longer fits goes in full and something else gets tightened.
 | `make imports` | `lint-imports`, the seven import contracts |
 | `make test` | `pytest` with branch coverage |
 | `make coverage` | the two coverage gates, over the data `make test` left behind |
-| **`make check`** | lint + type + imports + test + coverage, the gate for every part |
+| **`make check`** | lint + type + imports + test + coverage: the gate for every part |
 | `make deep` | the whole suite under the deep Hypothesis profile |
 
 Hypothesis profiles, chosen by `HYPOTHESIS_PROFILE`: `default` (derandomized, 200 examples) keeps
 `make check` reproducible; `deep` (randomized, 2000) is `make deep`. An unregistered name fails
-loudly at conftest import rather than falling back. A property that generates a whole chat history
-takes `@slow_property` from `tests/conftest.py`: 40 examples under `default`, the profile's own
-2000 under `deep`. Never write `@settings(max_examples=N)` on a test — it **overrides** the
-profile, so that number caps the deep run too.
+loudly at conftest import. A 120 s `pytest-timeout` turns a hang into a failure with a stack
+dump; `make deep` uses 900 s, since a property at 2000 examples passes 120 s honestly. A property
+generating a whole chat history takes `@slow_property`: 40 under `default`, 2000 under `deep`.
+Never `@settings(max_examples=N)` on a test — it **overrides** the profile, capping `make deep`.
 
 ## The loop for every part
 
@@ -51,10 +50,16 @@ profile, so that number caps the deep run too.
    4.3 on add a fourth, **concurrency reviewer** (races, missing cancellation, unawaited tasks,
    anything that could post twice). Every finding is fixed or explicitly declined with a reason.
 5. **Gate.** `make check` must pass.
-6. **Decisions.** Append this part's rows to `DECISIONS.md` (`date | part | decision | reason |
-   status`) **before** writing the report: one row for every spec deviation, every declined sweep
-   finding and every known limit, and a status change on any row this part supersedes.
-7. **Report.** Print the report in the exact format below.
+6. **Decisions.** Append this part's rows **before** writing the report, and change the status of
+   any row this part supersedes. Two files, and which one a row goes in is not a style choice:
+   `DECISIONS.md` (`date | part | decision | reason | status`) takes **spec deviations and design
+   rulings**, plus a question nobody can answer yet, marked `NEEDS-REVIEW`. `KNOWN_LIMITS.md`
+   (`area | limit | why accepted | what would fix it`) takes **declined sweep findings and known
+   limits**. The fourth column is the point of the split: a limit nobody wrote an exit for is a
+   limit that becomes a defect later, discovered by whoever trips over it.
+7. **Report.** Print the report in the exact format below, and write it to `.reports/part-X.Y.md`.
+   **`.reports/` is gitignored and never committed**: a report is working notes, not a repo
+   artifact, and an explicit `sl add` overrides the ignore, which is how three once got tracked.
 8. **Verify.** The report is checked, then the part is committed.
 
 ## Report format
@@ -86,17 +91,16 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 ## Design conventions
 
 - `domain/` is pure: no I/O, no asyncio, no clock or random calls.
-- Never call `datetime.now()`, `uuid4()`, `random` or `asyncio.sleep` outside adapters.
-- Every state change is a new event type in `events.py`, plus a state machine table row, plus a test.
+- Never call `datetime.now()`, `uuid4()`, `random` or `asyncio.sleep` outside `adapters/`.
+- Every state change is a new event type in `events.py`, a state machine row, and a test.
 - `ChatState.version` and the `EventStore`'s versions both count **events applied**, so an empty
   chat is version 0 and the first event in a chat has version 1.
 - Only `ChatActor` appends events or posts; workers and intake return values.
 - Every log line carries `chat_id`, `request_id`, `revision`.
 - Pydantic models are frozen and set `extra="forbid"`. Both are checked for every model in the
   package by `test_conventions.py`. No dicts crossing module boundaries.
-- `model_construct()` runs no validation at all: a known limit, not a defended path. Build models
-  through their constructors. A test may use it only to build a deliberately invalid input no
-  constructor would accept, and says which rule it is evading.
+- `model_construct()` runs no validation: build models through their constructors. A test may use
+  it only for a deliberately invalid input, and says which rule it evades.
 - Tests build every domain value and event through `tests/builders.py`, the one place that names
   a model's fields for a test of anything other than that model: a model's own unit test builds
   its own subject, because the validation a builder routes around is what that test is about.
@@ -109,11 +113,12 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
   re-validates, so every field alias and model validator runs again. A bare `model_copy()` replaces
   nothing and stays allowed. It is an `ast` rule, so `model_copy(**changes)` with the update hidden
   in a dict is evasion: a known limit rather than a defence.
-- A new tool means four things: a Pydantic input model for its arguments, registration of that
-  tool in `tools.py`, a deterministic fixture for it in `market_fake.py`, and a cache TTL chosen
-  for how fast that tool's data goes stale.
-- New platform: implement `ChatGateway` and pass the gateway contract tests in
-  `tests/unit/test_gateway_contract.py`.
+- A new tool: a Pydantic input model, registration in `tools.py`, a `market_fake.py` fixture, a TTL.
+- New platform: implement `ChatGateway` and pass `tests/contracts/gateway_contract.py`. **Every
+  multi-adapter contract suite lives in `tests/contracts/`**, overriding `SPEC.md`'s path for that
+  one. Copy `event_store_contract.py`: module-level tests behind a factory fixture. Use the clock
+  suite's class-per-adapter shape only when adapters differ by a *method* the suite calls, and a
+  harness only when the port lacks an operation the suite needs.
 
 ## Naming
 

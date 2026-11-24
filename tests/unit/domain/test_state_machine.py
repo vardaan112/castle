@@ -1033,6 +1033,7 @@ def build_result_discarded(request: Request) -> ResultDiscarded:
         request_id=request.request_id,
         revision=request.revision,
         reason="stale_revision",
+        worker_id=WORKER_ID,
     )
 
     return event
@@ -2202,10 +2203,6 @@ def test_posted_amend_rejected_stays_posted() -> None:
     assert result == request
 
 
-AMEND_REJECTED_REASONS: list[str] = ["already_posted", "request_terminal"]
-
-
-@pytest.mark.parametrize("reason", AMEND_REJECTED_REASONS)
 @pytest.mark.parametrize(
     "state",
     [
@@ -2217,15 +2214,16 @@ AMEND_REJECTED_REASONS: list[str] = ["already_posted", "request_terminal"]
         RequestState.FAILED,
     ],
 )
-def test_amend_rejected_outside_posted_is_illegal(state: RequestState, reason: str) -> None:
-    """POSTED is the only state an AmendRejected is legal in, whichever cause it names.
+def test_amend_rejected_outside_posted_is_illegal(state: RequestState) -> None:
+    """POSTED is the only state an AmendRejected is legal in, CANCELLED and FAILED included.
 
-    ``request_terminal`` was added to the reason's closed set in this part, which names a cause -
-    the request was cancelled or failed - that the rule table still refuses. The table was not
-    widened, because the requirement says every other row stands and widening it would invent a
-    transition nobody specified. So the literal exists and no legal history can carry it today,
-    and that choice is pinned here rather than left to be rediscovered: a later part that decides
-    what an amend on a terminal request produces will have to change this test on purpose.
+    The behaviour is unchanged from part 1.6 and the vocabulary is not. 1.6 carried a second
+    reason, ``request_terminal``, for an amend that arrives on a request that was cancelled or
+    failed, and kept this test refusing the event in exactly those states, so the literal named a
+    cause no legal history could ever write. B1 removed the literal rather than widening the
+    table, because which state admits the event is the rule and the reason is only its label.
+    What this test pins is the rule: a later part that decides what an amend on a terminal
+    request produces has to change this test on purpose, and add the reason beside the row.
     """
     request = build_request_in(state)
 
@@ -2234,7 +2232,7 @@ def test_amend_rejected_outside_posted_is_illegal(state: RequestState, reason: s
     event = make_amend_rejected(
         **arguments,
         request_id=request.request_id,
-        reason=reason,
+        reason="already_posted",
         follow_up_request_id=FOLLOW_UP_REQUEST_ID,
     )
 

@@ -242,6 +242,36 @@ def explore_chat_histories(tally: CoverageTally, strategy: SearchStrategy[ChatHi
     run_property(explore)
 
 
+def survey_chat_histories(tally: CoverageTally, strategy: SearchStrategy[ChatHistory]) -> None:
+    """Run one chat-level strategy to the profile's own budget, recording what it reached.
+
+    This is the measurement a *floor* needs, and it is deliberately five times the slow budget
+    under the gate's profile. The slow budget exists because a history-generating property is two
+    orders of magnitude dearer than a value draw, and forty examples is plenty for a property
+    that has to hold of every example. A floor is a different kind of claim: it is a statement
+    about the *distribution* of what a run of random walks happens to reach between them, and
+    forty walks of a weighted random generator put that number anywhere in a wide band. Measured
+    over thirty independent streams at forty examples, the uniform walk fired between five and
+    eleven rows of ``TRANSITIONS``; over fifty streams at the profile's two hundred, between nine
+    and sixteen. The floors in the test below sit under the second band and inside the first,
+    which is the whole reason this function exists rather than another call to the one above.
+
+    It takes no ``@settings`` of its own, so ``make deep`` runs it at the deep profile's own two
+    thousand like everything else.
+
+    Args:
+        tally: Where to record what the strategy reached.
+        strategy: The chat-level strategy to survey.
+    """
+    chat_strategy = strategy
+
+    @given(chat_strategy)
+    def survey(history: ChatHistory) -> None:
+        tally_history(tally, history.chat_id, chat_history_events(history))
+
+    run_property(survey)
+
+
 def explore_request_histories(tally: CoverageTally, strategy: SearchStrategy[LegalHistory]) -> None:
     """Run one request-level strategy to the slow budget, recording what it reached."""
     request_strategy = strategy
@@ -382,13 +412,40 @@ def test_the_uniform_chat_walk_carries_most_of_the_coverage_on_its_own() -> None
     leave the headline test blind to the uniform walk quietly ceasing to produce anything, which
     is the failure mode this part exists to close.
 
-    So this is the uniform chat walk measured on its own, at the gate's forty examples: nine of
-    the seventeen rows, six of the seven states and nineteen of the twenty-one event types. The
-    assertions are floors several below those numbers rather than equalities, because the walk is
-    weighted and random and pinning its exact reach would fail on any change to a weight. What a
-    floor cannot survive is the walk going quiet, which is the thing being guarded against. The
-    floors are stated here and the exact rows are not, because which particular rare row a given
-    seed happens to fire is not a property of the generator.
+    So this is the uniform chat walk measured on its own, at the profile's own budget. Over thirty
+    independent randomized streams it fired eight to sixteen of the seventeen rows, reached five to
+    seven of the seven states and built eighteen to twenty-one of the twenty-one event types, and
+    no stream failed a floor. The margin is not uniform: the row and type floors sit one to three
+    under the band, but one stream reached exactly five states, so the state floor is touched by
+    the band's lower edge rather than cleared by it. The assertions are floors under those bands
+    rather than equalities,
+    because the walk is weighted and random and pinning its exact reach would fail on any change
+    to a weight. What a floor cannot survive is the walk going quiet, which is the thing being
+    guarded against. The floors are stated here and the exact rows are not, because which
+    particular rare row a given seed happens to fire is not a property of the generator.
+
+    The budget is the profile's own rather than the slow one, and part B1 is why. Part 1.6 read
+    these three numbers off the single derandomized seed the gate runs at forty examples, where
+    they were nine, six and nineteen, and set the floors just under them. All three floors were
+    in fact above the generator's own minimum at that budget: measured over thirty streams of
+    forty examples the walk fired as few as five rows, reached as few as four states and built as
+    few as fifteen event types. B1 then removed one draw from every ``WorkerStarted`` it emits,
+    because the attempt is now the chat's count plus one rather than a number drawn at random,
+    which re-rolled the gate's stream and dropped it to six rows - and the test failed without
+    the generator having lost any reach at all, its distribution being the same before and after.
+    So the measurement moved to ``survey_chat_histories`` and the floors stayed exactly where
+    1.6 put them. Lowering them was the one answer not available: this file exists because four
+    earlier parts shipped a green gate over a generator that could not reach what it claimed.
+
+    What the larger budget actually bought is not sensitivity. Measured both ways, it buys
+    *stability*: at forty examples the floors failed three of twenty healthy randomized streams, so
+    they sat inside the generator's own healthy band and only ``derandomize=True`` kept the gate
+    green. At two hundred they sit below it. The cost is honest and worth stating — this is a
+    liveness check, not a coverage check. It survives the walk being cut from six-to-twenty-four
+    steps to five-to-seven, losing four rows, and only fires once the walk collapses to about four
+    steps. Catching mild degradation would need a different instrument: a floor on volume, or an
+    equality against the recorded reach of the gate's own stream, which would then need a
+    deliberate update every time a weight changed.
     """
     tally = CoverageTally()
 
@@ -397,7 +454,7 @@ def test_the_uniform_chat_walk_carries_most_of_the_coverage_on_its_own() -> None
     with pytest.MonkeyPatch.context() as patcher:
         patcher.setattr(state_machine, "TRANSITIONS", wrapped_table)
 
-        explore_chat_histories(tally, CHAT_HISTORIES)
+        survey_chat_histories(tally, CHAT_HISTORIES)
 
     row_count = len(tally.handler_rows)
 

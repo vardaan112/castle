@@ -139,12 +139,18 @@ RevisionField = Annotated[Revision, AfterValidator(make_revision)]
 UtcDatetime = Annotated[datetime, AfterValidator(validated_utc_datetime)]
 
 
-def evolve[M: BaseModel](model: M, **changes: Any) -> M:
+def evolve[M: BaseModel](model: M, /, **changes: Any) -> M:
     """Return a copy of a model with the given fields replaced, rebuilt through validation.
 
     ``model_copy(update=...)`` writes the new values straight into the copy, so neither the field
     aliases above nor any model validator ever sees them. This dumps the model, overlays the
     changes and validates the result, so every validator runs again on the new value.
+
+    The first parameter is positional-only, and the slash is load-bearing: a model carrying a field
+    named ``model`` would otherwise collide with it. ``ModelRequest`` has exactly that field, and
+    without the slash ``evolve(request, model="other")`` raises ``TypeError: evolve() got multiple
+    values for argument 'model'``. Since ``model_copy(update=...)`` is banned under ``src/``, there
+    would then be no sanctioned way to change that field at all.
 
     Args:
         model: The model to rebuild.
