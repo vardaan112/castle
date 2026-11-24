@@ -72,10 +72,12 @@ profile, so that number caps the deep run too.
 ```
 
 Coverage bar, enforced by `make coverage` rather than by reading the report: **100% line and
-branch on `domain/`**, **90% overall**, as two `coverage report --fail-under` runs. A
-`--fail-under=100` must really be 100, so a single partial branch fails the gate. `outbox` is held
-to 100% by this file and is not in the gate yet. Adapters that hit the network are excluded and
-tested by contract tests with fakes.
+branch on `domain/`** and on **`ports/`**, **100% on the adapters a part names** (each part adds its
+own files to that run's `--include`), **90% overall**. A `--fail-under=100` must really be 100, so a
+single partial branch fails the gate. A bar a report merely asserts is a bar that silently slips, so
+a part that promises 100% on a file puts that file in the gate. `outbox` is held to 100% by this
+file and is not in the gate yet. Adapters that hit the network are excluded and tested by contract
+tests with fakes.
 
 This repo is **Sapling**, not git: there is no `.git`. The report format above is reproduced from
 the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; likewise `sl status` for

@@ -192,3 +192,29 @@ async def test_cancelling_the_last_callback_of_an_instant_drops_its_loop_timer(
             live_timers.append(one_timer)
 
     assert len(live_timers) == 0
+
+
+async def test_an_instant_can_be_scheduled_again_once_its_callbacks_have_run(
+    clock: RealClock,
+) -> None:
+    """A fired instant is forgotten, or a later callback for it is never scheduled at all.
+
+    Callbacks for one instant share a single loop timer, and that timer is created only for the
+    first callback of the instant. If the group were still on file after it had run, a second
+    callback would join a group whose loop timer is already spent and would wait for ever.
+    """
+    recorder = CallbackRecorder()
+
+    already_passed = clock.now() - timedelta(seconds=1)
+
+    clock.call_at(already_passed, recorder.make_callback("first"))
+
+    await let_loop_run()
+
+    assert recorder.labels == ["first"]
+
+    clock.call_at(already_passed, recorder.make_callback("second"))
+
+    await let_loop_run()
+
+    assert recorder.labels == ["first", "second"]

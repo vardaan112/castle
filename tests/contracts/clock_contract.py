@@ -392,3 +392,68 @@ class ClockContract:
             waiter_task.result()
 
         assert inner_task.cancelled()
+
+    async def test_an_overdue_timer_does_not_set_the_clock_back(self, clock: Clock) -> None:
+        """A clock that stepped back inside a callback would break every ordering built on it.
+
+        The timer is overdue, so it fires at once, and its own instant is in the past: writing that
+        instant onto the clock would make a reading taken inside the callback earlier than one
+        taken before the timer was ever scheduled.
+        """
+        readings: list[datetime] = []
+
+        def record_the_reading() -> None:
+            one_reading = clock.now()
+
+            readings.append(one_reading)
+
+        reading_before = clock.now()
+
+        already_passed = reading_before - timedelta(seconds=1)
+
+        clock.call_at(already_passed, record_the_reading)
+
+        await self.let_seconds_pass(clock, TINY_DELAY_SECONDS)
+
+        await let_loop_run()
+
+        assert len(readings) == 1
+
+        reading_inside = readings[0]
+
+        assert reading_inside >= reading_before
+
+    async def test_work_that_ignores_its_cancellation_still_wins(self, clock: Clock) -> None:
+        """Both clocks hand back a value from work that swallowed the deadline's cancellation.
+
+        A deadline cancels the work; it cannot force work that catches the cancellation and
+        returns a value anyway. Both adapters let that value through, and a change that turned it
+        into a timeout on one of them would make the simulation disagree with production for any
+        worker with a cleanup path that answers.
+        """
+
+        async def swallow_and_answer() -> str:
+            try:
+                await clock.sleep(LONG_WAIT_SECONDS)
+            except asyncio.CancelledError:
+                swallowed_answer = "answered anyway"
+
+                return swallowed_answer
+
+            early_answer = "answered early"
+
+            return early_answer
+
+        waiting_for_the_answer = clock.wait_for(swallow_and_answer(), SHORT_DELAY_SECONDS)
+
+        waiter_task = asyncio.create_task(waiting_for_the_answer)
+
+        await let_loop_run()
+
+        await self.let_seconds_pass(clock, WINDOW_SECONDS)
+
+        await settle_task(waiter_task)
+
+        returned_value = waiter_task.result()
+
+        assert returned_value == "answered anyway"

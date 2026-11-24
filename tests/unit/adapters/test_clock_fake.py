@@ -1215,3 +1215,141 @@ async def test_a_second_clock_advancing_on_one_loop_is_refused() -> None:
     assert isinstance(nested_error, RuntimeError)
 
     NESTED_OUTCOMES.clear()
+
+
+async def test_a_timer_whose_time_has_already_passed_still_counts_as_pending(
+    clock: FakeClock,
+) -> None:
+    """Work that is due and has not run is still waiting work, or nothing can tell a run is over.
+
+    The count is how a caller knows there is nothing left to do. A count that only looks ahead
+    reads zero while an overdue callback is still sitting on the clock waiting to be fired.
+    """
+    already_passed = START - timedelta(seconds=1)
+
+    clock.call_at(already_passed, do_nothing)
+
+    assert pending_count_of(clock) == 1
+
+    clock.call_at(START, do_nothing)
+
+    assert pending_count_of(clock) == 2
+
+    await clock.advance(0)
+
+    assert pending_count_of(clock) == 0
+
+
+async def test_a_cancelled_sleeper_leaves_no_wake_up_on_the_clock(clock: FakeClock) -> None:
+    """A cancelled sleeper's wake-up comes off the clock, or it never reads as idle again.
+
+    Nothing will ever wake that sleeper, so a timer left behind for it is work that cannot run and
+    would hold the pending count above zero for the rest of the run.
+    """
+    sleeper_task = asyncio.create_task(clock.sleep(1.0))
+
+    await let_loop_run()
+
+    assert pending_count_of(clock) == 1
+
+    sleeper_task.cancel()
+
+    await let_loop_run()
+
+    assert sleeper_task.cancelled()
+
+    assert pending_count_of(clock) == 0
+
+
+async def test_a_finished_wait_for_leaves_no_deadline_on_the_clock(clock: FakeClock) -> None:
+    """An unspent budget comes off the clock, or every later advance carries a dead timer."""
+
+    async def answer_at_once() -> str:
+        answer = "answered"
+
+        return answer
+
+    returned_value = await clock.wait_for(answer_at_once(), 5.0)
+
+    assert returned_value == "answered"
+
+    assert pending_count_of(clock) == 0
+
+
+async def test_a_wait_for_cancelled_from_outside_leaves_no_deadline_on_the_clock(
+    clock: FakeClock,
+) -> None:
+    """A cancel is the third way out of wait_for, and it has to clear the budget's timer too.
+
+    The timeout path takes its own timer off the clock by firing it and the happy path cancels it.
+    A waiter cancelled by someone else takes neither route, so only a cancel on every way out
+    leaves the clock clean.
+    """
+    inner_task = asyncio.create_task(clock.sleep(100.0))
+
+    waiter_task = asyncio.create_task(clock.wait_for(inner_task, 50.0))
+
+    await let_loop_run()
+
+    assert pending_count_of(clock) == 2
+
+    waiter_task.cancel()
+
+    await let_loop_run()
+
+    await settle_task(inner_task)
+
+    assert waiter_task.cancelled()
+
+    assert pending_count_of(clock) == 0
+
+
+async def test_a_callback_that_raises_does_not_stay_pending(clock: FakeClock) -> None:
+    """A timer that has run comes off the clock first, so a failure cannot make it run twice.
+
+    The exception leaves the advance, so anything done after the callback is never reached. Taking
+    the timer off before calling it is what stops a later advance from firing the same callback
+    again.
+    """
+    recorder = CallbackRecorder()
+
+    def raise_boom() -> None:
+        recorder.labels.append("boom")
+
+        boom = BoomError("the callback failed")
+
+        raise boom
+
+    clock.call_at(START + timedelta(seconds=1), raise_boom)
+
+    with pytest.raises(BoomError):
+        await clock.advance(2.0)
+
+    assert recorder.labels == ["boom"]
+
+    assert pending_count_of(clock) == 0
+
+    await clock.advance(1.0)
+
+    assert recorder.labels == ["boom"]
+
+
+async def test_run_until_idle_fires_what_is_already_due(clock: FakeClock) -> None:
+    """Settling runs overdue work, or the clock reads as idle with work still waiting on it.
+
+    Draining the event loop alone is not enough: a timer due at or before the current instant is
+    ready, and run_until_idle is the one call that promises to finish everything that is ready.
+    """
+    recorder = CallbackRecorder()
+
+    clock.call_at(START - timedelta(seconds=1), recorder.make_callback("overdue"))
+
+    clock.call_at(START, recorder.make_callback("due now"))
+
+    await clock.run_until_idle()
+
+    assert recorder.labels == ["overdue", "due now"]
+
+    assert clock.now() == START
+
+    assert pending_count_of(clock) == 0
