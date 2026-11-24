@@ -92,7 +92,7 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 
 - `domain/` is pure: no I/O, no asyncio, no clock or random calls.
 - Never call `datetime.now()`, `uuid4()`, `random` or `asyncio.sleep` outside adapters.
-- Every state change is a new event type in `events.py`, plus a state machine table row, plus a test.
+- Every state change is a new event type in `events.py`, a state machine row, and a test.
 - `ChatState.version` and the `EventStore`'s versions both count **events applied**, so an empty
   chat is version 0 and the first event in a chat has version 1.
 - Only `ChatActor` appends events or posts; workers and intake return values.
@@ -113,11 +113,12 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
   re-validates, so every field alias and model validator runs again. A bare `model_copy()` replaces
   nothing and stays allowed. It is an `ast` rule, so `model_copy(**changes)` with the update hidden
   in a dict is evasion: a known limit rather than a defence.
-- A new tool means four things: a Pydantic input model for its arguments, registration of that
-  tool in `tools.py`, a deterministic fixture for it in `market_fake.py`, and a cache TTL chosen
-  for how fast that tool's data goes stale.
-- New platform: implement `ChatGateway` and pass the gateway contract tests in
-  `tests/unit/test_gateway_contract.py`.
+- A new tool: a Pydantic input model, registration in `tools.py`, a `market_fake.py` fixture, a TTL.
+- New platform: implement `ChatGateway` and pass `tests/contracts/gateway_contract.py`. **Every
+  multi-adapter contract suite lives in `tests/contracts/`**, overriding `SPEC.md`'s path for that
+  one. Copy `event_store_contract.py`: module-level tests behind a factory fixture. Use the clock
+  suite's class-per-adapter shape only when adapters differ by a *method* the suite calls, and a
+  harness only when the port lacks an operation the suite needs.
 
 ## Naming
 
