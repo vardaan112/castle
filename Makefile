@@ -27,6 +27,6 @@ coverage:
 	uv run coverage report --fail-under=90
 
 deep:
-	HYPOTHESIS_PROFILE=deep uv run pytest
+	HYPOTHESIS_PROFILE=deep uv run pytest -o timeout=900
 
 check: lint type imports test coverage

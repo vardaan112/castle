@@ -27,15 +27,15 @@ that no longer fits goes in full and something else gets tightened.
 | `make imports` | `lint-imports`, the seven import contracts |
 | `make test` | `pytest` with branch coverage |
 | `make coverage` | the two coverage gates, over the data `make test` left behind |
-| **`make check`** | lint + type + imports + test + coverage, the gate for every part |
+| **`make check`** | lint + type + imports + test + coverage: the gate for every part |
 | `make deep` | the whole suite under the deep Hypothesis profile |
 
 Hypothesis profiles, chosen by `HYPOTHESIS_PROFILE`: `default` (derandomized, 200 examples) keeps
 `make check` reproducible; `deep` (randomized, 2000) is `make deep`. An unregistered name fails
-loudly at conftest import rather than falling back. A property that generates a whole chat history
-takes `@slow_property` from `tests/conftest.py`: 40 examples under `default`, the profile's own
-2000 under `deep`. Never write `@settings(max_examples=N)` on a test — it **overrides** the
-profile, so that number caps the deep run too.
+loudly at conftest import. A 120 s `pytest-timeout` turns a hang into a failure with a stack
+dump; `make deep` uses 900 s, since a property at 2000 examples passes 120 s honestly. A property
+generating a whole chat history takes `@slow_property`: 40 under `default`, 2000 under `deep`.
+Never `@settings(max_examples=N)` on a test — it **overrides** the profile, capping `make deep`.
 
 ## The loop for every part
 
@@ -91,7 +91,7 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 ## Design conventions
 
 - `domain/` is pure: no I/O, no asyncio, no clock or random calls.
-- Never call `datetime.now()`, `uuid4()`, `random` or `asyncio.sleep` outside adapters.
+- Never call `datetime.now()`, `uuid4()`, `random` or `asyncio.sleep` outside `adapters/`.
 - Every state change is a new event type in `events.py`, a state machine row, and a test.
 - `ChatState.version` and the `EventStore`'s versions both count **events applied**, so an empty
   chat is version 0 and the first event in a chat has version 1.
