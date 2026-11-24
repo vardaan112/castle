@@ -57,11 +57,14 @@ from chatagent.ports.model import (
     BadRequestError,
     ModelClient,
     ModelError,
+    ModelMessage,
     ModelRequest,
     ModelResponse,
     ModelTimeoutError,
     RateLimitedError,
     ServerError,
+    TextBlock,
+    ToolSpec,
     request_hash,
 )
 
@@ -111,16 +114,16 @@ _ERROR_CLASSES_BY_NAME: dict[ErrorTypeName, type[ModelError]] = {
     "BadRequestError": BadRequestError,
 }
 
-_REQUEST_FIELD_ORDER = (
-    "purpose",
-    "model",
-    "messages",
-    "system",
-    "tools",
-    "tool_choice",
-    "max_tokens",
-    "temperature",
-)
+_DIFF_LABEL_BY_REQUEST_FIELD = {
+    "purpose": "purpose",
+    "model": "model",
+    "messages": "message count",
+    "system": "system",
+    "tools": "tool count",
+    "tool_choice": "tool_choice",
+    "max_tokens": "max_tokens",
+    "temperature": "temperature",
+}
 
 
 class ErrorRecord(BaseModel):
@@ -324,41 +327,69 @@ def _comparison_entries(request: ModelRequest) -> list[tuple[str, str]]:
     return entries
 
 
-def _require_every_request_field_is_ordered() -> None:
-    """Fail at import if ``ModelRequest`` grows a field the miss diff does not compare.
+def _require_every_request_field_is_compared() -> None:
+    """Fail at import if any ``ModelRequest`` field is missing from the miss diff.
 
     The diff claims to name the *first* differing field, and the only thing that makes the claim
-    true is that the entries above cover every field the hash is computed from. A field added to
-    the port without being added here would make a miss report the wrong field, silently, so the
-    lookup below raises ``KeyError`` naming the new field while the module is being imported,
-    where ``test_smoke_imports.py`` meets it.
+    true is that ``_comparison_entries`` produces an entry for every field the hash is computed
+    from. This checks that against the entries the function **actually returns**, both ways round.
+
+    The earlier version of this guard checked a separate tuple that merely listed the field order,
+    which is a second spelling of the same thing: dropping the ``temperature``, ``tool_choice`` and
+    per-tool entries from ``_comparison_entries`` passed it, and a miss then reported
+    ``purpose: recorded 'worker', requested 'worker'`` — a diff naming a field whose two values are
+    identical. Two sweeps found that independently.
 
     Raises:
-        KeyError: If ``ModelRequest`` declares a field this module does not order.
+        KeyError: If ``ModelRequest`` declares a field no label is mapped for.
+        AssertionError: If a mapped label is not among the entries the diff produces.
     """
-    positions_by_name: dict[str, int] = {}
+    probe_block = TextBlock(text="probe")
 
-    for one_position in range(len(_REQUEST_FIELD_ORDER)):
-        one_name = _REQUEST_FIELD_ORDER[one_position]
+    probe_message = ModelMessage(role="user", content=(probe_block,))
 
-        positions_by_name[one_name] = one_position
+    probe_tool = ToolSpec(name="probe", description="probe", input_schema=None, strict=True)
 
-    ordered_positions: list[int] = []
+    probe_request = ModelRequest(
+        purpose="worker",
+        model="probe",
+        system="probe",
+        messages=(probe_message,),
+        tools=(probe_tool,),
+        tool_choice="auto",
+        max_tokens=1,
+        temperature=0.0,
+    )
+
+    produced_labels: set[str] = set()
+
+    for one_label, _one_value in _comparison_entries(probe_request):
+        produced_labels.add(one_label)
 
     for one_declared_name in ModelRequest.model_fields:
-        declared_position = positions_by_name[one_declared_name]
+        expected_label = _DIFF_LABEL_BY_REQUEST_FIELD[one_declared_name]
 
-        ordered_positions.append(declared_position)
+        missing_message = (
+            f"the miss diff produces no {expected_label!r} entry, so a request differing only in "
+            f"{one_declared_name!r} would be reported as differing somewhere else"
+        )
+
+        assert expected_label in produced_labels, missing_message
 
 
-_require_every_request_field_is_ordered()
+_require_every_request_field_is_compared()
 
 
 def _matching_entry_count(
     requested_entries: list[tuple[str, str]],
     recorded_entries: list[tuple[str, str]],
 ) -> int:
-    """Return how many leading entries two requests agree on, which is how close they are.
+    """Return how many entries two requests agree on, over their common length.
+
+    Every agreeing position counts, not only a leading run, and the difference decides which
+    recording a miss calls closest: one that differs at the first field but agrees on nine others
+    is closer than one that agrees at the first and differs on four. The summary line used to say
+    "leading", which was the wrong half of what the code does.
 
     Args:
         requested_entries: The entries of the request that missed.
@@ -388,8 +419,10 @@ def _closest_call_index(
 ) -> int:
     """Return the index of the recorded call whose request is closest to the one that missed.
 
-    Closeness is the count of fields that agree, and a tie is broken by recorded order: the
-    scores are ranked negated, and ``list.sort`` is stable, so the earliest recording wins.
+    Closeness is the count of fields that agree, and a tie is broken by recorded order: the sort
+    key is the negated score paired with the index, so every key is unique and the index itself
+    sends a tie to the earliest recording. ``list.sort``'s stability has nothing to do with it,
+    which is what this said before.
 
     Args:
         requested_entries: The entries of the request that missed.

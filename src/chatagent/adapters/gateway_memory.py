@@ -37,8 +37,14 @@ fifty keys give fifty entries either way. That safety is an accident of the curr
 than a property of the method: the first ``await`` placed inside the section, a real platform's
 round trip or a disk write, lets a second post read the same missing key and both append. The lock
 and the synchronous section are what keep that from being a future rewrite's surprise, and a test
-that takes the lock away today will not notice. ``inject`` is synchronous for the same reason and
-needs no lock at all: a synchronous method cannot interleave with another one.
+that takes the lock away today will not notice. The lock covers post against post and post
+against react, and **nothing else**: ``inject`` is synchronous, so it can never take an
+``asyncio.Lock``, and post against inject is covered by no lock at all. What keeps that safe is the
+invariant rather than the lock — every writer of ``_next_message_number`` and ``_entries`` is
+synchronous end to end. A future ``await`` therefore goes *outside* the mint-and-append, never
+between them: an id reserved before a suspension point and an entry appended after one leaves the
+transcript and the ids disagreeing about which message the platform took first, and that shape
+passed every test in this repo until the contract's ordering property started comparing neighbours.
 
 **One stream, every chat, and it never ends.** ``incoming`` hands back an iterator over every
 message injected into this gateway, in inject order, and each message carries its own ``chat_id``:
@@ -493,6 +499,13 @@ class MemoryGateway:
         cannot be cancelled part way through either, so a cancelled task cannot leave a key
         recorded with no entry in the transcript.
 
+        Cancellation was never the only way to reach that shape, though, and the earlier wording
+        claimed more than it had. The write order used to record the key first and append the entry
+        second, so **anything** that made the entry fail to build left a key recorded for a post the
+        chat never saw — and the retry of that key then returned an id for a message that does not
+        exist. Reproduced with a clock returning a naive instant. The entry is now built first and
+        the state mutated afterwards, which removes the shape rather than defending it.
+
         Args:
             post: What to send, carrying the key that fences it.
 
@@ -516,10 +529,6 @@ class MemoryGateway:
 
         message_id = self._mint_message_id()
 
-        self._post_ids_by_key[post.post_key] = message_id
-
-        self._seen_message_ids.add(message_id)
-
         self._record(
             kind="post",
             message_id=message_id,
@@ -530,6 +539,10 @@ class MemoryGateway:
             post_key=post.post_key,
             at=sent_at,
         )
+
+        self._post_ids_by_key[post.post_key] = message_id
+
+        self._seen_message_ids.add(message_id)
 
         return message_id
 
@@ -554,8 +567,6 @@ class MemoryGateway:
 
         reacted_at = self._clock.now()
 
-        self._reacted_post_keys.add(reaction.post_key)
-
         self._record(
             kind="reaction",
             message_id=reaction.message_id,
@@ -566,6 +577,8 @@ class MemoryGateway:
             post_key=reaction.post_key,
             at=reacted_at,
         )
+
+        self._reacted_post_keys.add(reaction.post_key)
 
     def _check_message_is_known(self, message_id: MessageId | None) -> None:
         """Refuse a send that names a message this gateway never handed out.

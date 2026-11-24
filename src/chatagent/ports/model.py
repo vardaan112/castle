@@ -23,13 +23,14 @@ worth retrying, since the same request will be refused again.
 """
 
 import hashlib
-from typing import Literal, Protocol, runtime_checkable
+from typing import Annotated, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
 from chatagent.domain.fields import canonical_json
 
 __all__ = [
+    "CONTENT_BLOCK_ADAPTER",
     "BadRequestError",
     "ContentBlock",
     "ModelClient",
@@ -124,7 +125,19 @@ class ToolResultBlock(BaseModel):
     is_error: bool
 
 
-ContentBlock = TextBlock | ToolUseBlock | ToolResultBlock
+ContentBlock = Annotated[TextBlock | ToolUseBlock | ToolResultBlock, Field(discriminator="type")]
+"""One block of model content, told apart by its ``type`` key rather than by its shape.
+
+The discriminator is the house idiom from ``domain/events.py`` and it is load-bearing rather than
+decoration. A bare union resolves a payload by trying each arm, so a block with **no** ``type`` key
+at all is accepted and matched on field shape instead of being refused — measured, and today
+harmless only because the three arms happen to have disjoint required fields and the only writer is
+``model_dump_json``, which always emits ``type``. Add a fourth arm whose required fields duplicate
+an existing one's and a payload silently resolves to whichever pydantic prefers. A hand-written
+``tests/golden/*.jsonl`` is the plausible source of a ``type``-less block.
+"""
+
+CONTENT_BLOCK_ADAPTER: TypeAdapter[ContentBlock] = TypeAdapter(ContentBlock)
 
 
 class ModelMessage(BaseModel):

@@ -155,20 +155,42 @@ class SchemaVersionError(EventStoreError):
 class SqliteEventStore:
     """An event store holding every chat's events in one SQLite file, one row per event."""
 
-    def __init__(self, path: str, connection: aiosqlite.Connection) -> None:
-        """Wrap a connection whose pragmas are set and whose schema is already checked.
+    def __init__(
+        self,
+        path: str,
+        connection: aiosqlite.Connection,
+        read_connection: aiosqlite.Connection,
+    ) -> None:
+        """Wrap two connections whose pragmas are set and whose schema is already checked.
 
         ``open`` is the way in: it is what sets WAL mode, creates the tables and refuses a file
-        this adapter cannot read. Building a store around a connection that has had none of that
-        done to it gives a store whose first append fails.
+        this adapter cannot read. Building a store around connections that have had none of that
+        done to them gives a store whose first append fails.
+
+        There are **two** connections, and the second one is not an optimisation. SQLite shows a
+        connection its own uncommitted writes, and ``aiosqlite`` serialises every statement for one
+        connection onto one worker thread in arrival order — so a read submitted between two of an
+        append's inserts ran *inside* the open transaction and returned a batch part way through.
+        Measured on one eight-event batch, a polling reader saw three rows at version four and
+        seven rows at version eight. The memory store cannot do that, because its critical section
+        is synchronous, so the two stores disagreed about something the shared contract suite does
+        not test. Write-ahead logging gives readers isolation from **other** connections, which is
+        the guarantee this uses, and none at all from their own.
+
+        A second consequence of sharing was head-of-line blocking: an append waiting on the file's
+        write lock held this store's own reads behind it on the one worker thread, measured at a
+        full ten-second busy timeout for a `version()` that takes no lock.
 
         Args:
-            path: The database file the connection was opened on, used in error messages.
-            connection: The open connection this store owns and closes.
+            path: The database file the connections were opened on, used in error messages.
+            connection: The connection appends run on, which this store owns and closes.
+            read_connection: The connection reads run on, likewise owned and closed.
         """
         self._path = path
 
         self._connection = connection
+
+        self._read_connection = read_connection
 
         self._subscription_hub = SubscriptionHub()
 
@@ -200,12 +222,16 @@ class SqliteEventStore:
 
         try:
             await cls._prepare_file(connection, path_text)
+
+            read_connection = await aiosqlite.connect(
+                path_text, timeout=BUSY_TIMEOUT_SECONDS, isolation_level=None
+            )
         except BaseException:
             await connection.close()
 
             raise
 
-        store = cls(path_text, connection)
+        store = cls(path_text, connection, read_connection)
 
         return store
 
@@ -218,6 +244,8 @@ class SqliteEventStore:
         """
         async with self._append_lock:
             await self._connection.close()
+
+            await self._read_connection.close()
 
     async def append(self, chat_id: ChatId, events: Sequence[Event], expected_version: int) -> int:
         """Append a batch of events to one chat, all of them or none.
@@ -410,6 +438,24 @@ class SqliteEventStore:
         back before it leaves, and the subscribers are filled after the commit, so a subscriber
         never sees a row that could still disappear.
 
+        The ``BEGIN IMMEDIATE`` and the ``COMMIT`` are both **inside** the ``try``, and that is
+        load-bearing rather than tidy. ``aiosqlite`` queues a statement on its worker thread before
+        its only await, so a cancellation delivered at either await lands after the statement has
+        already run. With the ``BEGIN`` outside, one ordinary cancellation left a transaction open
+        that nothing would ever close: the file's write lock stayed held for the store's lifetime,
+        every other instance and process blocked to the busy timeout, and every later append on
+        this store raised an untyped ``OperationalError``. The store never healed. A ``COMMIT`` that
+        fails on its own — a full disk, an I/O error — reached the same state with no cancellation
+        at all.
+
+        The failure path calls ``connection.rollback()`` rather than issuing a ``ROLLBACK``
+        statement, because under ``isolation_level=None`` that call rolls back an explicit
+        ``BEGIN IMMEDIATE`` and is a silent no-op when there is no transaction — so there is no
+        error to swallow and no branch to cover. A first attempt at this fix caught
+        ``sqlite3.OperationalError`` around a ``ROLLBACK`` statement, which also hid a rollback
+        that failed because the file was locked or the disk was full, leaving the transaction open:
+        the state the rollback exists to prevent.
+
         Args:
             chat_id: The chat to append to.
             events_to_append: The events to append, in order, already copied from the caller.
@@ -424,18 +470,18 @@ class SqliteEventStore:
             DuplicateEventError: If any event_id is already in the store, or the batch names the
                 same event_id twice.
         """
-        await self._connection.execute(BEGIN_IMMEDIATE_SQL)
-
         try:
+            await self._connection.execute(BEGIN_IMMEDIATE_SQL)
+
             new_version, committed_events = await self._write_batch(
                 chat_id, events_to_append, expected_version
             )
+
+            await self._connection.execute(COMMIT_SQL)
         except BaseException:
-            await self._connection.execute(ROLLBACK_SQL)
+            await self._connection.rollback()
 
             raise
-
-        await self._connection.execute(COMMIT_SQL)
 
         self._subscription_hub.publish(committed_events)
 
@@ -606,6 +652,9 @@ class SqliteEventStore:
         Every value this module sends to SQLite travels as a bound parameter, so no chat id,
         event id or payload is ever spliced into SQL text.
 
+        The read connection is used, never the append connection: a reader on the writer's own
+        connection sees the writer's uncommitted rows, and shares the writer's worker thread.
+
         Args:
             sql: The statement to run, with ``?`` placeholders for every value.
             parameters: The values to bind, in placeholder order.
@@ -613,7 +662,7 @@ class SqliteEventStore:
         Returns:
             The rows the query returned, in the order the query ordered them.
         """
-        cursor = await self._connection.execute(sql, parameters)
+        cursor = await self._read_connection.execute(sql, parameters)
 
         fetched_rows = await cursor.fetchall()
 
