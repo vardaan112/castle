@@ -171,6 +171,8 @@ REQUIRED_MODULE_NAMES = [
     "chatagent.adapters",
     "chatagent.adapters.clock_fake",
     "chatagent.adapters.clock_real",
+    "chatagent.adapters.ids_fake",
+    "chatagent.adapters.ids_real",
     "chatagent.adapters.gateway_memory",
     "chatagent.adapters.gateway_web",
     "chatagent.adapters.market_fake",
