@@ -69,6 +69,7 @@ from chatagent.domain.events import (
 )
 from chatagent.domain.messages import ChatMessage, OutgoingPost, Reaction
 from chatagent.domain.requests import Request, RequestSpec, RequestState
+from chatagent.ports.event_store import StoredEvent
 
 
 def make_chat_message(
@@ -794,3 +795,21 @@ EVENT_BUILDERS: dict[str, EventBuilder] = {
     "ClarificationAnswered": make_clarification_answered,
     "ClarificationExpired": make_clarification_expired,
 }
+
+
+def make_stored_event(
+    *,
+    chat_id: str,
+    version: int,
+    event: Event,
+) -> StoredEvent:
+    """Return one event as the store holds it, at the version the caller chose."""
+    arguments: dict[str, Any] = {
+        "chat_id": chat_id,
+        "version": version,
+        "event": event,
+    }
+
+    stored_event = StoredEvent(**arguments)
+
+    return stored_event

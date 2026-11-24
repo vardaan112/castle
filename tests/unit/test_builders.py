@@ -23,6 +23,7 @@ from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.events import EVENT_TYPE_NAMES, Event
 from chatagent.domain.messages import ChatMessage, OutgoingPost, Reaction
 from chatagent.domain.requests import Request, RequestSpec
+from chatagent.ports.event_store import StoredEvent
 from tests.builders import (
     EVENT_BUILDERS,
     make_chat_message,
@@ -31,6 +32,7 @@ from tests.builders import (
     make_reaction,
     make_request,
     make_request_spec,
+    make_stored_event,
 )
 from tests.unit.test_conventions import collect_model_classes
 
@@ -52,6 +54,7 @@ VALUE_BUILDERS: list[tuple[type[BaseModel], ValueBuilder]] = [
     (RequestSpec, make_request_spec),
     (Request, make_request),
     (IntakeDecision, make_intake_decision),
+    (StoredEvent, make_stored_event),
 ]
 
 
