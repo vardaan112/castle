@@ -1544,7 +1544,7 @@ def test_every_pydantic_model_in_the_package_is_frozen() -> None:
 
 SCANNED_TEST_DIRECTORY_NAMES = ["sim", "scenarios", "golden"]
 
-SCANNED_TEST_FILE_NAMES = ["histories.py", "strategies.py"]
+SCANNED_TEST_FILE_NAMES = ["builders.py", "histories.py", "strategies.py"]
 
 
 def find_scanned_test_roots() -> list[pathlib.Path]:
@@ -1569,7 +1569,8 @@ def find_scanned_test_files() -> list[pathlib.Path]:
     """Return the individual test modules whose sources are scanned for banned calls.
 
     Returns:
-        The paths of the shared strategy modules that the simulation and later parts import.
+        The paths of the shared builder and strategy modules that the simulation and later parts
+        import.
     """
     this_file = pathlib.Path(__file__).resolve()
 
@@ -1699,3 +1700,131 @@ def test_scanned_test_modules_have_no_violations() -> None:
     failure_message = f"the scanned test modules have convention violations: {found_violations}"
 
     assert found_violations == [], failure_message
+
+
+POST_KEY_NAME = "post_key"
+
+POST_KEY_SPLITTING_METHODS = [
+    "split",
+    "rsplit",
+    "partition",
+    "rpartition",
+    "removeprefix",
+    "removesuffix",
+]
+
+
+def expression_names_a_post_key(node: ast.expr) -> bool:
+    """Report whether one expression is a post key, by name or by attribute.
+
+    Args:
+        node: The expression to read.
+
+    Returns:
+        True when the expression is ``post_key`` or ``something.post_key``.
+    """
+    if isinstance(node, ast.Name):
+        name_is_a_post_key = node.id == POST_KEY_NAME
+
+        return name_is_a_post_key
+
+    if isinstance(node, ast.Attribute):
+        attribute_is_a_post_key = node.attr == POST_KEY_NAME
+
+        return attribute_is_a_post_key
+
+    return False
+
+
+def find_post_key_parsing(path: object, source_text: str) -> list[str]:
+    """Return one ``file:line`` for every place a post key is taken apart rather than used whole.
+
+    A post key is the outbox's promise that one post is sent once. It is built from a request and
+    a revision, which makes it look like a place to read those back out of, and ``PostIntended``
+    carries both as fields of their own. Parsing the key instead would make the format of a
+    string the way one part of the system tells another which request it is talking about, so a
+    key that changed shape would silently stop matching.
+
+    Splitting and subscripting are what an honest attempt to parse one looks like. A
+    deliberately obfuscated one - a regular expression over a variable holding the key, say -
+    slips past, and the answer to that is this sentence rather than a cleverer scanner.
+
+    Args:
+        path: The file the source came from, named in each finding, which the probe tests pass
+            as the same string literal the rest of this module's probes use.
+        source_text: The file's source.
+
+    Returns:
+        One ``path:line`` string per place a post key is taken apart.
+    """
+    parsed_tree = ast.parse(source_text)
+
+    findings: list[str] = []
+
+    for one_node in ast.walk(parsed_tree):
+        if isinstance(one_node, ast.Call):
+            called = one_node.func
+
+            if isinstance(called, ast.Attribute) and called.attr in POST_KEY_SPLITTING_METHODS:
+                target_is_a_post_key = expression_names_a_post_key(called.value)
+
+                if target_is_a_post_key:
+                    findings.append(f"{path}:{one_node.lineno}")
+
+            continue
+
+        if isinstance(one_node, ast.Subscript):
+            target_is_a_post_key = expression_names_a_post_key(one_node.value)
+
+            if target_is_a_post_key:
+                findings.append(f"{path}:{one_node.lineno}")
+
+    return findings
+
+
+def test_the_post_key_parsing_check_catches_a_split() -> None:
+    """The check itself is tested, so a rule that never fires is not mistaken for a clean tree."""
+    splitting_text = (
+        "def request_of(event):\n    parts = event.post_key.split(':')\n\n    return parts[0]\n"
+    )
+
+    findings = find_post_key_parsing(WORKER_PATH, splitting_text)
+
+    assert len(findings) == 1
+
+
+def test_the_post_key_parsing_check_catches_a_slice() -> None:
+    """Subscripting a key is the other half of what parsing one looks like."""
+    slicing_text = "def prefix_of(post_key):\n    return post_key[:8]\n"
+
+    findings = find_post_key_parsing(WORKER_PATH, slicing_text)
+
+    assert len(findings) == 1
+
+
+def test_the_post_key_parsing_check_allows_using_a_key_whole() -> None:
+    """Looking a key up, comparing it and passing it on are all it is for."""
+    whole_text = "def is_pending(state, event):\n    return event.post_key in state.pending_posts\n"
+
+    findings = find_post_key_parsing(WORKER_PATH, whole_text)
+
+    assert findings == []
+
+
+def test_no_source_file_parses_a_post_key_to_find_a_request() -> None:
+    """The request a post answers is ``PostIntended.request_id``, never the shape of its key."""
+    source_root = find_source_tree_root()
+
+    findings: list[str] = []
+
+    for one_path in sorted(source_root.rglob("*.py")):
+        one_text = one_path.read_text()
+
+        for one_finding in find_post_key_parsing(one_path, one_text):
+            findings.append(one_finding)
+
+    failure_message = (
+        f"these places take a post key apart instead of using PostIntended.request_id: {findings}"
+    )
+
+    assert findings == [], failure_message

@@ -21,24 +21,26 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 from hypothesis.strategies import DataObject, SearchStrategy
+from pydantic import ValidationError
 
-from chatagent.domain.chat_state import ChatState, empty
-from chatagent.domain.errors import DomainError, StateError
+from chatagent.domain.chat_state import ChatState, empty, unblockable
+from chatagent.domain.errors import DomainError
 from chatagent.domain.events import Event
-from chatagent.domain.ids import make_message_id, make_request_id, make_user_id
+from chatagent.domain.ids import make_message_id, make_request_id
+from chatagent.domain.requests import RequestState
 from tests.strategies import ALL_EVENT_STRATEGIES
 from tests.unit.domain.test_chat_state import (
     CLARIFICATION_WINDOW,
-    SENDER_ID,
     build_clarification_asked,
     build_message,
     build_message_received,
     build_post_confirmed,
     build_request,
     build_request_created,
+    build_result_ready,
+    build_worker_started,
     driven_to_posted,
     folded,
-    ingest_and_create,
 )
 
 NO_WINDOW = timedelta(0)
@@ -153,38 +155,74 @@ def test_the_message_index_holds_the_messages_in_the_order_they_arrived() -> Non
     assert filed_ids == expected_ids
 
 
-def test_a_backwards_clarification_window_is_refused_by_the_fold_itself() -> None:
-    """``apply`` answers a backwards window with a StateError, which is the error it documents.
+def test_a_backwards_clarification_window_never_reaches_the_fold_at_all() -> None:
+    """The rule moved to the event, so the fold has no copy of it left to get wrong.
 
-    ``OpenQuestion`` refuses the same window, so dropping the handler's own check leaves pydantic
-    to raise ``ValidationError`` out of ``apply`` instead, against the contract in its docstring.
-    All 102 of the oracle's tests pass that way, because the one test of this rule deliberately
-    accepts either error.
+    Part 1.5 kept the comparison in both places and the fold's copy was the looser of the two.
+    With the event strict, the fold's copy could only ever be reached by an event the event
+    itself refuses, which is a branch no test could cover and a second statement of one rule.
+    It is gone, and what this test now pins is that the refusal happens at construction: the
+    error a caller sees is a ``ValidationError`` from the event, not a ``StateError`` from the
+    fold, and no state is produced either way.
     """
-    state = folded(ingest_and_create())
-
-    backwards = build_clarification_asked(3, window=-CLARIFICATION_WINDOW)
-
-    with pytest.raises(StateError):
-        state.apply(backwards)
+    with pytest.raises(ValidationError):
+        build_clarification_asked(3, window=-CLARIFICATION_WINDOW)
 
 
-def test_a_clarification_that_expires_the_moment_it_is_asked_is_accepted() -> None:
-    """D20 allows ``expires_at == asked_at``, and the fold has to allow it too.
+def test_a_clarification_that_expires_the_moment_it_is_asked_is_refused() -> None:
+    """The equal window is now refused, which reverses part 1.5's D20 deliberately.
 
-    The boundary is tested on ``OpenQuestion`` directly and never driven through ``apply``: every
-    window the scripted tests and both generators ask for is strictly positive, so a fold that
-    refused an equal window passed all 102 of the oracle's tests.
+    Part 1.5 accepted ``expires_at == asked_at`` at the model and recorded that the boundary was
+    never driven through ``apply``. This part was asked to reverse that decline, and the reason
+    is the rule rather than the coverage: a question that expires the instant it is asked is one
+    nobody can answer, so it is not a question. Both the event and ``OpenQuestion`` are strict,
+    so there is no layer at which the equal window is representable.
     """
-    state = folded(ingest_and_create())
+    with pytest.raises(ValidationError):
+        build_clarification_asked(3, window=NO_WINDOW)
 
-    instant = build_clarification_asked(3, window=NO_WINDOW)
 
-    next_state = state.apply(instant)
+def test_a_dependency_may_already_be_holding_its_answer_when_a_request_waits_on_it() -> None:
+    """Creation requires a dependency to be live, and READY is live: the answer is not posted yet.
 
-    stored_question = next_state.open_questions[make_user_id(SENDER_ID)]
+    This is the asymmetry between the two dependency rules at its narrowest. Creation refuses a
+    dependency that has *finished*; READY has not finished, because the answer has not reached
+    the chat and an amendment could still throw it away. So a request can be created waiting on
+    an answer that is already held in ``results``, and that request is not yet unblockable.
+    """
+    events = ingest_messages(["m-0", "m-1"])
 
-    assert stored_question.expires_at == stored_question.asked_at
+    parent = build_request("r-parent", 0, origin_message_id="m-0")
+
+    events.append(build_request_created(3, parent))
+
+    events.append(build_worker_started(4, "r-parent"))
+
+    events.append(build_result_ready(5, "r-parent"))
+
+    state = folded(events)
+
+    parent_id = make_request_id("r-parent")
+
+    assert state.requests[parent_id].state == RequestState.READY
+
+    assert parent_id in state.results
+
+    child = build_request(
+        "r-child",
+        1,
+        state=RequestState.WAITING,
+        depends_on=frozenset({"r-parent"}),
+        origin_message_id="m-1",
+    )
+
+    next_state = state.apply(build_request_created(6, child))
+
+    child_id = make_request_id("r-child")
+
+    assert next_state.requests[child_id].state == RequestState.WAITING
+
+    assert unblockable(next_state) == ()
 
 
 def apply_or_domain_error(state: ChatState, event: Event) -> ChatState | None:

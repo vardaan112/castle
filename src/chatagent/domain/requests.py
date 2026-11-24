@@ -19,6 +19,7 @@ from chatagent.domain.fields import (
     SeqField,
     UserIdField,
     UtcDatetime,
+    WorkerIdField,
 )
 from chatagent.domain.ids import RequestId
 
@@ -129,7 +130,15 @@ class RequestSpec(BaseModel):
 
 
 class Request(BaseModel):
-    """One question the bot is answering, with its arrival order, revision and dependencies."""
+    """One question the bot is answering, with its arrival order, revision and live workers.
+
+    ``active_workers`` holds the workers the log says are still working on this request, which
+    is what tells a live worker's report apart from the report of one that lost its race. A
+    hedged pair puts two workers here at once. The state machine keeps the set non-empty only
+    while the request is RUNNING, but that is a rule about moves between states rather than
+    about one request's shape, so this model does not enforce it: a request built directly may
+    carry any set, which is what makes the state machine's guards about it testable.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -148,6 +157,8 @@ class Request(BaseModel):
     spec: RequestSpec
 
     state: RequestState
+
+    active_workers: frozenset[WorkerIdField] = frozenset()
 
     depends_on: frozenset[RequestIdField]
 

@@ -1,4 +1,4 @@
-"""Hypothesis profiles and the guard that keeps the guardrail suites from being skipped."""
+"""Hypothesis profiles, the slow-property budget, and the guard over the guardrail suites."""
 
 import os
 import pathlib
@@ -16,6 +16,8 @@ DEFAULT_MAX_EXAMPLES = 200
 
 DEEP_MAX_EXAMPLES = 2000
 
+SLOW_GATE_MAX_EXAMPLES = 40
+
 settings.register_profile(DEFAULT_PROFILE_NAME, derandomize=True, max_examples=DEFAULT_MAX_EXAMPLES)
 
 settings.register_profile(DEEP_PROFILE_NAME, derandomize=False, max_examples=DEEP_MAX_EXAMPLES)
@@ -23,6 +25,55 @@ settings.register_profile(DEEP_PROFILE_NAME, derandomize=False, max_examples=DEE
 REQUESTED_PROFILE_NAME = os.environ.get(PROFILE_ENVIRONMENT_VARIABLE, DEFAULT_PROFILE_NAME)
 
 settings.load_profile(REQUESTED_PROFILE_NAME)
+
+
+def slow_budget_for(profile_name: str) -> int:
+    """Return the example budget a history-generating property runs at under one profile.
+
+    Generating a chat history is two orders of magnitude dearer than drawing one value, and part
+    1.5's spine properties took the gate from 24 seconds to 98. The budget below is the whole
+    answer to that, and it is read off the profile rather than written on a test, because
+    ``@settings(max_examples=N)`` on a test *overrides* the profile: a number hardcoded there
+    would cap the same property under ``make deep`` and make the deep run shallower for exactly
+    the properties the spec wants deepest. So the deep profile keeps its own full budget here and
+    only the gate's profile is cut.
+
+    Args:
+        profile_name: The registered Hypothesis profile this run loaded.
+
+    Returns:
+        The number of examples a property decorated with ``slow_property`` takes.
+    """
+    profile_is_deep = profile_name == DEEP_PROFILE_NAME
+
+    if profile_is_deep:
+        deep_budget = DEEP_MAX_EXAMPLES
+
+        return deep_budget
+
+    gate_budget = SLOW_GATE_MAX_EXAMPLES
+
+    return gate_budget
+
+
+SLOW_MAX_EXAMPLES = slow_budget_for(REQUESTED_PROFILE_NAME)
+
+SLOW_PROPERTY_SETTINGS = settings(max_examples=SLOW_MAX_EXAMPLES)
+
+
+def slow_property[TestFunction](test: TestFunction) -> TestFunction:
+    """Run one history-generating property at the budget its profile allows.
+
+    Args:
+        test: The property to decorate, below any ``@given``.
+
+    Returns:
+        The same property, carrying the slow budget instead of the profile's own.
+    """
+    decorated = SLOW_PROPERTY_SETTINGS(test)
+
+    return decorated
+
 
 SMOKE_TEST_FILE_NAME = "test_smoke_imports.py"
 

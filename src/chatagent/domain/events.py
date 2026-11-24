@@ -45,13 +45,11 @@ __all__ = [
     "EVENT_TYPE_NAMES",
     "MAX_ANSWER_LENGTH",
     "MAX_CLARIFICATION_QUESTION_LENGTH",
-    "MAX_REJECTION_REASON_LENGTH",
     "MAX_TOOL_NAME_LENGTH",
     "MIN_ANSWER_LENGTH",
     "MIN_ATTEMPT",
     "MIN_CLARIFICATION_QUESTION_LENGTH",
     "MIN_MESSAGE_ID_COUNT",
-    "MIN_REJECTION_REASON_LENGTH",
     "MIN_TOOL_NAME_LENGTH",
     "AmendMode",
     "AmendRejected",
@@ -70,11 +68,13 @@ __all__ = [
     "PostConfirmed",
     "PostIntended",
     "PostPart",
+    "RejectionReason",
     "RequestAmended",
     "RequestCancelled",
     "RequestCreated",
-    "RequestFailed",
+    "RequestRequeued",
     "RequestUnblocked",
+    "RequeueReason",
     "ResultDiscarded",
     "ResultReady",
     "ToolCalled",
@@ -88,10 +88,6 @@ __all__ = [
 MIN_MESSAGE_ID_COUNT = 1
 
 MIN_ATTEMPT = 1
-
-MIN_REJECTION_REASON_LENGTH = 1
-
-MAX_REJECTION_REASON_LENGTH = 200
 
 MIN_TOOL_NAME_LENGTH = 1
 
@@ -108,6 +104,10 @@ MAX_CLARIFICATION_QUESTION_LENGTH = 500
 IntakeSource = Literal["rule", "model"]
 
 AmendMode = Literal["in_place", "steer", "restart"]
+
+RejectionReason = Literal["already_posted", "request_terminal"]
+
+RequeueReason = Literal["crash_recovery"]
 
 FailureReason = Literal[
     "rate_limited",
@@ -296,13 +296,14 @@ class RequestCreated(EventBase):
 
     @model_validator(mode="after")
     def check_request_is_newly_created(self) -> "RequestCreated":
-        """Reject a request that has already been amended or posted.
+        """Reject a request that has already been amended, posted or given a worker.
 
         Returns:
             The validated event.
 
         Raises:
-            ValueError: If request.revision is past the first revision, or posted_revision is set.
+            ValueError: If request.revision is past the first revision, posted_revision is set, or
+                the request already holds an active worker.
         """
         if self.request.revision != FIRST_REVISION:
             revision_message = (
@@ -319,6 +320,14 @@ class RequestCreated(EventBase):
             )
 
             raise ValueError(posted_message)
+
+        if len(self.request.active_workers) > 0:
+            workers_message = (
+                f"request.active_workers must be empty on creation, "
+                f"got {sorted(self.request.active_workers)}"
+            )
+
+            raise ValueError(workers_message)
 
         return self
 
@@ -375,16 +384,20 @@ class RequestAmended(EventBase):
 
 
 class AmendRejected(EventBase):
-    """An amendment arrived after the answer was posted, so a follow-up request took its place."""
+    """An amendment arrived too late to change the request, so a follow-up request took its place.
+
+    ``reason`` is a closed set because only two things can make an amendment too late:
+    ``already_posted`` for a request whose answer is already in the chat, and
+    ``request_terminal`` for one that was cancelled or failed. Either way the amendment is not
+    lost: ``follow_up_request_id`` names the new request that carries it, which is why the field
+    is required and must differ from the request being amended.
+    """
 
     type: Literal["AmendRejected"] = "AmendRejected"
 
     request_id: RequestIdField
 
-    reason: str = Field(
-        min_length=MIN_REJECTION_REASON_LENGTH,
-        max_length=MAX_REJECTION_REASON_LENGTH,
-    )
+    reason: RejectionReason
 
     follow_up_request_id: RequestIdField
 
@@ -426,18 +439,29 @@ class RequestUnblocked(EventBase):
     request_id: RequestIdField
 
 
-class RequestFailed(EventBase):
-    """Retries ran out, so the request ends without an answer."""
+class RequestRequeued(EventBase):
+    """A request that was running went back in the queue, so a fresh attempt can start.
 
-    type: Literal["RequestFailed"] = "RequestFailed"
+    This is how crash recovery re-queues a RUNNING request: the process that owned its worker is
+    gone, so no worker will ever report on it, and the fold has no other legal way out of RUNNING.
+    ``reason`` is a closed set with one member today, so a second cause has to be named here
+    rather than hidden inside an existing one.
+    """
+
+    type: Literal["RequestRequeued"] = "RequestRequeued"
 
     request_id: RequestIdField
 
-    last_reason: FailureReason
+    reason: RequeueReason
 
 
 class WorkerStarted(EventBase):
-    """The scheduler granted a slot, so a worker is now running this revision."""
+    """The scheduler granted a slot, so a worker is now running this revision.
+
+    ``hedge`` marks the second worker of a hedged pair, started alongside one that is already
+    running the same revision rather than replacing it. It defaults to ``False`` because an
+    ordinary attempt is the common case, and a hedged pair is only ever created on purpose.
+    """
 
     type: Literal["WorkerStarted"] = "WorkerStarted"
 
@@ -448,6 +472,8 @@ class WorkerStarted(EventBase):
     attempt: int = Field(ge=MIN_ATTEMPT)
 
     worker_id: WorkerIdField
+
+    hedge: bool = False
 
 
 class WorkerSteered(EventBase):
@@ -463,7 +489,15 @@ class WorkerSteered(EventBase):
 
 
 class WorkerFailed(EventBase):
-    """A worker gave up on one attempt, and either a retry follows or the request fails."""
+    """A worker gave up on one attempt, and says whether the request still has a future.
+
+    ``will_retry`` only decides anything when this worker was the last one still live on the
+    request: then ``True`` sends the request back to QUEUED for another attempt and ``False``
+    sends it to FAILED. While another worker is still live, such as the other half of a hedged
+    pair, the flag changes nothing, because that worker may still answer. This replaces the
+    reading part 1.4 documented, where the flag chose between a retry and a separate event ending
+    the request.
+    """
 
     type: Literal["WorkerFailed"] = "WorkerFailed"
 
@@ -693,6 +727,30 @@ class ClarificationAsked(EventBase):
 
         return self
 
+    @model_validator(mode="after")
+    def check_expiry_is_after_the_question(self) -> "ClarificationAsked":
+        """Reject a clarifying question whose window is empty or backwards.
+
+        This compares two fields of one event, so it needs no clock and no history: a question
+        that expires at or before the moment it was asked was never answerable, and the fold
+        would have to absorb it as an impossible state. Both fields are ``UtcDatetime``, so both
+        are aware and in UTC by the time this runs.
+
+        Returns:
+            The validated event.
+
+        Raises:
+            ValueError: If expires_at is not strictly later than at.
+        """
+        if self.expires_at <= self.at:
+            backwards_message = (
+                f"expires_at must be later than at, got {self.expires_at} and {self.at}"
+            )
+
+            raise ValueError(backwards_message)
+
+        return self
+
 
 class ClarificationAnswered(EventBase):
     """The sender answered the open clarifying question, so intake can run again."""
@@ -721,7 +779,7 @@ Event = Annotated[
     | AmendRejected
     | RequestCancelled
     | RequestUnblocked
-    | RequestFailed
+    | RequestRequeued
     | WorkerStarted
     | WorkerSteered
     | WorkerFailed

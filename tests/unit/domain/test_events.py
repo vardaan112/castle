@@ -1,7 +1,7 @@
 """Table-driven tests for the 21 event types, their round trip and their cross-field rules."""
 
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast, get_args
 
 import pytest
@@ -27,7 +27,7 @@ from chatagent.domain.events import (
     RequestAmended,
     RequestCancelled,
     RequestCreated,
-    RequestFailed,
+    RequestRequeued,
     RequestUnblocked,
     ResultDiscarded,
     ResultReady,
@@ -52,6 +52,8 @@ RECEIVED_AT = datetime(2026, 11, 21, 11, 30, tzinfo=UTC)
 
 EXPIRES_AT = datetime(2026, 11, 21, 12, 5, tzinfo=UTC)
 
+ONE_MICROSECOND = timedelta(microseconds=1)
+
 EXPECTED_EVENT_TYPE_NAMES = [
     "MessageReceived",
     "BurstCollected",
@@ -61,7 +63,7 @@ EXPECTED_EVENT_TYPE_NAMES = [
     "AmendRejected",
     "RequestCancelled",
     "RequestUnblocked",
-    "RequestFailed",
+    "RequestRequeued",
     "WorkerStarted",
     "WorkerSteered",
     "WorkerFailed",
@@ -200,6 +202,7 @@ def build_request_arguments() -> dict[str, Any]:
         "depends_on": frozenset(),
         "replaces": None,
         "posted_revision": None,
+        "active_workers": frozenset(),
     }
 
     return arguments
@@ -357,7 +360,7 @@ def build_amend_rejected_arguments() -> dict[str, Any]:
 
     arguments["request_id"] = "request-1"
 
-    arguments["reason"] = "the answer was already posted"
+    arguments["reason"] = "already_posted"
 
     arguments["follow_up_request_id"] = "request-2"
 
@@ -388,15 +391,15 @@ def build_request_unblocked_arguments() -> dict[str, Any]:
     return arguments
 
 
-def build_request_failed_arguments() -> dict[str, Any]:
-    """Return a valid keyword argument set for RequestFailed."""
+def build_request_requeued_arguments() -> dict[str, Any]:
+    """Return a valid keyword argument set for RequestRequeued."""
     arguments = build_base_event_arguments()
 
-    arguments["type"] = "RequestFailed"
+    arguments["type"] = "RequestRequeued"
 
     arguments["request_id"] = "request-1"
 
-    arguments["last_reason"] = "internal"
+    arguments["reason"] = "crash_recovery"
 
     return arguments
 
@@ -414,6 +417,8 @@ def build_worker_started_arguments() -> dict[str, Any]:
     arguments["attempt"] = 1
 
     arguments["worker_id"] = "worker-1"
+
+    arguments["hedge"] = False
 
     return arguments
 
@@ -606,7 +611,7 @@ EVENT_CASES: list[tuple[type[BaseModel], ArgumentBuilder]] = [
     (AmendRejected, build_amend_rejected_arguments),
     (RequestCancelled, build_request_cancelled_arguments),
     (RequestUnblocked, build_request_unblocked_arguments),
-    (RequestFailed, build_request_failed_arguments),
+    (RequestRequeued, build_request_requeued_arguments),
     (WorkerStarted, build_worker_started_arguments),
     (WorkerSteered, build_worker_steered_arguments),
     (WorkerFailed, build_worker_failed_arguments),
@@ -630,14 +635,12 @@ ATTEMPT_CASES: list[tuple[type[BaseModel], ArgumentBuilder]] = [
 BOUNDED_STRING_CASES: list[tuple[type[BaseModel], ArgumentBuilder, str, int, int]] = [
     (ResultReady, build_result_ready_arguments, "answer", 20000, 20001),
     (ClarificationAsked, build_clarification_asked_arguments, "question", 500, 501),
-    (AmendRejected, build_amend_rejected_arguments, "reason", 200, 201),
     (ToolCalled, build_tool_called_arguments, "tool", 64, 65),
 ]
 
 EMPTY_STRING_CASES: list[tuple[type[BaseModel], ArgumentBuilder, str]] = [
     (ResultReady, build_result_ready_arguments, "answer"),
     (ClarificationAsked, build_clarification_asked_arguments, "question"),
-    (AmendRejected, build_amend_rejected_arguments, "reason"),
     (ToolCalled, build_tool_called_arguments, "tool"),
 ]
 
@@ -648,7 +651,8 @@ UNKNOWN_LITERAL_CASES: list[tuple[type[BaseModel], ArgumentBuilder, str, str]] =
     (RequestAmended, build_request_amended_arguments, "mode", "rewrite"),
     (ResultDiscarded, build_result_discarded_arguments, "reason", "bored"),
     (WorkerFailed, build_worker_failed_arguments, "reason", "meltdown"),
-    (RequestFailed, build_request_failed_arguments, "last_reason", "meltdown"),
+    (RequestRequeued, build_request_requeued_arguments, "reason", "disk_full"),
+    (AmendRejected, build_amend_rejected_arguments, "reason", "too_slow"),
     (PostIntended, build_post_intended_arguments, "part", "footnote"),
 ]
 
@@ -1284,6 +1288,129 @@ def test_worker_failed_accepts_every_failure_reason(reason: str) -> None:
     event = WorkerFailed(**arguments)
 
     assert event.reason == reason
+
+
+def test_request_created_rejects_a_request_that_already_has_a_worker() -> None:
+    """A request is created before anything runs it, so it cannot arrive with a worker live.
+
+    The rule is on the event rather than only in ``create``, so an event carrying a live worker
+    is never a valid event: it cannot be appended to the store and then fail when it is folded.
+    """
+    arguments = build_request_created_arguments()
+
+    busy_request = build_request_with({"active_workers": frozenset({"worker-1"})})
+
+    arguments["request"] = busy_request
+
+    with pytest.raises(ValidationError, match="active_workers"):
+        RequestCreated(**arguments)
+
+
+def test_a_request_tracks_the_workers_it_is_given() -> None:
+    """A request carries the workers that are live on it, which is what the hedge rules read."""
+    arguments = build_request_arguments()
+
+    arguments["active_workers"] = frozenset({"worker-1", "worker-2"})
+
+    request = Request(**arguments)
+
+    assert request.active_workers == frozenset({"worker-1", "worker-2"})
+
+
+def test_a_request_with_no_active_workers_field_tracks_none() -> None:
+    """The field has a default, so the default itself is asserted rather than merely relied on."""
+    arguments = build_request_arguments()
+
+    del arguments["active_workers"]
+
+    request = Request(**arguments)
+
+    assert request.active_workers == frozenset()
+
+
+@pytest.mark.parametrize("hedge", [False, True])
+def test_worker_started_carries_the_hedge_flag(hedge: bool) -> None:
+    """A start says whether it is the second worker of a hedged pair, which decides the rule."""
+    arguments = build_worker_started_arguments()
+
+    arguments["hedge"] = hedge
+
+    event = WorkerStarted(**arguments)
+
+    assert event.hedge is hedge
+
+
+def test_worker_started_with_no_hedge_field_is_not_a_hedge() -> None:
+    """``hedge`` has a default, and a default that no test names is a field nothing pins.
+
+    Adding this field broke zero tests, because every builder in the suite absorbed the default
+    silently. The default is the common case and stays, so it is asserted here instead.
+    """
+    arguments = build_worker_started_arguments()
+
+    del arguments["hedge"]
+
+    event = WorkerStarted(**arguments)
+
+    assert event.hedge is False
+
+
+def test_request_requeued_accepts_its_one_reason() -> None:
+    """A requeue names why, from a closed set, so a second cause cannot hide inside the first."""
+    arguments = build_request_requeued_arguments()
+
+    event = RequestRequeued(**arguments)
+
+    assert event.reason == "crash_recovery"
+
+    assert event.request_id == "request-1"
+
+
+@pytest.mark.parametrize("reason", ["already_posted", "request_terminal"])
+def test_amend_rejected_accepts_every_rejection_reason(reason: str) -> None:
+    """Both causes of a late amendment are nameable, whether or not a state allows each today."""
+    arguments = build_amend_rejected_arguments()
+
+    arguments["reason"] = reason
+
+    event = AmendRejected(**arguments)
+
+    assert event.reason == reason
+
+
+def test_clarification_asked_rejects_a_window_that_runs_backwards() -> None:
+    """A question that expired before it was asked was never answerable."""
+    arguments = build_clarification_asked_arguments()
+
+    arguments["expires_at"] = AT - ONE_MICROSECOND
+
+    with pytest.raises(ValidationError, match="expires_at"):
+        ClarificationAsked(**arguments)
+
+
+def test_clarification_asked_rejects_a_window_that_closes_as_it_opens() -> None:
+    """A question that expires the instant it is asked is never answerable either.
+
+    Part 1.5 accepted the equal window and recorded the decision. This part reverses it, so the
+    window is strictly positive at the event, at ``OpenQuestion`` and in the generator.
+    """
+    arguments = build_clarification_asked_arguments()
+
+    arguments["expires_at"] = AT
+
+    with pytest.raises(ValidationError, match="expires_at"):
+        ClarificationAsked(**arguments)
+
+
+def test_clarification_asked_accepts_the_narrowest_window_there_is() -> None:
+    """One microsecond is a window, so the rule is strictly greater rather than much greater."""
+    arguments = build_clarification_asked_arguments()
+
+    arguments["expires_at"] = AT + ONE_MICROSECOND
+
+    event = ClarificationAsked(**arguments)
+
+    assert event.expires_at == AT + ONE_MICROSECOND
 
 
 def test_worker_failed_carries_the_retry_decision() -> None:

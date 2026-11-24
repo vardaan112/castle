@@ -86,14 +86,19 @@ class StateError(DomainError):
 
     A rejected move inside one request is an ``IllegalTransition``. This is the other kind: the
     chat as a whole cannot take the event. The projection raises it when the event belongs to
-    another chat, when a message arrives out of the order it was stamped with or repeats an id,
-    when an event names a request the chat never created, when a post key is intended or confirmed
-    twice or confirmed without being intended, when a user is asked a second clarifying question
-    while the first is still open or a question is closed that was never open, and when a
-    clarification's window runs backwards.
+    another chat; when a message arrives out of the order it was stamped with or repeats an id;
+    when an event names a request the chat never created, or creates one it has already created;
+    when a request is created from a message the chat never received or at a seq that message does
+    not carry; when a request is created on a dependency that does not exist, has already
+    finished, or is not earlier than the request itself; when a request is unblocked while a
+    dependency of its own has not finished; when a post key is intended while already pending or
+    already confirmed, or confirmed without having been intended; and when a user is asked a
+    second clarifying question while the first is still open, or a question is closed that was
+    never open.
 
-    All but the last of those are impossible in a log the actor wrote, so one means a corrupted or
-    mis-routed log rather than a race. The exception is the backwards window: ``events.py`` does
-    not validate ``ClarificationAsked.expires_at`` against ``at``, so that event is one an actor
-    can write and the projection is the layer that refuses it.
+    All of those are impossible in a log the actor wrote, so one means a corrupted or mis-routed
+    log rather than a race. A clarification whose window runs backwards used to be the exception,
+    refused here because the event did not check it; ``ClarificationAsked`` now requires
+    ``expires_at`` to be after ``at``, so such an event cannot be written at all and the projection
+    no longer looks.
     """
