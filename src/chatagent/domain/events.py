@@ -105,7 +105,7 @@ IntakeSource = Literal["rule", "model"]
 
 AmendMode = Literal["in_place", "steer", "restart"]
 
-RejectionReason = Literal["already_posted", "request_terminal"]
+RejectionReason = Literal["already_posted"]
 
 RequeueReason = Literal["crash_recovery"]
 
@@ -386,11 +386,15 @@ class RequestAmended(EventBase):
 class AmendRejected(EventBase):
     """An amendment arrived too late to change the request, so a follow-up request took its place.
 
-    ``reason`` is a closed set because only two things can make an amendment too late:
-    ``already_posted`` for a request whose answer is already in the chat, and
-    ``request_terminal`` for one that was cancelled or failed. Either way the amendment is not
-    lost: ``follow_up_request_id`` names the new request that carries it, which is why the field
-    is required and must differ from the request being amended.
+    ``reason`` is a closed set with one member, ``already_posted``, for a request whose answer is
+    already in the chat. Part 1.6 also carried ``request_terminal``, for a request that was
+    cancelled or failed, and no history could ever write it: ``AmendRejected`` is legal in POSTED
+    and nowhere else, so the literal named a state the rule table refuses. A vocabulary member
+    that no row admits is a rule stated in one place and denied in another, so it is gone, and a
+    second cause arrives here beside the row that lets it be written.
+
+    Either way the amendment is not lost: ``follow_up_request_id`` names the new request that
+    carries it, which is why the field is required and must differ from the request being amended.
     """
 
     type: Literal["AmendRejected"] = "AmendRejected"
@@ -549,7 +553,18 @@ class ResultReady(EventBase):
 
 
 class ResultDiscarded(EventBase):
-    """The outbox threw a result away rather than post it, and says why."""
+    """The outbox threw a result away rather than post it, and says why and whose it was.
+
+    ``worker_id`` is what makes a hedge loser identifiable in the log. A hedged pair produces two
+    answers for one revision, the outbox posts one and discards the other, and until this field
+    existed the discarded one could not say which of the two workers it came from, so the log
+    recorded that a race had been lost without recording who lost it. It is optional because the
+    outbox also fences results it cannot attribute to one worker, and a discard that cannot name
+    one says so rather than naming the wrong one.
+
+    Nothing here checks the worker against the request or the reason. Which workers a request has
+    had is a fact about other events, which is the dividing line this module keeps.
+    """
 
     type: Literal["ResultDiscarded"] = "ResultDiscarded"
 
@@ -558,6 +573,8 @@ class ResultDiscarded(EventBase):
     revision: RevisionField
 
     reason: DiscardReason
+
+    worker_id: WorkerIdField | None
 
 
 class PostIntended(EventBase):

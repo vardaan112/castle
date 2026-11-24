@@ -94,6 +94,7 @@ from chatagent.domain.messages import (
     MAX_EMOJI_LENGTH,
     MAX_TEXT_LENGTH,
     ChatMessage,
+    InboundMessage,
     OutgoingPost,
     Reaction,
 )
@@ -113,6 +114,7 @@ from tests.builders import (
     make_clarification_answered,
     make_clarification_asked,
     make_clarification_expired,
+    make_inbound_message,
     make_intake_decided,
     make_intake_decision,
     make_message_received,
@@ -209,6 +211,8 @@ OPTIONAL_MESSAGE_IDS: SearchStrategy[MessageId | None] = st.one_of(st.none(), ME
 
 OPTIONAL_REQUEST_IDS: SearchStrategy[RequestId | None] = st.one_of(st.none(), REQUEST_IDS)
 
+OPTIONAL_WORKER_IDS: SearchStrategy[WorkerId | None] = st.one_of(st.none(), WORKER_IDS)
+
 MESSAGE_TEXTS: SearchStrategy[str] = st.text(min_size=1, max_size=MAX_TEXT_LENGTH)
 
 EMOJIS: SearchStrategy[str] = st.text(min_size=1, max_size=MAX_EMOJI_LENGTH)
@@ -239,6 +243,36 @@ COST_CLASSES: SearchStrategy[CostClass] = st.sampled_from(COST_CLASS_VALUES)
 ALL_REQUEST_STATES = list(RequestState)
 
 REQUEST_STATES: SearchStrategy[RequestState] = st.sampled_from(ALL_REQUEST_STATES)
+
+
+@st.composite
+def draw_inbound_message(draw: st.DrawFn) -> InboundMessage:
+    """Draw a valid InboundMessage whose reply_to never points at itself."""
+    message_id = draw(MESSAGE_IDS)
+
+    reply_to = draw(OPTIONAL_MESSAGE_IDS)
+
+    if reply_to == message_id:
+        reply_to = None
+
+    chat_id = draw(CHAT_IDS)
+
+    sender = draw(USER_IDS)
+
+    text = draw(MESSAGE_TEXTS)
+
+    received_at = draw(UTC_DATETIMES)
+
+    inbound_message = make_inbound_message(
+        message_id=message_id,
+        chat_id=chat_id,
+        sender=sender,
+        text=text,
+        reply_to=reply_to,
+        received_at=received_at,
+    )
+
+    return inbound_message
 
 
 @st.composite
@@ -400,6 +434,8 @@ def draw_request(draw: st.DrawFn) -> Request:
 
     return request
 
+
+INBOUND_MESSAGES: SearchStrategy[InboundMessage] = draw_inbound_message()
 
 CHAT_MESSAGES: SearchStrategy[ChatMessage] = draw_chat_message()
 
@@ -992,7 +1028,11 @@ def draw_result_ready(draw: st.DrawFn) -> ResultReady:
 
 @st.composite
 def draw_result_discarded(draw: st.DrawFn) -> ResultDiscarded:
-    """Draw a ResultDiscarded carrying the reason the outbox fenced the result."""
+    """Draw a ResultDiscarded carrying the reason the outbox fenced the result, and whose it was.
+
+    ``worker_id`` is drawn optional rather than always set, because both are legal and a discard
+    that can name no worker is the half nothing else in the suite builds.
+    """
     base_values = draw(EVENT_BASE_VALUES)
 
     request_id = draw(REQUEST_IDS)
@@ -1000,6 +1040,8 @@ def draw_result_discarded(draw: st.DrawFn) -> ResultDiscarded:
     revision = draw(REVISIONS)
 
     reason = draw(DISCARD_REASONS)
+
+    worker_id = draw(OPTIONAL_WORKER_IDS)
 
     event = make_result_discarded(
         event_id=base_values.event_id,
@@ -1009,6 +1051,7 @@ def draw_result_discarded(draw: st.DrawFn) -> ResultDiscarded:
         request_id=request_id,
         revision=revision,
         reason=reason,
+        worker_id=worker_id,
     )
 
     return event

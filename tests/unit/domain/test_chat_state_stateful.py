@@ -297,26 +297,32 @@ class ChatStateMachine(RuleBasedStateMachine):
         """Return the arrival order this machine's own record says the fold must hold.
 
         The machine remembers the order it *created* requests in, which is no longer the order
-        they arrived in, so this sorts its record by seq and breaks a tie by creation position.
-        An invariant that only checked the order was rising would miss a wrong tie-break; one
-        that compared against the creation order would pass whether or not the fold sorted.
+        they arrived in, so this sorts its record by seq. An invariant that compared against the
+        creation order would pass whether or not the fold sorted.
+
+        There is no tie-break, because the fold refuses a request at a seq another request
+        already holds, so seq is a key over the chat's requests and sorting by it is a total
+        order. Part 1.6 broke a tie by creation position here, which stated an order for an input
+        the fold now rejects. This is an equality against the whole tuple, so it also subsumes
+        the separate rising-seq invariant 1.6 ran beside it: a repeated, missing or misplaced id
+        fails here.
 
         Returns:
             Every request id in the order their origin messages arrived.
         """
-        orderable: list[tuple[int, int, RequestId]] = []
+        request_id_by_seq: dict[int, RequestId] = {}
 
         request_count = len(self.request_ids)
 
         for one_index in range(request_count):
-            orderable.append((self.request_seqs[one_index], one_index, self.request_ids[one_index]))
+            request_id_by_seq[self.request_seqs[one_index]] = self.request_ids[one_index]
 
-        orderable.sort()
+        ordered_seqs = sorted(request_id_by_seq)
 
         ordered_ids: list[RequestId] = []
 
-        for one_entry in orderable:
-            ordered_ids.append(one_entry[2])
+        for one_seq in ordered_seqs:
+            ordered_ids.append(request_id_by_seq[one_seq])
 
         return ordered_ids
 
@@ -774,29 +780,43 @@ class ChatStateMachine(RuleBasedStateMachine):
         assert len(self.state.open_questions) <= STATEFUL_USER_COUNT
 
     @invariant()
-    def the_arrival_order_is_sorted_by_seq(self) -> None:
-        """The arrival order holds every request exactly once, in rising seq order."""
-        assert len(self.state.request_order) == len(self.state.requests)
-
-        previous_seq = -1
-
-        for one_id in self.state.request_order:
-            assert one_id in self.state.requests
-
-            one_seq = self.state.requests[one_id].seq
-
-            assert one_seq > previous_seq
-
-            previous_seq = one_seq
-
-    @invariant()
     def the_arrival_order_is_the_one_this_machine_expects(self) -> None:
-        """The order is the machine's own record sorted by seq, tie broken by creation order."""
+        """The order is the machine's own record sorted by seq, and holds every request once.
+
+        Part 1.6 ran a second invariant beside this one asserting the order was *strictly*
+        rising, which was a statement that no two requests share a seq at a time when no rule
+        said so. B1 makes a shared seq a ``StateError``, so the claim belongs to the rule and is
+        pinned where the rule is; and this equality against the machine's own tuple already
+        catches every reordering, repeat and omission the rising check could, because the
+        machine's record holds each request once at its own seq.
+        """
         folded_order = list(self.state.request_order)
 
         expected_order = self.expected_arrival_order()
 
         assert folded_order == expected_order
+
+        assert len(self.state.request_order) == len(self.state.requests)
+
+    @invariant()
+    def every_post_key_the_chat_has_seen_says_which_request_it_answered(self) -> None:
+        """``post_requests`` covers every key, pending or confirmed, and loses none of them.
+
+        The mapping is written when a post is intended and kept when it is confirmed, so it has
+        to grow to hold both sets at once and never shrink. A fold that dropped the entry on
+        confirmation would keep every other claim in this file true.
+        """
+        for one_key in self.state.pending_posts:
+            assert one_key in self.state.post_requests
+
+        for one_key in self.state.confirmed_posts:
+            assert one_key in self.state.post_requests
+
+        pending_count = len(self.state.pending_posts)
+
+        confirmed_count = len(self.state.confirmed_posts)
+
+        assert len(self.state.post_requests) == pending_count + confirmed_count
 
     @invariant()
     def only_a_running_request_tracks_a_worker(self) -> None:

@@ -239,6 +239,12 @@ class WalkState:
     tuple so that two walks in the same state compare equal only when they are tracking the same
     workers in the same order. Several 1.6 rules turn on it, so the walker cannot decide what is
     legal without it.
+
+    ``attempts`` is the walk's own copy of ``ChatState.attempts`` for this one request: how many
+    workers it has been given so far. The fold requires every ``WorkerStarted`` to carry the
+    attempt after that count, hedges included, so a walk that drew its attempt numbers at random
+    emitted events no chat would accept. It never decreases, so every step that does not start a
+    worker carries it forward unchanged.
     """
 
     state: RequestState
@@ -248,6 +254,8 @@ class WalkState:
     posted_revision: int | None
 
     active_workers: tuple[WorkerId, ...] = ()
+
+    attempts: int = 0
 
 
 @dataclass(frozen=True)
@@ -468,11 +476,14 @@ def draw_unchanged_step(
     if token == RESULT_DISCARDED:
         discard_reason = draw(DISCARD_REASONS)
 
+        discarding_worker_id = draw_discarding_worker(draw, walk)
+
         discarded_event = make_result_discarded(
             **arguments,
             request_id=context.request_id,
             revision=walk.revision,
             reason=discard_reason,
+            worker_id=discarding_worker_id,
         )
 
         return discarded_event
@@ -577,6 +588,49 @@ def draw_tracked_worker(draw: st.DrawFn, walk: WalkState) -> WorkerId:
     return worker_id
 
 
+def draw_discarding_worker(draw: st.DrawFn, walk: WalkState) -> WorkerId | None:
+    """Draw the worker a thrown-away result came from, or none when there is none to name.
+
+    The hedge loser is the case ``ResultDiscarded.worker_id`` exists for, so a request running a
+    hedged pair always names one of the two: either of them is the one whose answer loses the
+    race, and a discard on a hedged request that named nobody would be the log omitting the only
+    fact the field was added to carry. A request tracking one worker names it or does not, so the
+    unnamed half of the optional field is reached as well, and a request tracking none has
+    nothing to name and draws nothing to decide it.
+
+    Args:
+        draw: Hypothesis' draw function, taken from the enclosing composite strategy.
+        walk: Where the request currently stands, including the workers it is tracking.
+
+    Returns:
+        One of the workers the request is tracking, or None.
+    """
+    worker_count = len(walk.active_workers)
+
+    if worker_count == 0:
+        no_worker_to_name = None
+
+        return no_worker_to_name
+
+    request_is_hedged = worker_count > 1
+
+    if request_is_hedged:
+        losing_worker_id = draw_tracked_worker(draw, walk)
+
+        return losing_worker_id
+
+    worker_is_named = draw(FLAGS)
+
+    if not worker_is_named:
+        unattributed = None
+
+        return unattributed
+
+    named_worker_id = draw_tracked_worker(draw, walk)
+
+    return named_worker_id
+
+
 def draw_partial_post(
     draw: st.DrawFn, context: HistoryContext, walk: WalkState, index: int
 ) -> PostIntended:
@@ -644,6 +698,7 @@ def draw_progress_step(
             revision=walk.revision,
             posted_revision=None,
             active_workers=walk.active_workers,
+            attempts=walk.attempts,
         )
 
         unblock_step = (unblock_event, unblock_walk)
@@ -651,7 +706,7 @@ def draw_progress_step(
         return unblock_step
 
     if token == WORKER_STARTED:
-        started_attempt = draw(ATTEMPT_NUMBERS)
+        started_attempt = walk.attempts + 1
 
         first_worker_id = started_worker_id(context, index)
 
@@ -669,6 +724,7 @@ def draw_progress_step(
             revision=walk.revision,
             posted_revision=None,
             active_workers=(first_worker_id,),
+            attempts=started_attempt,
         )
 
         started_step = (started_event, started_walk)
@@ -676,7 +732,7 @@ def draw_progress_step(
         return started_step
 
     if token == HEDGE_STARTED:
-        hedge_attempt = draw(ATTEMPT_NUMBERS)
+        hedge_attempt = walk.attempts + 1
 
         hedge_worker_id = started_worker_id(context, index)
 
@@ -696,6 +752,7 @@ def draw_progress_step(
             revision=walk.revision,
             posted_revision=None,
             active_workers=hedged_workers,
+            attempts=hedge_attempt,
         )
 
         hedge_step = (hedge_event, hedge_walk)
@@ -733,6 +790,7 @@ def draw_progress_step(
             revision=walk.revision,
             posted_revision=None,
             active_workers=NO_WALK_WORKERS,
+            attempts=walk.attempts,
         )
 
         ready_step = (ready_event, ready_walk)
@@ -801,6 +859,7 @@ def draw_progress_step(
             revision=walk.revision,
             posted_revision=None,
             active_workers=NO_WALK_WORKERS,
+            attempts=walk.attempts,
         )
 
         requeued_step = (requeued_event, requeued_walk)
@@ -819,6 +878,7 @@ def draw_progress_step(
             revision=walk.revision,
             posted_revision=None,
             active_workers=NO_WALK_WORKERS,
+            attempts=walk.attempts,
         )
 
         cancelled_step = (cancelled_event, cancelled_walk)
@@ -851,6 +911,7 @@ def draw_progress_step(
             revision=walk.revision,
             posted_revision=walk.revision,
             active_workers=NO_WALK_WORKERS,
+            attempts=walk.attempts,
         )
 
         post_step = (post_event, posted_walk)
@@ -890,6 +951,7 @@ def walk_after_one_worker_leaves(
             revision=walk.revision,
             posted_revision=None,
             active_workers=remaining_workers,
+            attempts=walk.attempts,
         )
 
         return still_running
@@ -900,6 +962,7 @@ def walk_after_one_worker_leaves(
             revision=walk.revision,
             posted_revision=None,
             active_workers=remaining_workers,
+            attempts=walk.attempts,
         )
 
         return requeued
@@ -909,6 +972,7 @@ def walk_after_one_worker_leaves(
         revision=walk.revision,
         posted_revision=None,
         active_workers=remaining_workers,
+        attempts=walk.attempts,
     )
 
     return failed
@@ -984,6 +1048,7 @@ def draw_amendment_step(
         revision=next_revision,
         posted_revision=None,
         active_workers=target_workers,
+        attempts=walk.attempts,
     )
 
     step = (event, amended_walk)

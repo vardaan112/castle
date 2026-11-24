@@ -14,6 +14,7 @@ stable for equal keys. Testing it here is what holds an implementation to that.
 """
 
 import asyncio
+import inspect
 from collections.abc import Callable
 from datetime import datetime, timedelta
 
@@ -176,6 +177,30 @@ class ClockContract:
 
         with pytest.raises(ValueError, match="naive"):
             clock.call_at(naive_when, _do_nothing_at_all)
+
+    async def test_a_negative_budget_closes_the_coroutine_it_refuses(self, clock: Clock) -> None:
+        """Refusing a negative budget must not leave the caller's coroutine un-awaited.
+
+        The error is right either way, but a coroutine that is never awaited raises a
+        ``RuntimeWarning`` when it is collected, and the collection can happen during an unrelated
+        later test. Under ``filterwarnings = ["error"]`` that turns one clear failure into a second
+        confusing one somewhere else, so the coroutine's state is asserted here rather than the
+        warning, which would be timing-dependent.
+        """
+
+        async def never_runs() -> str:
+            answer = "unreachable"
+
+            return answer
+
+        pending_coroutine = never_runs()
+
+        with pytest.raises(ValueError, match=ANY_NON_EMPTY_MESSAGE):
+            await clock.wait_for(pending_coroutine, NEGATIVE_SECONDS)
+
+        coroutine_state = inspect.getcoroutinestate(pending_coroutine)
+
+        assert coroutine_state == inspect.CORO_CLOSED
 
     def test_the_adapter_satisfies_the_clock_protocol(self, clock: Clock) -> None:
         """Whatever is under test answers to the whole Clock protocol."""

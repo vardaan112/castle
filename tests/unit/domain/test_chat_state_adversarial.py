@@ -24,7 +24,7 @@ from hypothesis.strategies import DataObject, SearchStrategy
 from pydantic import ValidationError
 
 from chatagent.domain.chat_state import ChatState, empty, unblockable
-from chatagent.domain.errors import DomainError
+from chatagent.domain.errors import DomainError, StateError
 from chatagent.domain.events import Event
 from chatagent.domain.ids import make_message_id, make_request_id
 from chatagent.domain.requests import RequestState
@@ -108,12 +108,20 @@ def test_a_request_created_out_of_seq_order_takes_its_place_in_the_arrival_order
     assert state.request_order == expected_order
 
 
-def test_two_requests_stamped_with_one_seq_keep_the_order_they_were_created_in() -> None:
-    """Two requests from one message are tied on seq, and creation order breaks the tie.
+def test_a_second_request_at_a_seq_another_request_already_holds_is_a_state_error() -> None:
+    """One arrival position, one request: a second request at a taken seq is refused.
 
-    Nothing in the fold rejects a second request on one message, and the sort is documented to
-    break such a tie by position in the current order. No test reached it: a tie broken by
-    request id instead, which would reverse this pair, passed all 102 of the oracle's tests.
+    This replaces part 1.6's tie-break test. 1.6 let two requests share a seq and documented
+    that the sort broke the tie by position in the current order, which the sweep found was a
+    claim no test reached and that nothing in the real system needs: a request takes its origin
+    message's seq, a message originates at most one request, and spec section 9 releases answers
+    strictly by seq, so two requests at one position are two answers the outbox has no order for.
+    Making the duplicate an error is what lets the sort have no tie-break at all.
+
+    Both requests here come from one message, which is the only way a duplicate seq can arise:
+    every message of a chat carries a distinct seq, and a request whose seq disagrees with its
+    own origin message is already refused by another rule, so this one is reached rather than
+    shadowed.
     """
     events = ingest_messages(["m-0"])
 
@@ -121,15 +129,14 @@ def test_two_requests_stamped_with_one_seq_keep_the_order_they_were_created_in()
 
     events.append(build_request_created(2, first_created))
 
-    second_created = build_request("r-a", 0)
-
-    events.append(build_request_created(3, second_created))
-
     state = folded(events)
 
-    expected_order = (make_request_id("r-z"), make_request_id("r-a"))
+    second_created = build_request("r-a", 0)
 
-    assert state.request_order == expected_order
+    with pytest.raises(StateError, match="already holds"):
+        state.apply(build_request_created(3, second_created))
+
+    assert state.request_order == (make_request_id("r-z"),)
 
 
 def test_the_message_index_holds_the_messages_in_the_order_they_arrived() -> None:

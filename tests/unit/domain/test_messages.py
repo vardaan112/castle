@@ -1,4 +1,4 @@
-"""Table-driven tests for ChatMessage, OutgoingPost and Reaction."""
+"""Table-driven tests for InboundMessage, ChatMessage, OutgoingPost and Reaction."""
 
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -12,10 +12,11 @@ from chatagent.domain.messages import (
     MAX_EMOJI_LENGTH,
     MAX_TEXT_LENGTH,
     ChatMessage,
+    InboundMessage,
     OutgoingPost,
     Reaction,
 )
-from tests.strategies import CHAT_MESSAGES, OUTGOING_POSTS, REACTIONS
+from tests.strategies import CHAT_MESSAGES, INBOUND_MESSAGES, OUTGOING_POSTS, REACTIONS
 
 ArgumentBuilder = Callable[[], dict[str, Any]]
 
@@ -253,3 +254,71 @@ def test_generated_reaction_survives_a_json_round_trip(reaction: Reaction) -> No
     rebuilt_reaction = Reaction.model_validate(dumped)
 
     assert rebuilt_reaction == reaction
+
+
+def test_inbound_message_is_a_chat_message_without_a_seq() -> None:
+    """The two models differ by exactly one field, and that field is the chat's to stamp.
+
+    A gateway reports what it saw; only the actor that owns the chat knows the message's place in
+    that chat's arrival order. If this ever drifts, something has either taught a gateway to guess a
+    seq or dropped a field the log needs, and both are worth a failing test.
+    """
+    inbound_fields = set(InboundMessage.model_fields)
+
+    chat_fields = set(ChatMessage.model_fields)
+
+    only_in_chat = chat_fields - inbound_fields
+
+    assert only_in_chat == {"seq"}
+
+    only_in_inbound = inbound_fields - chat_fields
+
+    assert only_in_inbound == set()
+
+
+def test_inbound_message_rejects_a_message_that_quotes_itself() -> None:
+    """The self-reply rule is the one validator the model carries, so it is pinned here too.
+
+    The rule lives on both models rather than on a shared base, because sharing a base would make
+    the seq difference a subclass relationship, and an ``InboundMessage`` is not a kind of
+    ``ChatMessage``: it is the same message before the chat has placed it.
+    """
+    arguments: dict[str, Any] = {
+        "message_id": "m-1",
+        "chat_id": "c-1",
+        "sender": "alice",
+        "text": "hello",
+        "reply_to": "m-1",
+        "received_at": RECEIVED_AT,
+    }
+
+    with pytest.raises(ValidationError, match="reply_to must not equal message_id"):
+        InboundMessage(**arguments)
+
+
+def test_inbound_message_accepts_a_quote_of_another_message() -> None:
+    """A reply that names a different message is the ordinary case and must be accepted."""
+    arguments: dict[str, Any] = {
+        "message_id": "m-2",
+        "chat_id": "c-1",
+        "sender": "bob",
+        "text": "what about NVDA?",
+        "reply_to": "m-1",
+        "received_at": RECEIVED_AT,
+    }
+
+    inbound_message = InboundMessage(**arguments)
+
+    assert inbound_message.reply_to == "m-1"
+
+
+@given(inbound_message=INBOUND_MESSAGES)
+def test_generated_inbound_message_survives_a_json_round_trip(
+    inbound_message: InboundMessage,
+) -> None:
+    """Anything the strategy can draw survives a trip through JSON unchanged."""
+    serialised = inbound_message.model_dump_json()
+
+    restored = InboundMessage.model_validate_json(serialised)
+
+    assert restored == inbound_message

@@ -1,1 +1,128 @@
-"""Will hold the ChatGateway protocol."""
+"""The chat platform as the system sees it: messages in, posts and reactions out.
+
+The protocol is deliberately the weakest shape a real group chat offers. There is **no** ``edit``
+and no typing indicator, matching an iMessage group, because a design that can edit a post would
+answer "the answer changed" by rewriting history, and this system answers it by posting a revision
+that quotes the question again. A platform that can edit is free to; nothing here may depend on it.
+
+``post`` and ``react`` both take a domain model rather than loose arguments. The models already
+carry and validate every field, and both carry the ``post_key`` that makes the call idempotent:
+``PostIntended`` is appended, then the gateway is called, then ``PostConfirmed`` is appended, so a
+crash between the first two leaves a post that will be retried under the same key. The gateway, not
+the caller, is what makes that retry safe.
+
+The error split is the part later code keys on. ``TransientSendError`` means try again, and carries
+``retry_after`` when the platform said how long to wait. ``RejectedSendError`` means never: the
+platform refused this post and will refuse it again, so a retry only wastes the budget. Part 6.5's
+retry rules read exactly that distinction, which is why it lives in the type rather than in a
+message a caller has to parse.
+"""
+
+from collections.abc import AsyncIterator
+from typing import Protocol, runtime_checkable
+
+from chatagent.domain.ids import MessageId
+from chatagent.domain.messages import InboundMessage, OutgoingPost, Reaction
+
+__all__ = [
+    "ChatGateway",
+    "GatewayError",
+    "RejectedSendError",
+    "TransientSendError",
+]
+
+
+class GatewayError(Exception):
+    """Base for every refusal that comes from the chat platform rather than from this system.
+
+    It is deliberately not a ``DomainError``: a platform refusing a post is a fact about the
+    platform, not a breach of a chat's own rules, and the two are handled in different places.
+    """
+
+
+class TransientSendError(GatewayError):
+    """A send failed in a way that may well succeed on the next attempt."""
+
+    retry_after: float | None
+
+    def __init__(self, retry_after: float | None = None) -> None:
+        """Record how long the platform asked the caller to wait, when it said.
+
+        Args:
+            retry_after: Seconds the platform asked for before a retry, or None when it gave no
+                guidance and the caller's own backoff decides.
+        """
+        self.retry_after = retry_after
+
+        if retry_after is None:
+            message = "the platform refused this send for now, with no retry guidance"
+        else:
+            message = f"the platform refused this send for now, retry after {retry_after} seconds"
+
+        super().__init__(message)
+
+
+class RejectedSendError(GatewayError):
+    """A send failed permanently, so retrying it can only waste the attempt."""
+
+    reason: str
+
+    def __init__(self, reason: str) -> None:
+        """Record why the platform refused the send for good.
+
+        Args:
+            reason: What the platform objected to, in words a log reader can act on.
+        """
+        self.reason = reason
+
+        message = f"the platform rejected this send permanently: {reason}"
+
+        super().__init__(message)
+
+
+@runtime_checkable
+class ChatGateway(Protocol):
+    """One chat platform, as the only surface through which messages enter or leave."""
+
+    def incoming(self) -> AsyncIterator[InboundMessage]:
+        """Return a stream of the messages the platform has delivered.
+
+        Every message arrives without a ``seq``: the position in a chat's arrival order belongs to
+        the actor that owns the chat, and a gateway stamping its own would be guessing.
+
+        Returns:
+            An async iterator over messages, in the order the platform delivered them.
+        """
+        ...
+
+    async def post(self, post: OutgoingPost) -> MessageId:
+        """Send one post, at most once per ``post_key``.
+
+        Calling this twice with the same ``post_key`` returns the **same** ``MessageId`` and posts
+        nothing the second time. That is what makes the outbox's retry safe after a crash between
+        ``PostIntended`` and ``PostConfirmed``.
+
+        Args:
+            post: What to send, carrying the key that fences it.
+
+        Returns:
+            The platform's id for the message, the same one every time for one key.
+
+        Raises:
+            TransientSendError: If the send failed but may succeed on a retry.
+            RejectedSendError: If the platform refused the send permanently, including a
+                ``reply_to`` naming a message it does not know.
+        """
+        ...
+
+    async def react(self, reaction: Reaction) -> None:
+        """Attach one emoji to a message, at most once per ``post_key``.
+
+        Args:
+            reaction: The emoji and the message it belongs on, carrying the key that fences it.
+
+        Raises:
+            TransientSendError: If the reaction failed but may succeed on a retry.
+            RejectedSendError: If the platform refused the reaction permanently.
+        """
+        ...

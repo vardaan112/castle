@@ -21,18 +21,37 @@ from pydantic import BaseModel
 
 from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.events import EVENT_TYPE_NAMES, Event
-from chatagent.domain.messages import ChatMessage, OutgoingPost, Reaction
+from chatagent.domain.messages import ChatMessage, InboundMessage, OutgoingPost, Reaction
 from chatagent.domain.requests import Request, RequestSpec
 from chatagent.ports.event_store import StoredEvent
+from chatagent.ports.model import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    NamedToolChoice,
+    TextBlock,
+    ToolResultBlock,
+    ToolSpec,
+    ToolUseBlock,
+)
 from tests.builders import (
     EVENT_BUILDERS,
     make_chat_message,
+    make_inbound_message,
     make_intake_decision,
+    make_model_message,
+    make_model_request,
+    make_model_response,
+    make_named_tool_choice,
     make_outgoing_post,
     make_reaction,
     make_request,
     make_request_spec,
     make_stored_event,
+    make_text_block,
+    make_tool_result_block,
+    make_tool_spec,
+    make_tool_use_block,
 )
 from tests.unit.test_conventions import collect_model_classes
 
@@ -49,6 +68,15 @@ VALUE_BUILDER_EXEMPTIONS = [
 
 VALUE_BUILDERS: list[tuple[type[BaseModel], ValueBuilder]] = [
     (ChatMessage, make_chat_message),
+    (InboundMessage, make_inbound_message),
+    (TextBlock, make_text_block),
+    (ToolUseBlock, make_tool_use_block),
+    (ToolResultBlock, make_tool_result_block),
+    (ModelMessage, make_model_message),
+    (ToolSpec, make_tool_spec),
+    (NamedToolChoice, make_named_tool_choice),
+    (ModelRequest, make_model_request),
+    (ModelResponse, make_model_response),
     (OutgoingPost, make_outgoing_post),
     (Reaction, make_reaction),
     (RequestSpec, make_request_spec),

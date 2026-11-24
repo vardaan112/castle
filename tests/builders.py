@@ -42,6 +42,8 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
+from pydantic import JsonValue
+
 from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.events import (
     AmendRejected,
@@ -67,9 +69,158 @@ from chatagent.domain.events import (
     WorkerStarted,
     WorkerSteered,
 )
-from chatagent.domain.messages import ChatMessage, OutgoingPost, Reaction
+from chatagent.domain.messages import ChatMessage, InboundMessage, OutgoingPost, Reaction
 from chatagent.domain.requests import Request, RequestSpec, RequestState
 from chatagent.ports.event_store import StoredEvent
+from chatagent.ports.model import (
+    ContentBlock,
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    NamedToolChoice,
+    TextBlock,
+    ToolChoice,
+    ToolResultBlock,
+    ToolSpec,
+    ToolUseBlock,
+)
+
+
+def make_text_block(*, text: str) -> TextBlock:
+    """Return one block of plain model text."""
+    arguments: dict[str, Any] = {"text": text}
+
+    text_block = TextBlock(**arguments)
+
+    return text_block
+
+
+def make_tool_use_block(*, id: str, name: str, input: JsonValue) -> ToolUseBlock:
+    """Return the model asking for one tool to be run."""
+    arguments: dict[str, Any] = {"id": id, "name": name, "input": input}
+
+    tool_use_block = ToolUseBlock(**arguments)
+
+    return tool_use_block
+
+
+def make_tool_result_block(*, tool_use_id: str, content: str, is_error: bool) -> ToolResultBlock:
+    """Return what one tool returned, under the id the model asked with."""
+    arguments: dict[str, Any] = {
+        "tool_use_id": tool_use_id,
+        "content": content,
+        "is_error": is_error,
+    }
+
+    tool_result_block = ToolResultBlock(**arguments)
+
+    return tool_result_block
+
+
+def make_model_message(*, role: str, content: tuple[ContentBlock, ...]) -> ModelMessage:
+    """Return one turn of a model conversation."""
+    arguments: dict[str, Any] = {"role": role, "content": content}
+
+    model_message = ModelMessage(**arguments)
+
+    return model_message
+
+
+def make_tool_spec(
+    *, name: str, description: str, input_schema: JsonValue, strict: bool
+) -> ToolSpec:
+    """Return one tool offered to the model."""
+    arguments: dict[str, Any] = {
+        "name": name,
+        "description": description,
+        "input_schema": input_schema,
+        "strict": strict,
+    }
+
+    tool_spec = ToolSpec(**arguments)
+
+    return tool_spec
+
+
+def make_named_tool_choice(*, tool: str) -> NamedToolChoice:
+    """Return a demand that the model call one particular tool."""
+    arguments: dict[str, Any] = {"tool": tool}
+
+    named_tool_choice = NamedToolChoice(**arguments)
+
+    return named_tool_choice
+
+
+def make_model_request(
+    *,
+    purpose: str,
+    model: str,
+    system: str,
+    messages: tuple[ModelMessage, ...],
+    tools: tuple[ToolSpec, ...],
+    tool_choice: ToolChoice,
+    max_tokens: int,
+    temperature: float,
+) -> ModelRequest:
+    """Return everything one model call is."""
+    arguments: dict[str, Any] = {
+        "purpose": purpose,
+        "model": model,
+        "system": system,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": tool_choice,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+
+    model_request = ModelRequest(**arguments)
+
+    return model_request
+
+
+def make_model_response(
+    *,
+    stop_reason: str,
+    content: tuple[ContentBlock, ...],
+    input_tokens: int,
+    output_tokens: int,
+) -> ModelResponse:
+    """Return what one model call returned, including what it cost."""
+    arguments: dict[str, Any] = {
+        "stop_reason": stop_reason,
+        "content": content,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+    }
+
+    model_response = ModelResponse(**arguments)
+
+    return model_response
+
+
+def make_inbound_message(
+    *,
+    message_id: str,
+    chat_id: str,
+    sender: str,
+    text: str,
+    reply_to: str | None,
+    received_at: datetime,
+) -> InboundMessage:
+    """Return one message as the gateway saw it, before this chat has given it a position."""
+    arguments: dict[str, Any] = {
+        "message_id": message_id,
+        "chat_id": chat_id,
+        "sender": sender,
+        "text": text,
+        "reply_to": reply_to,
+        "received_at": received_at,
+    }
+
+    inbound_message = InboundMessage(**arguments)
+
+    return inbound_message
 
 
 def make_chat_message(
@@ -601,8 +752,9 @@ def make_result_discarded(
     request_id: str,
     revision: int,
     reason: str,
+    worker_id: str | None,
 ) -> ResultDiscarded:
-    """Return the event that records a result the outbox threw away, and why."""
+    """Return the event that records a result the outbox threw away, why, and whose it was."""
     arguments: dict[str, Any] = {
         "event_id": event_id,
         "chat_id": chat_id,
@@ -611,6 +763,7 @@ def make_result_discarded(
         "request_id": request_id,
         "revision": revision,
         "reason": reason,
+        "worker_id": worker_id,
     }
 
     event = ResultDiscarded(**arguments)

@@ -29,6 +29,7 @@ from chatagent.domain.chat_state import (
     OpenQuestion,
     empty,
     fold,
+    request_for_platform_message,
     requeue_on_recovery,
     unblockable,
 )
@@ -122,6 +123,7 @@ from tests.histories import (
     chat_request_step_tokens,
     draw_chat_step,
     draw_chat_token_step,
+    draw_discarding_worker,
     empty_chat_walk,
     legal_step_tokens,
 )
@@ -657,7 +659,10 @@ def build_tool_called(index: int, request_id: str = FIRST_REQUEST_ID) -> ToolCal
 
 
 def build_result_discarded(
-    index: int, request_id: str = FIRST_REQUEST_ID, revision: int = 1
+    index: int,
+    request_id: str = FIRST_REQUEST_ID,
+    revision: int = 1,
+    worker_id: str | None = WORKER_ID,
 ) -> ResultDiscarded:
     """Return the event that records a fenced result."""
     arguments = build_base(index)
@@ -667,6 +672,7 @@ def build_result_discarded(
         request_id=request_id,
         revision=revision,
         reason="stale_revision",
+        worker_id=worker_id,
     )
 
     return event
@@ -815,6 +821,8 @@ def test_an_empty_chat_holds_nothing_at_version_zero() -> None:
     assert state.pending_posts == {}
 
     assert state.confirmed_posts == {}
+
+    assert state.post_requests == {}
 
     assert state.bot_messages == {}
 
@@ -1089,6 +1097,84 @@ def test_a_request_event_that_is_not_a_worker_start_leaves_the_attempts_alone() 
     assert state.attempts == {}
 
 
+def test_a_first_worker_that_claims_attempt_two_is_a_state_error() -> None:
+    """The attempt a worker carries is the chat's count plus one and nothing else.
+
+    Section 8's retry budget is spent by attempts, so a number that disagrees with the count
+    means the budget is being spent against one ledger and checked against another.
+    """
+    events = ingest_and_create()
+
+    state = folded(events)
+
+    out_of_step_start = build_worker_started(3, FIRST_REQUEST_ID, attempt=2)
+
+    with pytest.raises(StateError, match="attempt 1"):
+        state.apply(out_of_step_start)
+
+
+def test_a_retry_that_repeats_the_attempt_it_already_used_is_a_state_error() -> None:
+    """A second attempt numbered one would hide the first, so the fold refuses it."""
+    events = ingest_and_create()
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    events.append(build_worker_failed(4, FIRST_REQUEST_ID, will_retry=True))
+
+    state = folded(events)
+
+    repeated_start = build_worker_started(5, FIRST_REQUEST_ID, attempt=1)
+
+    with pytest.raises(StateError, match="attempt 2"):
+        state.apply(repeated_start)
+
+
+def test_a_hedge_is_numbered_against_the_same_counter_as_its_sibling() -> None:
+    """A hedge is an attempt, so it takes the next number rather than repeating its sibling's.
+
+    Two hedged workers started from one stale read of the counter would both claim attempt n + 1,
+    and the budget would then count one attempt where two ran. The pair is numbered in order
+    instead, and a hedge that claims the number its sibling already took is refused.
+    """
+    events = ingest_and_create()
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    state = folded(events)
+
+    stale_hedge = build_worker_started(4, FIRST_REQUEST_ID, attempt=1, worker_id="w-2", hedge=True)
+
+    with pytest.raises(StateError, match="attempt 2"):
+        state.apply(stale_hedge)
+
+    numbered_hedge = build_worker_started(
+        4, FIRST_REQUEST_ID, attempt=2, worker_id="w-2", hedge=True
+    )
+
+    hedged_state = state.apply(numbered_hedge)
+
+    assert hedged_state.attempts[make_request_id(FIRST_REQUEST_ID)] == 2
+
+
+def test_a_worker_start_no_state_allows_is_an_illegal_transition_not_a_bad_attempt() -> None:
+    """The two layers stay in order: the rule table answers before the counter is read.
+
+    This start carries the wrong attempt *and* arrives on a request that has finished, so it
+    breaks both rules at once. The state machine owns whether a worker may start at all, so the
+    error names the state rather than the counter, and a caller can still tell the two apart.
+    """
+    events = ingest_and_create()
+
+    events.append(build_request_cancelled(3, FIRST_REQUEST_ID))
+
+    state = folded(events)
+
+    doubly_wrong_start = build_worker_started(4, FIRST_REQUEST_ID, attempt=7)
+
+    with pytest.raises(IllegalTransition):
+        state.apply(doubly_wrong_start)
+
+
 def test_an_intended_post_is_recorded_as_pending() -> None:
     """An intended post is written down under its key before it is sent."""
     events = ingest_and_create()
@@ -1231,6 +1317,126 @@ def test_two_reactions_on_one_message_both_confirm_without_colliding() -> None:
     assert len(state.confirmed_posts) == 2
 
     assert state.bot_messages == {}
+
+
+def test_an_intended_post_records_the_request_it_answers() -> None:
+    """The key-to-request mapping is written when the post is intended."""
+    state = folded(driven_to_posted())
+
+    post_key = make_post_key("p-full")
+
+    assert state.post_requests[post_key] == make_request_id(FIRST_REQUEST_ID)
+
+
+def test_an_intended_post_that_answers_no_request_records_none_under_its_key() -> None:
+    """An ack answers the chat rather than one request, and the mapping says so explicitly.
+
+    The key is present with a value of None rather than absent, so "this post answered nobody"
+    and "this chat never sent that post" stay two different answers.
+    """
+    events = ingest_and_create()
+
+    events.append(build_post_intended(3, "p-ack"))
+
+    state = folded(events)
+
+    post_key = make_post_key("p-ack")
+
+    assert post_key in state.post_requests
+
+    assert state.post_requests[post_key] is None
+
+
+def test_confirming_a_post_keeps_the_request_it_answered() -> None:
+    """The mapping outlives the confirmation, which is the whole point of holding it.
+
+    ``pending_posts`` loses its entry the moment the gateway confirms, and that is exactly when
+    the question starts being askable: a reply to one of the bot's own messages arrives long
+    after the post it replies to was confirmed. A mapping dropped here would answer only for
+    posts still in flight, which is the one set nobody asks about.
+    """
+    events = driven_to_posted()
+
+    events.append(build_post_confirmed(6, "p-full", "bot-1"))
+
+    state = folded(events)
+
+    post_key = make_post_key("p-full")
+
+    assert state.pending_posts == {}
+
+    assert state.post_requests[post_key] == make_request_id(FIRST_REQUEST_ID)
+
+
+def test_request_for_platform_message_names_the_request_the_answer_came_from() -> None:
+    """Bot message to post key to request, which is what a reply to an answer resolves through."""
+    events = driven_to_posted()
+
+    events.append(build_post_confirmed(6, "p-full", "bot-1"))
+
+    state = folded(events)
+
+    answered = request_for_platform_message(state, make_message_id("bot-1"))
+
+    assert answered == make_request_id(FIRST_REQUEST_ID)
+
+
+def test_request_for_platform_message_does_not_read_the_request_out_of_the_key() -> None:
+    """The mapping is state, not string surgery, and this is the test that tells the two apart.
+
+    Spec section 9 writes the key as ``f"{request_id}:{revision}:{part}"``, so splitting on the
+    first colon gets the right answer on every well-formed key and no test would notice the
+    difference. This post is keyed as though it belonged to another request, which nothing
+    validates, so a parser answers ``r-impostor`` and a lookup answers the request the event
+    really named.
+    """
+    events = driven_to_ready()
+
+    misleading_post = build_post_intended(5, "r-impostor:1:full", "full", FIRST_REQUEST_ID, 1)
+
+    events.append(misleading_post)
+
+    events.append(build_post_confirmed(6, "r-impostor:1:full", "bot-1"))
+
+    state = folded(events)
+
+    answered = request_for_platform_message(state, make_message_id("bot-1"))
+
+    assert answered == make_request_id(FIRST_REQUEST_ID)
+
+    assert answered != make_request_id("r-impostor")
+
+
+def test_request_for_platform_message_answers_none_for_a_message_the_bot_never_sent() -> None:
+    """A person's message is not one of ours, so there is no request behind it."""
+    events = driven_to_posted()
+
+    events.append(build_post_confirmed(6, "p-full", "bot-1"))
+
+    state = folded(events)
+
+    answered = request_for_platform_message(state, make_message_id(FIRST_MESSAGE_ID))
+
+    assert answered is None
+
+
+def test_request_for_platform_message_answers_none_for_a_post_that_answered_no_request() -> None:
+    """An ack of ours is one of our messages and still has no request behind it."""
+    events = ingest_and_create()
+
+    events.append(build_post_intended(3, "p-ack"))
+
+    events.append(build_post_confirmed(4, "p-ack", "bot-1"))
+
+    state = folded(events)
+
+    platform_message_id = make_message_id("bot-1")
+
+    assert platform_message_id in state.bot_messages
+
+    answered = request_for_platform_message(state, platform_message_id)
+
+    assert answered is None
 
 
 def test_a_chat_state_round_trips_through_its_own_json_and_resumes() -> None:
@@ -1655,7 +1861,13 @@ def test_a_chat_state_is_frozen() -> None:
 
 
 def test_a_chat_state_forbids_unknown_fields() -> None:
-    """A field the state does not declare is an error."""
+    """A field the state does not declare is an error.
+
+    Every declared field is named here, which is the only way this test says anything: part 1.6's
+    copy omitted ``results``, so it raised for the field it had left out rather than for the one
+    it had invented and would have passed with ``extra="allow"``. The error is matched on the
+    invented name for the same reason.
+    """
     arguments: dict[str, Any] = {
         "chat_id": CHAT_ID,
         "version": 0,
@@ -1664,14 +1876,16 @@ def test_a_chat_state_forbids_unknown_fields() -> None:
         "requests": {},
         "request_order": (),
         "attempts": {},
+        "results": {},
         "open_questions": {},
         "pending_posts": {},
         "confirmed_posts": {},
+        "post_requests": {},
         "bot_messages": {},
         "surprise": 3,
     }
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match="surprise"):
         ChatState(**arguments)
 
 
@@ -1932,9 +2146,14 @@ def expected_request_order(history: ChatHistory) -> tuple[RequestId, ...]:
 
     The walk records its requests in the order it *created* them, which since part 1.6 is not the
     order they arrived in: intake can come back for a later burst first. So the oracle sorts the
-    walk's own record by ``seq``, breaking a tie by creation position, and that sorted tuple is
-    what ``request_order`` must equal. Comparing against the creation order instead, as part 1.5
-    did, is an assertion that holds whether or not the fold sorts at all.
+    walk's own record by ``seq``, and that sorted tuple is what ``request_order`` must equal.
+    Comparing against the creation order instead, as part 1.5 did, is an assertion that holds
+    whether or not the fold sorts at all.
+
+    There is no tie-break, and the oracle needs none: the fold refuses a request at a ``seq``
+    another request already holds, so ``seq`` is a key and sorting by it is a total order. Part
+    1.6's oracle broke a tie by creation position, which was a claim about an input the fold now
+    rejects outright.
 
     Args:
         history: The chat history, carrying the walk's own account of each request.
@@ -1942,21 +2161,17 @@ def expected_request_order(history: ChatHistory) -> tuple[RequestId, ...]:
     Returns:
         Every request id in the order their origin messages arrived.
     """
-    orderable: list[tuple[int, int, RequestId]] = []
-
-    position = 0
+    request_id_by_seq: dict[int, RequestId] = {}
 
     for one_outcome in history.final_requests:
-        orderable.append((one_outcome.seq, position, one_outcome.request_id))
+        request_id_by_seq[one_outcome.seq] = one_outcome.request_id
 
-        position = position + 1
-
-    orderable.sort()
+    ordered_seqs = sorted(request_id_by_seq)
 
     ordered_ids: list[RequestId] = []
 
-    for one_entry in orderable:
-        ordered_ids.append(one_entry[2])
+    for one_seq in ordered_seqs:
+        ordered_ids.append(request_id_by_seq[one_seq])
 
     expected_order = tuple(ordered_ids)
 
@@ -2099,6 +2314,7 @@ def test_the_forced_spine_fills_every_container_a_chat_state_holds(history: Chat
         "open_questions",
         "pending_posts",
         "confirmed_posts",
+        "post_requests",
         "bot_messages",
     ]
 
@@ -2147,28 +2363,6 @@ def test_a_chat_history_ingests_every_message_in_seq_order(history: ChatHistory)
         expected_seq = expected_seq + 1
 
     assert expected_seq == history.message_count
-
-
-@slow_property
-@given(ANY_CHAT_HISTORIES)
-def test_no_two_requests_of_one_chat_share_a_seq(history: ChatHistory) -> None:
-    """Seq is the chat's arrival order, and the outbox releases strictly by it."""
-    seen_seqs: list[int] = []
-
-    for one_event in history.events:
-        if not isinstance(one_event, RequestCreated):
-            continue
-
-        assert one_event.request.seq not in seen_seqs
-
-        seen_seqs.append(one_event.request.seq)
-
-    outcome_seqs: list[int] = []
-
-    for one_outcome in history.final_requests:
-        assert one_outcome.seq not in outcome_seqs
-
-        outcome_seqs.append(one_outcome.seq)
 
 
 @slow_property
@@ -2355,6 +2549,80 @@ def test_the_stale_worker_failure_is_offered_only_to_a_live_amended_running_requ
     assert ("stale_worker_failed_final" in later_tokens) == state_is_running
 
 
+def refusing_draw(strategy: Any, label: Any = None) -> Any:
+    """Stand in for Hypothesis' draw where the code under test must not draw anything.
+
+    Args:
+        strategy: The strategy the code tried to draw from, which is never used.
+        label: Hypothesis' optional label, which is never used either.
+
+    Raises:
+        AssertionError: Always, because being called at all is the failure.
+    """
+    drew_anyway_message = f"the walk drew from {strategy} where it had no choice to make"
+
+    raise AssertionError(drew_anyway_message)
+
+
+@given(drawn=st.data())
+def test_a_discarded_result_from_a_hedged_pair_always_names_one_of_the_two(
+    drawn: DataObject,
+) -> None:
+    """The hedge loser is named every time, which is the fact the field was added to carry.
+
+    ``ResultDiscarded.worker_id`` exists because a hedged pair produces two answers for one
+    revision and the log could not say which of the two was thrown away. A walk that left it
+    unnamed would build histories that record the race and not its loser, and no fold would
+    catch it: the event is telemetry and changes nothing at all. So this is an equality on every
+    draw rather than a floor over many.
+    """
+    hedged_walk = build_request_walk_state(RequestState.RUNNING, 1, 2)
+
+    draw_function = cast(st.DrawFn, drawn.draw)
+
+    named_worker_id = draw_discarding_worker(draw_function, hedged_walk)
+
+    assert named_worker_id in hedged_walk.active_workers
+
+
+@given(drawn=st.data())
+def test_a_discarded_result_never_names_a_worker_the_request_is_not_tracking(
+    drawn: DataObject,
+) -> None:
+    """A lone worker's discard names that worker or nobody, and never an invented id.
+
+    A named worker the request had never been given would put a fact in the log that the rest of
+    the log contradicts, and the unnamed half has to stay reachable because the field is optional
+    and nothing else in the chat walk produces it.
+    """
+    lone_walk = build_request_walk_state(RequestState.RUNNING, 1, 1)
+
+    draw_function = cast(st.DrawFn, drawn.draw)
+
+    named_worker_id = draw_discarding_worker(draw_function, lone_walk)
+
+    worker_is_live = named_worker_id in lone_walk.active_workers
+
+    worker_is_unnamed = named_worker_id is None
+
+    assert worker_is_live or worker_is_unnamed
+
+
+def test_a_discarded_result_from_a_request_with_no_worker_draws_nothing_at_all() -> None:
+    """With no worker to name there is no choice to make, so the walk makes none.
+
+    The draw function here raises if it is called, which is what tells a short-circuit apart
+    from a draw that happens to come back None.
+    """
+    idle_walk = build_request_walk_state(RequestState.QUEUED, 1, 0)
+
+    draw_function = cast(st.DrawFn, refusing_draw)
+
+    named_worker_id = draw_discarding_worker(draw_function, idle_walk)
+
+    assert named_worker_id is None
+
+
 @pytest.mark.parametrize("will_retry", [True, False])
 def test_a_stale_worker_failure_decides_a_live_request_by_its_retry_flag(
     will_retry: bool,
@@ -2403,7 +2671,9 @@ def test_a_stale_worker_failure_leaves_a_hedged_request_running() -> None:
 
     events.append(build_worker_started(3, FIRST_REQUEST_ID))
 
-    events.append(build_worker_started(4, FIRST_REQUEST_ID, worker_id="worker-2", hedge=True))
+    events.append(
+        build_worker_started(4, FIRST_REQUEST_ID, attempt=2, worker_id="worker-2", hedge=True)
+    )
 
     events.append(build_request_amended(5, FIRST_REQUEST_ID, 2))
 
@@ -2821,11 +3091,18 @@ def test_a_request_depending_on_a_finished_request_is_a_state_error(
         state.apply(build_request_created(step_index, child))
 
 
-@pytest.mark.parametrize("dependency_seq", [1, 2])
-def test_a_request_depending_on_one_that_did_not_arrive_first_is_a_state_error(
-    dependency_seq: int,
-) -> None:
-    """A question cannot refer back to one that had not been asked yet, or to one asked with it."""
+def test_a_request_depending_on_one_that_did_not_arrive_first_is_a_state_error() -> None:
+    """A question cannot refer back to one that had not been asked yet.
+
+    Part 1.6 also ran this with the dependency at the *same* seq as the dependent, for a question
+    that refers to one asked in the same breath. B1 makes a shared seq a ``StateError`` of its
+    own and checks it first, so that case never reaches the dependency clause any more and is
+    pinned by ``test_a_second_request_at_a_seq_another_request_already_holds_is_a_state_error``
+    instead. The clause keeps its ``>=`` rather than narrowing to ``>``: the two now agree on
+    every input a fold can reach, and the wider one is the one that states the rule.
+    """
+    dependency_seq = 2
+
     events = ingest_many(3)
 
     parent = build_request("r-parent", dependency_seq, origin_message_id=f"m-{dependency_seq}")
@@ -3162,7 +3439,9 @@ def test_requeue_on_recovery_names_a_hedged_request_once() -> None:
 
     events.append(build_worker_started(3, FIRST_REQUEST_ID))
 
-    events.append(build_worker_started(4, FIRST_REQUEST_ID, worker_id="worker-2", hedge=True))
+    events.append(
+        build_worker_started(4, FIRST_REQUEST_ID, attempt=2, worker_id="worker-2", hedge=True)
+    )
 
     state = folded(events)
 

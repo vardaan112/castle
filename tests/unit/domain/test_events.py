@@ -24,6 +24,7 @@ from chatagent.domain.events import (
     MessageReceived,
     PostConfirmed,
     PostIntended,
+    RejectionReason,
     RequestAmended,
     RequestCancelled,
     RequestCreated,
@@ -511,6 +512,8 @@ def build_result_discarded_arguments() -> dict[str, Any]:
 
     arguments["reason"] = "stale_revision"
 
+    arguments["worker_id"] = "worker-1"
+
     return arguments
 
 
@@ -653,6 +656,7 @@ UNKNOWN_LITERAL_CASES: list[tuple[type[BaseModel], ArgumentBuilder, str, str]] =
     (WorkerFailed, build_worker_failed_arguments, "reason", "meltdown"),
     (RequestRequeued, build_request_requeued_arguments, "reason", "disk_full"),
     (AmendRejected, build_amend_rejected_arguments, "reason", "too_slow"),
+    (AmendRejected, build_amend_rejected_arguments, "reason", "request_terminal"),
     (PostIntended, build_post_intended_arguments, "part", "footnote"),
 ]
 
@@ -1355,6 +1359,61 @@ def test_worker_started_with_no_hedge_field_is_not_a_hedge() -> None:
     assert event.hedge is False
 
 
+def test_result_discarded_names_the_worker_whose_answer_was_thrown_away() -> None:
+    """A hedge loser is identifiable, which is the whole reason the field was added.
+
+    A hedged pair produces two answers for one revision and the outbox posts one of them. Before
+    this field the other one was recorded as discarded with no way to say which worker it came
+    from, so the log said a race had been lost without saying who lost it.
+    """
+    arguments = build_result_discarded_arguments()
+
+    arguments["reason"] = "hedge_loser"
+
+    arguments["worker_id"] = "worker-2"
+
+    event = ResultDiscarded(**arguments)
+
+    assert event.worker_id == "worker-2"
+
+    assert event.reason == "hedge_loser"
+
+
+def test_result_discarded_may_name_no_worker_at_all() -> None:
+    """A discard the outbox cannot attribute says so rather than naming the wrong worker."""
+    arguments = build_result_discarded_arguments()
+
+    arguments["worker_id"] = None
+
+    event = ResultDiscarded(**arguments)
+
+    assert event.worker_id is None
+
+
+def test_result_discarded_rejects_a_blank_worker_id() -> None:
+    """The named worker runs through the same id validator as every other worker field."""
+    arguments = build_result_discarded_arguments()
+
+    arguments["worker_id"] = "   "
+
+    with pytest.raises(ValidationError, match="WorkerId"):
+        ResultDiscarded(**arguments)
+
+
+def test_result_discarded_requires_the_worker_field_to_be_stated() -> None:
+    """The field carries no default, so a caller that forgets it fails loudly.
+
+    Part 1.4's recorded risk was the opposite case: ``hedge`` gained a default and every builder
+    in the suite absorbed it in silence. An optional field with no default cannot do that.
+    """
+    arguments = build_result_discarded_arguments()
+
+    del arguments["worker_id"]
+
+    with pytest.raises(ValidationError, match="worker_id"):
+        ResultDiscarded(**arguments)
+
+
 def test_request_requeued_accepts_its_one_reason() -> None:
     """A requeue names why, from a closed set, so a second cause cannot hide inside the first."""
     arguments = build_request_requeued_arguments()
@@ -1366,16 +1425,21 @@ def test_request_requeued_accepts_its_one_reason() -> None:
     assert event.request_id == "request-1"
 
 
-@pytest.mark.parametrize("reason", ["already_posted", "request_terminal"])
-def test_amend_rejected_accepts_every_rejection_reason(reason: str) -> None:
-    """Both causes of a late amendment are nameable, whether or not a state allows each today."""
-    arguments = build_amend_rejected_arguments()
+def test_amend_rejected_accepts_its_one_reason() -> None:
+    """A rejected amendment names why, and only one cause can be written at all.
 
-    arguments["reason"] = reason
+    Part 1.6's set also held ``request_terminal``, and ``AmendRejected`` is legal in POSTED
+    alone, so that member named a cause the rule table refuses: the vocabulary said a thing the
+    rules denied. It is gone, and ``UNKNOWN_LITERAL_CASES`` pins that it is now rejected rather
+    than merely unused, so a part that wants it back has to add the row that admits it too.
+    """
+    arguments = build_amend_rejected_arguments()
 
     event = AmendRejected(**arguments)
 
-    assert event.reason == reason
+    assert event.reason == "already_posted"
+
+    assert get_args(RejectionReason) == ("already_posted",)
 
 
 def test_clarification_asked_rejects_a_window_that_runs_backwards() -> None:
