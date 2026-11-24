@@ -1,0 +1,815 @@
+"""The one place a test builds a domain value or a domain event.
+
+Part 1.5's conventions audit counted six separate event-construction sites: the Hypothesis
+composites in ``tests/strategies.py``, the canonical builders in
+``tests/unit/domain/test_state_machine.py``, the request walk and the chat spine in
+``tests/histories.py``, the scripted builders in ``tests/unit/domain/test_chat_state.py`` and the
+inline construction in ``tests/unit/domain/test_chat_state_stateful.py``. A field that a model
+newly *requires* fails loudly in all six, but a field that gains a *default* diverges silently,
+with nothing comparing them. This module is the single set they all now call, so every event type's
+field list and model class appear exactly once in the whole test suite.
+
+Three callers want three different things, and the contract below is what lets one set serve all
+three:
+
+* the state-machine matrix needs one **deterministic canonical** event per type, chosen from a
+  ``Request``;
+* the walks in ``tests/histories.py`` and the stateful machine need **steerable** events, where
+  every field is whatever the walk has decided it should be;
+* the Hypothesis composites take **no parameters** at all and fill every field from a draw.
+
+So no builder here chooses a value and no builder has a default. Every field of the model is a
+keyword-only parameter the caller must pass, which keeps each caller's own choices in that
+caller's file, where its tests can be read against them, and keeps the choosing out of the shared
+module, where one default would quietly change what four files construct. What is shared is only
+the field list and the model class.
+
+Each builder hands its arguments to the model's own constructor through a ``dict[str, Any]``, so
+validation is exactly what it was when each site built the model itself: a bad id, a backwards
+window or a broken cross-field rule raises ``pydantic.ValidationError`` from the model, not a
+``ValueError`` from a builder. The parameters are typed to the widest type the field accepts
+(``str`` for every id, since each id type is a ``NewType`` over ``str``), so a caller may pass a
+plain literal or an already-validated ``ChatId`` and pyright is content either way. The ``type``
+discriminator is not a parameter: each builder calls one class, and that class declares its own
+discriminator as a one-value default.
+
+``EVENT_BUILDERS`` maps each event type's name to its builder, and
+``tests/unit/test_builders.py`` holds this module to the union: a twenty-second event type, or a
+twenty-second field on an existing one, fails there rather than diverging between the callers.
+"""
+
+from collections.abc import Callable
+from datetime import datetime
+from typing import Any
+
+from chatagent.domain.decisions import IntakeDecision
+from chatagent.domain.events import (
+    AmendRejected,
+    BurstCollected,
+    ChatterIgnored,
+    ClarificationAnswered,
+    ClarificationAsked,
+    ClarificationExpired,
+    Event,
+    IntakeDecided,
+    MessageReceived,
+    PostConfirmed,
+    PostIntended,
+    RequestAmended,
+    RequestCancelled,
+    RequestCreated,
+    RequestRequeued,
+    RequestUnblocked,
+    ResultDiscarded,
+    ResultReady,
+    ToolCalled,
+    WorkerFailed,
+    WorkerStarted,
+    WorkerSteered,
+)
+from chatagent.domain.messages import ChatMessage, OutgoingPost, Reaction
+from chatagent.domain.requests import Request, RequestSpec, RequestState
+from chatagent.ports.event_store import StoredEvent
+
+
+def make_chat_message(
+    *,
+    message_id: str,
+    chat_id: str,
+    sender: str,
+    text: str,
+    reply_to: str | None,
+    received_at: datetime,
+    seq: int,
+) -> ChatMessage:
+    """Return one message as the gateway delivered it, stamped with its arrival position."""
+    arguments: dict[str, Any] = {
+        "message_id": message_id,
+        "chat_id": chat_id,
+        "sender": sender,
+        "text": text,
+        "reply_to": reply_to,
+        "received_at": received_at,
+        "seq": seq,
+    }
+
+    chat_message = ChatMessage(**arguments)
+
+    return chat_message
+
+
+def make_outgoing_post(
+    *,
+    post_key: str,
+    chat_id: str,
+    text: str,
+    reply_to: str | None,
+) -> OutgoingPost:
+    """Return one post the bot means to send."""
+    arguments: dict[str, Any] = {
+        "post_key": post_key,
+        "chat_id": chat_id,
+        "text": text,
+        "reply_to": reply_to,
+    }
+
+    outgoing_post = OutgoingPost(**arguments)
+
+    return outgoing_post
+
+
+def make_reaction(
+    *,
+    post_key: str,
+    chat_id: str,
+    message_id: str,
+    emoji: str,
+) -> Reaction:
+    """Return one reaction the bot means to leave on a message."""
+    arguments: dict[str, Any] = {
+        "post_key": post_key,
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "emoji": emoji,
+    }
+
+    reaction = Reaction(**arguments)
+
+    return reaction
+
+
+def make_request_spec(
+    *,
+    question: str,
+    tickers: tuple[str, ...],
+    as_of: datetime,
+    cost_class: str,
+) -> RequestSpec:
+    """Return the question a request asks, with the tickers and the cost class it carries."""
+    arguments: dict[str, Any] = {
+        "question": question,
+        "tickers": tickers,
+        "as_of": as_of,
+        "cost_class": cost_class,
+    }
+
+    request_spec = RequestSpec(**arguments)
+
+    return request_spec
+
+
+def make_request(
+    *,
+    request_id: str,
+    chat_id: str,
+    requester: str,
+    origin_message_id: str,
+    seq: int,
+    revision: int,
+    spec: RequestSpec,
+    state: RequestState,
+    depends_on: frozenset[str],
+    replaces: str | None,
+    posted_revision: int | None,
+    active_workers: frozenset[str],
+) -> Request:
+    """Return one request as it stands at one revision."""
+    arguments: dict[str, Any] = {
+        "request_id": request_id,
+        "chat_id": chat_id,
+        "requester": requester,
+        "origin_message_id": origin_message_id,
+        "seq": seq,
+        "revision": revision,
+        "spec": spec,
+        "state": state,
+        "depends_on": depends_on,
+        "replaces": replaces,
+        "posted_revision": posted_revision,
+        "active_workers": active_workers,
+    }
+
+    request = Request(**arguments)
+
+    return request
+
+
+def make_intake_decision(
+    *,
+    kind: str,
+    target_request_id: str | None,
+    standalone_question: str,
+    tickers: tuple[str, ...],
+    depends_on: frozenset[str],
+    cost_class: str,
+    confidence: str,
+) -> IntakeDecision:
+    """Return what rules or the classifier concluded about one burst."""
+    arguments: dict[str, Any] = {
+        "kind": kind,
+        "target_request_id": target_request_id,
+        "standalone_question": standalone_question,
+        "tickers": tickers,
+        "depends_on": depends_on,
+        "cost_class": cost_class,
+        "confidence": confidence,
+    }
+
+    intake_decision = IntakeDecision(**arguments)
+
+    return intake_decision
+
+
+def make_message_received(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    message: ChatMessage,
+) -> MessageReceived:
+    """Return the event that delivers one message to one chat."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "message": message,
+    }
+
+    event = MessageReceived(**arguments)
+
+    return event
+
+
+def make_burst_collected(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    user_id: str,
+    message_ids: tuple[str, ...],
+) -> BurstCollected:
+    """Return the event that closes one sender's debounce window."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "user_id": user_id,
+        "message_ids": message_ids,
+    }
+
+    event = BurstCollected(**arguments)
+
+    return event
+
+
+def make_intake_decided(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    message_ids: tuple[str, ...],
+    decision: IntakeDecision,
+    source: str,
+    model_call_id: str | None,
+) -> IntakeDecided:
+    """Return the event that records what intake concluded about one burst."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "message_ids": message_ids,
+        "decision": decision,
+        "source": source,
+        "model_call_id": model_call_id,
+    }
+
+    event = IntakeDecided(**arguments)
+
+    return event
+
+
+def make_request_created(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    request: Request,
+) -> RequestCreated:
+    """Return the event that brings one request into being."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "request": request,
+    }
+
+    event = RequestCreated(**arguments)
+
+    return event
+
+
+def make_request_amended(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    request_id: str,
+    new_revision: int,
+    new_spec: RequestSpec,
+    amend_message_id: str,
+    mode: str,
+) -> RequestAmended:
+    """Return the event that moves one request to a new revision and spec."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "request_id": request_id,
+        "new_revision": new_revision,
+        "new_spec": new_spec,
+        "amend_message_id": amend_message_id,
+        "mode": mode,
+    }
+
+    event = RequestAmended(**arguments)
+
+    return event
+
+
+def make_amend_rejected(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    request_id: str,
+    reason: str,
+    follow_up_request_id: str,
+) -> AmendRejected:
+    """Return the event that answers a late amendment with a follow-up request."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "request_id": request_id,
+        "reason": reason,
+        "follow_up_request_id": follow_up_request_id,
+    }
+
+    event = AmendRejected(**arguments)
+
+    return event
+
+
+def make_request_cancelled(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    request_id: str,
+    cancel_message_id: str | None,
+) -> RequestCancelled:
+    """Return the event that cancels one request."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "request_id": request_id,
+        "cancel_message_id": cancel_message_id,
+    }
+
+    event = RequestCancelled(**arguments)
+
+    return event
+
+
+def make_request_unblocked(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    request_id: str,
+) -> RequestUnblocked:
+    """Return the event that releases one waiting request into the queue."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "request_id": request_id,
+    }
+
+    event = RequestUnblocked(**arguments)
+
+    return event
+
+
+def make_request_requeued(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    request_id: str,
+    reason: str,
+) -> RequestRequeued:
+    """Return the event that sends one running request back to the queue."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "request_id": request_id,
+        "reason": reason,
+    }
+
+    event = RequestRequeued(**arguments)
+
+    return event
+
+
+def make_worker_started(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    request_id: str,
+    revision: int,
+    attempt: int,
+    worker_id: str,
+    hedge: bool,
+) -> WorkerStarted:
+    """Return the event that gives one revision of one request a worker."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "request_id": request_id,
+        "revision": revision,
+        "attempt": attempt,
+        "worker_id": worker_id,
+        "hedge": hedge,
+    }
+
+    event = WorkerStarted(**arguments)
+
+    return event
+
+
+def make_worker_steered(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    request_id: str,
+    revision: int,
+    worker_id: str,
+) -> WorkerSteered:
+    """Return the event that injects an amendment into a running worker."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "request_id": request_id,
+        "revision": revision,
+        "worker_id": worker_id,
+    }
+
+    event = WorkerSteered(**arguments)
+
+    return event
+
+
+def make_worker_failed(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    request_id: str,
+    revision: int,
+    attempt: int,
+    worker_id: str,
+    reason: str,
+    will_retry: bool,
+) -> WorkerFailed:
+    """Return the event that ends one attempt, with or without a retry to come."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "request_id": request_id,
+        "revision": revision,
+        "attempt": attempt,
+        "worker_id": worker_id,
+        "reason": reason,
+        "will_retry": will_retry,
+    }
+
+    event = WorkerFailed(**arguments)
+
+    return event
+
+
+def make_tool_called(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    request_id: str,
+    worker_id: str,
+    tool: str,
+    args_hash: str,
+    cache_hit: bool,
+) -> ToolCalled:
+    """Return the event that records one tool call and whether the cache answered it."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "request_id": request_id,
+        "worker_id": worker_id,
+        "tool": tool,
+        "args_hash": args_hash,
+        "cache_hit": cache_hit,
+    }
+
+    event = ToolCalled(**arguments)
+
+    return event
+
+
+def make_result_ready(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    request_id: str,
+    revision: int,
+    worker_id: str,
+    attempt: int,
+    answer: str,
+    model_call_id: str | None,
+) -> ResultReady:
+    """Return the event that carries one revision's answer back from a worker."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "request_id": request_id,
+        "revision": revision,
+        "worker_id": worker_id,
+        "attempt": attempt,
+        "answer": answer,
+        "model_call_id": model_call_id,
+    }
+
+    event = ResultReady(**arguments)
+
+    return event
+
+
+def make_result_discarded(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    request_id: str,
+    revision: int,
+    reason: str,
+) -> ResultDiscarded:
+    """Return the event that records a result the outbox threw away, and why."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "request_id": request_id,
+        "revision": revision,
+        "reason": reason,
+    }
+
+    event = ResultDiscarded(**arguments)
+
+    return event
+
+
+def make_post_intended(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    post_key: str,
+    request_id: str | None,
+    revision: int | None,
+    part: str,
+    payload: OutgoingPost | Reaction,
+) -> PostIntended:
+    """Return the event that writes one post down before the gateway is asked to send it."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "post_key": post_key,
+        "request_id": request_id,
+        "revision": revision,
+        "part": part,
+        "payload": payload,
+    }
+
+    event = PostIntended(**arguments)
+
+    return event
+
+
+def make_post_confirmed(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    post_key: str,
+    platform_message_id: str,
+) -> PostConfirmed:
+    """Return the event that closes one outbox entry with the id the platform gave it."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "post_key": post_key,
+        "platform_message_id": platform_message_id,
+    }
+
+    event = PostConfirmed(**arguments)
+
+    return event
+
+
+def make_chatter_ignored(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    message_id: str,
+) -> ChatterIgnored:
+    """Return the event that records the bot staying quiet about one message."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "message_id": message_id,
+    }
+
+    event = ChatterIgnored(**arguments)
+
+    return event
+
+
+def make_clarification_asked(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    user_id: str,
+    request_id: str | None,
+    message_ids: tuple[str, ...],
+    question: str,
+    expires_at: datetime,
+) -> ClarificationAsked:
+    """Return the event that puts one clarifying question to one sender."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "user_id": user_id,
+        "request_id": request_id,
+        "message_ids": message_ids,
+        "question": question,
+        "expires_at": expires_at,
+    }
+
+    event = ClarificationAsked(**arguments)
+
+    return event
+
+
+def make_clarification_answered(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    user_id: str,
+    answer_message_id: str,
+) -> ClarificationAnswered:
+    """Return the event that records one sender answering the open question."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "user_id": user_id,
+        "answer_message_id": answer_message_id,
+    }
+
+    event = ClarificationAnswered(**arguments)
+
+    return event
+
+
+def make_clarification_expired(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    user_id: str,
+) -> ClarificationExpired:
+    """Return the event that closes one clarifying question nobody answered."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "user_id": user_id,
+    }
+
+    event = ClarificationExpired(**arguments)
+
+    return event
+
+
+EventBuilder = Callable[..., Event]
+
+EVENT_BUILDERS: dict[str, EventBuilder] = {
+    "MessageReceived": make_message_received,
+    "BurstCollected": make_burst_collected,
+    "IntakeDecided": make_intake_decided,
+    "RequestCreated": make_request_created,
+    "RequestAmended": make_request_amended,
+    "AmendRejected": make_amend_rejected,
+    "RequestCancelled": make_request_cancelled,
+    "RequestUnblocked": make_request_unblocked,
+    "RequestRequeued": make_request_requeued,
+    "WorkerStarted": make_worker_started,
+    "WorkerSteered": make_worker_steered,
+    "WorkerFailed": make_worker_failed,
+    "ToolCalled": make_tool_called,
+    "ResultReady": make_result_ready,
+    "ResultDiscarded": make_result_discarded,
+    "PostIntended": make_post_intended,
+    "PostConfirmed": make_post_confirmed,
+    "ChatterIgnored": make_chatter_ignored,
+    "ClarificationAsked": make_clarification_asked,
+    "ClarificationAnswered": make_clarification_answered,
+    "ClarificationExpired": make_clarification_expired,
+}
+
+
+def make_stored_event(
+    *,
+    chat_id: str,
+    version: int,
+    event: Event,
+) -> StoredEvent:
+    """Return one event as the store holds it, at the version the caller chose."""
+    arguments: dict[str, Any] = {
+        "chat_id": chat_id,
+        "version": version,
+        "event": event,
+    }
+
+    stored_event = StoredEvent(**arguments)
+
+    return stored_event

@@ -27,3 +27,6 @@ htmlcov/
 .DS_Store
 
 .reports/
+
+.claude-session.lock
+.claude/

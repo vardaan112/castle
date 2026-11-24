@@ -1,34 +1,62 @@
 """Shared Hypothesis strategies for the chatagent domain value types.
 
-Every strategy builds its values through the public make_* constructors, so a value drawn in any
-test has already passed the same validation production code uses.
+Every strategy builds its values through ``tests/builders.py``, which is the one place in the test
+suite that names a model's fields, so a value drawn in any test has already passed the same
+validation production code uses and no field list is stated twice.
+
+Every closed set a strategy samples from is read off the ``Literal`` alias in ``src`` with
+``get_args`` rather than written out again here. Part 1.3 wrote the seven event aliases out as an
+independent oracle, which was a legitimate reason and a recorded drift risk: adding a member in
+``src`` left the strategy sampling the old set with no test noticing. Reading the alias removes
+the risk without losing anything, because the oracle that matters is the one in
+``tests/unit/domain/test_events.py``, which asserts what the alias holds.
+
+A strategy that draws the two sides of a cross-field rule independently generates values the rule
+forbids, and those draws shrink to a validation error rather than to anything about the subject
+under test. Part 1.5 measured 103 of 300 ``ClarificationAsked`` events carrying a window that
+closed before it opened. So every cross-field rule here is satisfied by construction: a derived
+value, a filtered draw or a pair drawn as a pair, never two independent draws and a hope. The
+clarification window is drawn as a strictly positive offset from ``at``, and the other rules are
+named in the composite that keeps them.
 """
 
 from dataclasses import dataclass
-from datetime import UTC, datetime, timezone
-from typing import Literal
+from datetime import UTC, datetime, timedelta, timezone
+from typing import get_args
 
 from hypothesis import strategies as st
 from hypothesis.strategies import SearchStrategy
 
-from chatagent.domain.decisions import IntakeDecision
+from chatagent.domain.decisions import (
+    KINDS_REQUIRING_A_QUESTION,
+    Confidence,
+    IntakeDecision,
+    IntakeKind,
+)
 from chatagent.domain.events import (
+    AmendMode,
     AmendRejected,
     BurstCollected,
     ChatterIgnored,
     ClarificationAnswered,
     ClarificationAsked,
     ClarificationExpired,
+    DiscardReason,
     Event,
+    FailureReason,
     IntakeDecided,
+    IntakeSource,
     MessageReceived,
     PostConfirmed,
     PostIntended,
+    PostPart,
+    RejectionReason,
     RequestAmended,
     RequestCancelled,
     RequestCreated,
-    RequestFailed,
+    RequestRequeued,
     RequestUnblocked,
+    RequeueReason,
     ResultDiscarded,
     ResultReady,
     ToolCalled,
@@ -76,6 +104,35 @@ from chatagent.domain.requests import (
     Request,
     RequestSpec,
     RequestState,
+)
+from tests.builders import (
+    make_amend_rejected,
+    make_burst_collected,
+    make_chat_message,
+    make_chatter_ignored,
+    make_clarification_answered,
+    make_clarification_asked,
+    make_clarification_expired,
+    make_intake_decided,
+    make_intake_decision,
+    make_message_received,
+    make_outgoing_post,
+    make_post_confirmed,
+    make_post_intended,
+    make_reaction,
+    make_request,
+    make_request_amended,
+    make_request_cancelled,
+    make_request_created,
+    make_request_requeued,
+    make_request_spec,
+    make_request_unblocked,
+    make_result_discarded,
+    make_result_ready,
+    make_tool_called,
+    make_worker_failed,
+    make_worker_started,
+    make_worker_steered,
 )
 
 MAX_COUNTER_VALUE = 1_000_000
@@ -139,6 +196,15 @@ UTC_DATETIMES: SearchStrategy[datetime] = st.datetimes(
     timezones=UTC_ZONES,
 )
 
+MIN_CLARIFICATION_WINDOW = timedelta(microseconds=1)
+
+MAX_CLARIFICATION_WINDOW = timedelta(days=1)
+
+CLARIFICATION_WINDOWS: SearchStrategy[timedelta] = st.timedeltas(
+    min_value=MIN_CLARIFICATION_WINDOW,
+    max_value=MAX_CLARIFICATION_WINDOW,
+)
+
 OPTIONAL_MESSAGE_IDS: SearchStrategy[MessageId | None] = st.one_of(st.none(), MESSAGE_IDS)
 
 OPTIONAL_REQUEST_IDS: SearchStrategy[RequestId | None] = st.one_of(st.none(), REQUEST_IDS)
@@ -166,7 +232,7 @@ def draw_ticker_tuple(draw: st.DrawFn) -> tuple[str, ...]:
 
 TICKER_TUPLES: SearchStrategy[tuple[str, ...]] = draw_ticker_tuple()
 
-COST_CLASS_VALUES: list[CostClass] = ["quick", "medium", "deep"]
+COST_CLASS_VALUES: list[CostClass] = list(get_args(CostClass))
 
 COST_CLASSES: SearchStrategy[CostClass] = st.sampled_from(COST_CLASS_VALUES)
 
@@ -195,7 +261,7 @@ def draw_chat_message(draw: st.DrawFn) -> ChatMessage:
 
     seq = draw(SEQS)
 
-    chat_message = ChatMessage(
+    chat_message = make_chat_message(
         message_id=message_id,
         chat_id=chat_id,
         sender=sender,
@@ -219,7 +285,7 @@ def draw_outgoing_post(draw: st.DrawFn) -> OutgoingPost:
 
     reply_to = draw(OPTIONAL_MESSAGE_IDS)
 
-    outgoing_post = OutgoingPost(
+    outgoing_post = make_outgoing_post(
         post_key=post_key,
         chat_id=chat_id,
         text=text,
@@ -240,7 +306,7 @@ def draw_reaction(draw: st.DrawFn) -> Reaction:
 
     emoji = draw(EMOJIS)
 
-    reaction = Reaction(
+    reaction = make_reaction(
         post_key=post_key,
         chat_id=chat_id,
         message_id=message_id,
@@ -261,7 +327,7 @@ def draw_request_spec(draw: st.DrawFn) -> RequestSpec:
 
     cost_class = draw(COST_CLASSES)
 
-    request_spec = RequestSpec(
+    request_spec = make_request_spec(
         question=question,
         tickers=tickers,
         as_of=as_of,
@@ -274,6 +340,10 @@ def draw_request_spec(draw: st.DrawFn) -> RequestSpec:
 REQUEST_SPECS: SearchStrategy[RequestSpec] = draw_request_spec()
 
 DEPENDS_ON_SETS: SearchStrategy[frozenset[RequestId]] = st.frozensets(REQUEST_IDS, max_size=3)
+
+ACTIVE_WORKER_SETS: SearchStrategy[frozenset[WorkerId]] = st.frozensets(WORKER_IDS, max_size=2)
+
+NO_ACTIVE_WORKERS: frozenset[WorkerId] = frozenset()
 
 
 @st.composite
@@ -311,7 +381,9 @@ def draw_request(draw: st.DrawFn) -> Request:
 
     spec = draw(REQUEST_SPECS)
 
-    request = Request(
+    active_workers = draw(ACTIVE_WORKER_SETS)
+
+    request = make_request(
         request_id=request_id,
         chat_id=chat_id,
         requester=requester,
@@ -323,6 +395,7 @@ def draw_request(draw: st.DrawFn) -> Request:
         depends_on=depends_on,
         replaces=replaces,
         posted_revision=posted_revision,
+        active_workers=active_workers,
     )
 
     return request
@@ -339,11 +412,19 @@ REQUESTS: SearchStrategy[Request] = draw_request()
 
 STANDALONE_QUESTIONS: SearchStrategy[str] = st.text(max_size=200)
 
+REQUIRED_STANDALONE_QUESTIONS: SearchStrategy[str] = st.text(min_size=1, max_size=200)
+
 ANSWER_TEXTS: SearchStrategy[str] = st.text(min_size=1, max_size=200)
 
 TOOL_NAMES: SearchStrategy[str] = st.text(min_size=1, max_size=64)
 
-REJECTION_REASONS: SearchStrategy[str] = st.text(min_size=1, max_size=200)
+REJECTION_REASON_VALUES: list[RejectionReason] = list(get_args(RejectionReason))
+
+REJECTION_REASONS: SearchStrategy[RejectionReason] = st.sampled_from(REJECTION_REASON_VALUES)
+
+REQUEUE_REASON_VALUES: list[RequeueReason] = list(get_args(RequeueReason))
+
+REQUEUE_REASONS: SearchStrategy[RequeueReason] = st.sampled_from(REQUEUE_REASON_VALUES)
 
 ATTEMPTS: SearchStrategy[int] = st.integers(min_value=1, max_value=10)
 
@@ -361,79 +442,51 @@ DISTINCT_REQUEST_ID_PAIRS: SearchStrategy[list[RequestId]] = st.lists(
     REQUEST_IDS, min_size=2, max_size=2, unique=True
 )
 
-IntakeKind = Literal["new", "amend", "cancel", "answer", "chatter"]
+FULL_POST_PART = "full"
 
-Confidence = Literal["high", "low"]
-
-IntakeSource = Literal["rule", "model"]
-
-AmendMode = Literal["in_place", "steer", "restart"]
-
-DiscardReason = Literal["stale_revision", "cancelled", "hedge_loser", "speculative"]
-
-FailureReason = Literal[
-    "rate_limited",
-    "server_error",
-    "timeout",
-    "budget_turns",
-    "budget_tokens",
-    "budget_wall",
-    "bad_request",
-    "internal",
-]
-
-PostPart = Literal["ack", "status", "fast", "full", "clarify", "apology"]
-
-INTAKE_KIND_VALUES: list[IntakeKind] = ["new", "amend", "cancel", "answer", "chatter"]
+INTAKE_KIND_VALUES: list[IntakeKind] = list(get_args(IntakeKind))
 
 INTAKE_KINDS: SearchStrategy[IntakeKind] = st.sampled_from(INTAKE_KIND_VALUES)
 
-CONFIDENCE_VALUES: list[Confidence] = ["high", "low"]
+CONFIDENCE_VALUES: list[Confidence] = list(get_args(Confidence))
 
 CONFIDENCES: SearchStrategy[Confidence] = st.sampled_from(CONFIDENCE_VALUES)
 
-INTAKE_SOURCE_VALUES: list[IntakeSource] = ["rule", "model"]
+INTAKE_SOURCE_VALUES: list[IntakeSource] = list(get_args(IntakeSource))
 
 INTAKE_SOURCES: SearchStrategy[IntakeSource] = st.sampled_from(INTAKE_SOURCE_VALUES)
 
-AMEND_MODE_VALUES: list[AmendMode] = ["in_place", "steer", "restart"]
+AMEND_MODE_VALUES: list[AmendMode] = list(get_args(AmendMode))
 
 AMEND_MODES: SearchStrategy[AmendMode] = st.sampled_from(AMEND_MODE_VALUES)
 
-DISCARD_REASON_VALUES: list[DiscardReason] = [
-    "stale_revision",
-    "cancelled",
-    "hedge_loser",
-    "speculative",
-]
+DISCARD_REASON_VALUES: list[DiscardReason] = list(get_args(DiscardReason))
 
 DISCARD_REASONS: SearchStrategy[DiscardReason] = st.sampled_from(DISCARD_REASON_VALUES)
 
-FAILURE_REASON_VALUES: list[FailureReason] = [
-    "rate_limited",
-    "server_error",
-    "timeout",
-    "budget_turns",
-    "budget_tokens",
-    "budget_wall",
-    "bad_request",
-    "internal",
-]
+FAILURE_REASON_VALUES: list[FailureReason] = list(get_args(FailureReason))
 
 FAILURE_REASONS: SearchStrategy[FailureReason] = st.sampled_from(FAILURE_REASON_VALUES)
 
-LINKED_POST_PART_VALUES: list[PostPart] = [
-    "ack",
-    "status",
-    "fast",
-    "full",
-    "clarify",
-    "apology",
-]
+LINKED_POST_PART_VALUES: list[PostPart] = list(get_args(PostPart))
 
 LINKED_POST_PARTS: SearchStrategy[PostPart] = st.sampled_from(LINKED_POST_PART_VALUES)
 
-UNLINKED_POST_PART_VALUES: list[PostPart] = ["ack", "status", "fast", "clarify", "apology"]
+
+def parts_that_need_no_request() -> list[PostPart]:
+    """Return every post part except the full answer, which must name a request and a revision."""
+    collected_parts: list[PostPart] = []
+
+    for one_part in LINKED_POST_PART_VALUES:
+        if one_part == FULL_POST_PART:
+            continue
+
+        collected_parts.append(one_part)
+
+    return collected_parts
+
+
+UNLINKED_POST_PART_VALUES: list[PostPart] = parts_that_need_no_request()
 
 UNLINKED_POST_PARTS: SearchStrategy[PostPart] = st.sampled_from(UNLINKED_POST_PART_VALUES)
 
@@ -458,7 +511,12 @@ def draw_intake_decision(draw: st.DrawFn) -> IntakeDecision:
 
     target_request_id = draw(OPTIONAL_REQUEST_IDS)
 
-    standalone_question = draw(STANDALONE_QUESTIONS)
+    kind_needs_a_question = kind in KINDS_REQUIRING_A_QUESTION
+
+    if kind_needs_a_question:
+        standalone_question = draw(REQUIRED_STANDALONE_QUESTIONS)
+    else:
+        standalone_question = draw(STANDALONE_QUESTIONS)
 
     tickers = draw(TICKER_TUPLES)
 
@@ -468,7 +526,7 @@ def draw_intake_decision(draw: st.DrawFn) -> IntakeDecision:
 
     confidence = draw(CONFIDENCES)
 
-    intake_decision = IntakeDecision(
+    intake_decision = make_intake_decision(
         kind=kind,
         target_request_id=target_request_id,
         standalone_question=standalone_question,
@@ -554,7 +612,7 @@ def draw_created_request(draw: st.DrawFn) -> Request:
 
     spec = draw(REQUEST_SPECS)
 
-    request = Request(
+    request = make_request(
         request_id=request_id,
         chat_id=chat_id,
         requester=requester,
@@ -566,6 +624,7 @@ def draw_created_request(draw: st.DrawFn) -> Request:
         depends_on=depends_on,
         replaces=replaces,
         posted_revision=None,
+        active_workers=NO_ACTIVE_WORKERS,
     )
 
     return request
@@ -583,8 +642,7 @@ def draw_message_received(draw: st.DrawFn) -> MessageReceived:
 
     chat_id = chat_message.chat_id
 
-    event = MessageReceived(
-        type="MessageReceived",
+    event = make_message_received(
         event_id=base_values.event_id,
         chat_id=chat_id,
         at=base_values.at,
@@ -604,8 +662,7 @@ def draw_burst_collected(draw: st.DrawFn) -> BurstCollected:
 
     message_ids = draw(MESSAGE_ID_TUPLES)
 
-    event = BurstCollected(
-        type="BurstCollected",
+    event = make_burst_collected(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -633,8 +690,7 @@ def draw_intake_decided(draw: st.DrawFn) -> IntakeDecided:
     if source == "model":
         model_call_id = draw(MODEL_CALL_IDS)
 
-    event = IntakeDecided(
-        type="IntakeDecided",
+    event = make_intake_decided(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -657,8 +713,7 @@ def draw_request_created(draw: st.DrawFn) -> RequestCreated:
 
     chat_id = request.chat_id
 
-    event = RequestCreated(
-        type="RequestCreated",
+    event = make_request_created(
         event_id=base_values.event_id,
         chat_id=chat_id,
         at=base_values.at,
@@ -684,8 +739,7 @@ def draw_request_amended(draw: st.DrawFn) -> RequestAmended:
 
     mode = draw(AMEND_MODES)
 
-    event = RequestAmended(
-        type="RequestAmended",
+    event = make_request_amended(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -713,8 +767,7 @@ def draw_amend_rejected(draw: st.DrawFn) -> AmendRejected:
 
     reason = draw(REJECTION_REASONS)
 
-    event = AmendRejected(
-        type="AmendRejected",
+    event = make_amend_rejected(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -736,8 +789,7 @@ def draw_request_cancelled(draw: st.DrawFn) -> RequestCancelled:
 
     cancel_message_id = draw(OPTIONAL_MESSAGE_IDS)
 
-    event = RequestCancelled(
-        type="RequestCancelled",
+    event = make_request_cancelled(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -756,8 +808,7 @@ def draw_request_unblocked(draw: st.DrawFn) -> RequestUnblocked:
 
     request_id = draw(REQUEST_IDS)
 
-    event = RequestUnblocked(
-        type="RequestUnblocked",
+    event = make_request_unblocked(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -769,22 +820,21 @@ def draw_request_unblocked(draw: st.DrawFn) -> RequestUnblocked:
 
 
 @st.composite
-def draw_request_failed(draw: st.DrawFn) -> RequestFailed:
-    """Draw a RequestFailed carrying the reason the last attempt gave up for."""
+def draw_request_requeued(draw: st.DrawFn) -> RequestRequeued:
+    """Draw a RequestRequeued carrying the reason the request went back in the queue."""
     base_values = draw(EVENT_BASE_VALUES)
 
     request_id = draw(REQUEST_IDS)
 
-    last_reason = draw(FAILURE_REASONS)
+    reason = draw(REQUEUE_REASONS)
 
-    event = RequestFailed(
-        type="RequestFailed",
+    event = make_request_requeued(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
         causation_id=base_values.causation_id,
         request_id=request_id,
-        last_reason=last_reason,
+        reason=reason,
     )
 
     return event
@@ -803,8 +853,9 @@ def draw_worker_started(draw: st.DrawFn) -> WorkerStarted:
 
     worker_id = draw(WORKER_IDS)
 
-    event = WorkerStarted(
-        type="WorkerStarted",
+    hedge = draw(FLAGS)
+
+    event = make_worker_started(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -813,6 +864,7 @@ def draw_worker_started(draw: st.DrawFn) -> WorkerStarted:
         revision=revision,
         attempt=attempt,
         worker_id=worker_id,
+        hedge=hedge,
     )
 
     return event
@@ -829,8 +881,7 @@ def draw_worker_steered(draw: st.DrawFn) -> WorkerSteered:
 
     worker_id = draw(WORKER_IDS)
 
-    event = WorkerSteered(
-        type="WorkerSteered",
+    event = make_worker_steered(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -860,8 +911,7 @@ def draw_worker_failed(draw: st.DrawFn) -> WorkerFailed:
 
     will_retry = draw(FLAGS)
 
-    event = WorkerFailed(
-        type="WorkerFailed",
+    event = make_worker_failed(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -892,8 +942,7 @@ def draw_tool_called(draw: st.DrawFn) -> ToolCalled:
 
     cache_hit = draw(FLAGS)
 
-    event = ToolCalled(
-        type="ToolCalled",
+    event = make_tool_called(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -925,8 +974,7 @@ def draw_result_ready(draw: st.DrawFn) -> ResultReady:
 
     model_call_id = draw(OPTIONAL_MODEL_CALL_IDS)
 
-    event = ResultReady(
-        type="ResultReady",
+    event = make_result_ready(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -953,8 +1001,7 @@ def draw_result_discarded(draw: st.DrawFn) -> ResultDiscarded:
 
     reason = draw(DISCARD_REASONS)
 
-    event = ResultDiscarded(
-        type="ResultDiscarded",
+    event = make_result_discarded(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -969,7 +1016,12 @@ def draw_result_discarded(draw: st.DrawFn) -> ResultDiscarded:
 
 @st.composite
 def draw_post_intended(draw: st.DrawFn) -> PostIntended:
-    """Draw a PostIntended that names a request and a revision together or names neither."""
+    """Draw a PostIntended that names a request and a revision together or names neither.
+
+    The payload is built with the event's own chat and post key, which three of the event's four
+    cross-field rules require, and the part is drawn from the set the linkage allows, which is the
+    fourth.
+    """
     base_values = draw(EVENT_BASE_VALUES)
 
     post_key = draw(POST_KEYS)
@@ -978,12 +1030,14 @@ def draw_post_intended(draw: st.DrawFn) -> PostIntended:
 
     payload_is_reaction = draw(FLAGS)
 
+    payload: OutgoingPost | Reaction
+
     if payload_is_reaction:
         reaction_message_id = draw(MESSAGE_IDS)
 
         emoji = draw(EMOJIS)
 
-        payload = Reaction(
+        payload = make_reaction(
             post_key=post_key,
             chat_id=chat_id,
             message_id=reaction_message_id,
@@ -994,7 +1048,7 @@ def draw_post_intended(draw: st.DrawFn) -> PostIntended:
 
         reply_to = draw(OPTIONAL_MESSAGE_IDS)
 
-        payload = OutgoingPost(
+        payload = make_outgoing_post(
             post_key=post_key,
             chat_id=chat_id,
             text=text,
@@ -1016,8 +1070,7 @@ def draw_post_intended(draw: st.DrawFn) -> PostIntended:
 
         part = draw(UNLINKED_POST_PARTS)
 
-    event = PostIntended(
-        type="PostIntended",
+    event = make_post_intended(
         event_id=base_values.event_id,
         chat_id=chat_id,
         at=base_values.at,
@@ -1041,8 +1094,7 @@ def draw_post_confirmed(draw: st.DrawFn) -> PostConfirmed:
 
     platform_message_id = draw(MESSAGE_IDS)
 
-    event = PostConfirmed(
-        type="PostConfirmed",
+    event = make_post_confirmed(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -1061,8 +1113,7 @@ def draw_chatter_ignored(draw: st.DrawFn) -> ChatterIgnored:
 
     message_id = draw(MESSAGE_IDS)
 
-    event = ChatterIgnored(
-        type="ChatterIgnored",
+    event = make_chatter_ignored(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -1075,7 +1126,13 @@ def draw_chatter_ignored(draw: st.DrawFn) -> ChatterIgnored:
 
 @st.composite
 def draw_clarification_asked(draw: st.DrawFn) -> ClarificationAsked:
-    """Draw a ClarificationAsked naming at least one prompting message, each once."""
+    """Draw a ClarificationAsked whose window opens when it is asked and closes after that.
+
+    The window is an offset from ``at`` rather than a second independent timestamp. Drawn
+    independently, 103 of 300 of these events closed before they opened, which is a window no
+    clock can produce and which shrinks to a validation error instead of to anything about
+    clarifications.
+    """
     base_values = draw(EVENT_BASE_VALUES)
 
     user_id = draw(USER_IDS)
@@ -1086,10 +1143,11 @@ def draw_clarification_asked(draw: st.DrawFn) -> ClarificationAsked:
 
     question = draw(QUESTIONS)
 
-    expires_at = draw(UTC_DATETIMES)
+    window = draw(CLARIFICATION_WINDOWS)
 
-    event = ClarificationAsked(
-        type="ClarificationAsked",
+    expires_at = base_values.at + window
+
+    event = make_clarification_asked(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -1113,8 +1171,7 @@ def draw_clarification_answered(draw: st.DrawFn) -> ClarificationAnswered:
 
     answer_message_id = draw(MESSAGE_IDS)
 
-    event = ClarificationAnswered(
-        type="ClarificationAnswered",
+    event = make_clarification_answered(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -1133,8 +1190,7 @@ def draw_clarification_expired(draw: st.DrawFn) -> ClarificationExpired:
 
     user_id = draw(USER_IDS)
 
-    event = ClarificationExpired(
-        type="ClarificationExpired",
+    event = make_clarification_expired(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
         at=base_values.at,
@@ -1161,7 +1217,7 @@ REQUEST_CANCELLED_EVENTS: SearchStrategy[RequestCancelled] = draw_request_cancel
 
 REQUEST_UNBLOCKED_EVENTS: SearchStrategy[RequestUnblocked] = draw_request_unblocked()
 
-REQUEST_FAILED_EVENTS: SearchStrategy[RequestFailed] = draw_request_failed()
+REQUEST_REQUEUED_EVENTS: SearchStrategy[RequestRequeued] = draw_request_requeued()
 
 WORKER_STARTED_EVENTS: SearchStrategy[WorkerStarted] = draw_worker_started()
 
@@ -1196,7 +1252,7 @@ ALL_EVENT_STRATEGIES: list[SearchStrategy[Event]] = [
     AMEND_REJECTED_EVENTS,
     REQUEST_CANCELLED_EVENTS,
     REQUEST_UNBLOCKED_EVENTS,
-    REQUEST_FAILED_EVENTS,
+    REQUEST_REQUEUED_EVENTS,
     WORKER_STARTED_EVENTS,
     WORKER_STEERED_EVENTS,
     WORKER_FAILED_EVENTS,

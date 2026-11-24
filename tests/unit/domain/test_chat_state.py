@@ -24,8 +24,14 @@ from hypothesis import strategies as st
 from hypothesis.strategies import DataObject
 from pydantic import ValidationError
 
-from chatagent.domain.chat_state import ChatState, OpenQuestion, empty, fold
-from chatagent.domain.decisions import IntakeDecision
+from chatagent.domain.chat_state import (
+    ChatState,
+    OpenQuestion,
+    empty,
+    fold,
+    requeue_on_recovery,
+    unblockable,
+)
 from chatagent.domain.errors import DomainError, IllegalTransition, StateError
 from chatagent.domain.events import (
     BurstCollected,
@@ -41,6 +47,7 @@ from chatagent.domain.events import (
     RequestAmended,
     RequestCancelled,
     RequestCreated,
+    RequestRequeued,
     RequestUnblocked,
     ResultDiscarded,
     ResultReady,
@@ -48,11 +55,13 @@ from chatagent.domain.events import (
     WorkerFailed,
     WorkerStarted,
 )
+from chatagent.domain.fields import canonical_json
 from chatagent.domain.ids import (
     FIRST_SEQ,
     MessageId,
     PostKey,
     RequestId,
+    WorkerId,
     make_chat_id,
     make_message_id,
     make_post_key,
@@ -60,16 +69,47 @@ from chatagent.domain.ids import (
     make_user_id,
     make_worker_id,
 )
-from chatagent.domain.messages import ChatMessage, OutgoingPost, Reaction
+from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import Request, RequestSpec, RequestState
 from chatagent.domain.state_machine import TELEMETRY_EVENTS
+from tests.builders import (
+    make_burst_collected,
+    make_chat_message,
+    make_chatter_ignored,
+    make_clarification_answered,
+    make_clarification_asked,
+    make_clarification_expired,
+    make_intake_decided,
+    make_intake_decision,
+    make_message_received,
+    make_outgoing_post,
+    make_post_confirmed,
+    make_post_intended,
+    make_reaction,
+    make_request,
+    make_request_amended,
+    make_request_cancelled,
+    make_request_created,
+    make_request_requeued,
+    make_request_spec,
+    make_request_unblocked,
+    make_result_discarded,
+    make_result_ready,
+    make_tool_called,
+    make_worker_failed,
+    make_worker_started,
+    make_worker_steered,
+)
+from tests.conftest import slow_property
 from tests.histories import (
     BUSY_CHAT_HISTORIES,
     CHAT_HISTORIES,
     CHAT_REQUEST_STEP_WEIGHTS,
     CHAT_STEP_TOKENS,
     CHAT_STEP_WEIGHTS,
+    DEPENDENCY_CHAIN_HISTORIES,
     LEGAL_HISTORIES,
+    OUT_OF_ORDER_HISTORIES,
     POSTING_HISTORIES,
     ChatHistory,
     ChatWalk,
@@ -137,18 +177,19 @@ EXPECTED_REQUEST_STEP_TOKENS: list[str] = [
     "tool_called",
     "result_discarded",
     "post_partial",
-    "stale_result_ready",
-    "late_result_ready",
-    "late_worker_failed",
-    "late_worker_steered",
+    "untracked_result_ready",
+    "untracked_worker_failed",
+    "untracked_worker_steered",
     "amend_rejected",
     "unblock",
     "worker_started",
+    "hedge_started",
     "worker_steered",
     "result_ready",
+    "old_result_ready",
     "worker_failed_retry",
     "worker_failed_final",
-    "request_failed",
+    "requeue",
     "amend_in_place",
     "amend_steer",
     "amend_restart",
@@ -237,18 +278,6 @@ def test_the_situation_name_list_covers_every_situation_the_table_defines() -> N
     assert sorted_named == sorted_table
 
 
-def test_the_version_only_names_hold_every_telemetry_type_the_machine_exports() -> None:
-    """The version-only list is pinned to TELEMETRY_EVENTS, which it would otherwise only copy."""
-    telemetry_names = sorted(TELEMETRY_EVENTS)
-
-    version_only_names = sorted(VERSION_ONLY_BUILDER_NAMES)
-
-    for one_name in telemetry_names:
-        assert one_name in version_only_names
-
-    assert telemetry_names == ["ResultDiscarded", "ToolCalled"]
-
-
 def step_time(index: int) -> datetime:
     """Return the timestamp this file stamps the event at one step with."""
     moment = BASE_TIME + STEP * index
@@ -279,17 +308,15 @@ def build_message(
     message_id: str, seq: int, sender: str = SENDER_ID, chat_id: str = CHAT_ID
 ) -> ChatMessage:
     """Return one arriving message at the seq given."""
-    arguments: dict[str, Any] = {
-        "message_id": message_id,
-        "chat_id": chat_id,
-        "sender": sender,
-        "text": "what is the price of NVDA",
-        "reply_to": None,
-        "received_at": step_time(seq),
-        "seq": seq,
-    }
-
-    message = ChatMessage(**arguments)
+    message = make_chat_message(
+        message_id=message_id,
+        chat_id=chat_id,
+        sender=sender,
+        text="what is the price of NVDA",
+        reply_to=None,
+        received_at=step_time(seq),
+        seq=seq,
+    )
 
     return message
 
@@ -300,25 +327,19 @@ def build_message_received(
     """Return the event that delivers one message."""
     arguments = build_base(index, chat_id)
 
-    arguments["type"] = "MessageReceived"
-
-    arguments["message"] = message
-
-    event = MessageReceived(**arguments)
+    event = make_message_received(**arguments, message=message)
 
     return event
 
 
 def build_spec() -> RequestSpec:
     """Return the one request spec this file asks for."""
-    arguments: dict[str, Any] = {
-        "question": "what is the price of NVDA",
-        "tickers": ("NVDA",),
-        "as_of": BASE_TIME,
-        "cost_class": "quick",
-    }
-
-    spec = RequestSpec(**arguments)
+    spec = make_request_spec(
+        question="what is the price of NVDA",
+        tickers=("NVDA",),
+        as_of=BASE_TIME,
+        cost_class="quick",
+    )
 
     return spec
 
@@ -334,21 +355,20 @@ def build_request(
     origin_message_id: str = FIRST_MESSAGE_ID,
 ) -> Request:
     """Return one request in the state given."""
-    arguments: dict[str, Any] = {
-        "request_id": request_id,
-        "chat_id": chat_id,
-        "requester": SENDER_ID,
-        "origin_message_id": origin_message_id,
-        "seq": seq,
-        "revision": revision,
-        "spec": build_spec(),
-        "state": state,
-        "depends_on": depends_on,
-        "replaces": None,
-        "posted_revision": posted_revision,
-    }
-
-    request = Request(**arguments)
+    request = make_request(
+        request_id=request_id,
+        chat_id=chat_id,
+        requester=SENDER_ID,
+        origin_message_id=origin_message_id,
+        seq=seq,
+        revision=revision,
+        spec=build_spec(),
+        state=state,
+        depends_on=depends_on,
+        replaces=None,
+        posted_revision=posted_revision,
+        active_workers=frozenset(),
+    )
 
     return request
 
@@ -357,32 +377,30 @@ def build_request_created(index: int, request: Request, chat_id: str = CHAT_ID) 
     """Return the event that brings one request into being."""
     arguments = build_base(index, chat_id)
 
-    arguments["type"] = "RequestCreated"
-
-    arguments["request"] = request
-
-    event = RequestCreated(**arguments)
+    event = make_request_created(**arguments, request=request)
 
     return event
 
 
 def build_worker_started(
-    index: int, request_id: str, revision: int = 1, attempt: int = 1
+    index: int,
+    request_id: str,
+    revision: int = 1,
+    attempt: int = 1,
+    worker_id: str = WORKER_ID,
+    hedge: bool = False,
 ) -> WorkerStarted:
     """Return the event that gives one request a worker."""
     arguments = build_base(index)
 
-    arguments["type"] = "WorkerStarted"
-
-    arguments["request_id"] = request_id
-
-    arguments["revision"] = revision
-
-    arguments["attempt"] = attempt
-
-    arguments["worker_id"] = WORKER_ID
-
-    event = WorkerStarted(**arguments)
+    event = make_worker_started(
+        **arguments,
+        request_id=request_id,
+        revision=revision,
+        attempt=attempt,
+        worker_id=worker_id,
+        hedge=hedge,
+    )
 
     return event
 
@@ -393,48 +411,48 @@ def build_worker_failed(
     revision: int = 1,
     attempt: int = 1,
     will_retry: bool = True,
+    worker_id: str = WORKER_ID,
 ) -> WorkerFailed:
     """Return the event that ends one attempt at one request."""
     arguments = build_base(index)
 
-    arguments["type"] = "WorkerFailed"
-
-    arguments["request_id"] = request_id
-
-    arguments["revision"] = revision
-
-    arguments["attempt"] = attempt
-
-    arguments["worker_id"] = WORKER_ID
-
-    arguments["reason"] = "timeout"
-
-    arguments["will_retry"] = will_retry
-
-    event = WorkerFailed(**arguments)
+    event = make_worker_failed(
+        **arguments,
+        request_id=request_id,
+        revision=revision,
+        attempt=attempt,
+        worker_id=worker_id,
+        reason="timeout",
+        will_retry=will_retry,
+    )
 
     return event
 
 
-def build_result_ready(index: int, request_id: str, revision: int = 1) -> ResultReady:
+def build_result_ready(
+    index: int, request_id: str, revision: int = 1, worker_id: str = WORKER_ID
+) -> ResultReady:
     """Return the event that carries one request's answer."""
     arguments = build_base(index)
 
-    arguments["type"] = "ResultReady"
+    event = make_result_ready(
+        **arguments,
+        request_id=request_id,
+        revision=revision,
+        worker_id=worker_id,
+        attempt=1,
+        answer="NVDA trades at 100",
+        model_call_id=None,
+    )
 
-    arguments["request_id"] = request_id
+    return event
 
-    arguments["revision"] = revision
 
-    arguments["worker_id"] = WORKER_ID
+def build_request_requeued(index: int, request_id: str) -> RequestRequeued:
+    """Return the event that sends one running request back to the queue."""
+    arguments = build_base(index)
 
-    arguments["attempt"] = 1
-
-    arguments["answer"] = "NVDA trades at 100"
-
-    arguments["model_call_id"] = None
-
-    event = ResultReady(**arguments)
+    event = make_request_requeued(**arguments, request_id=request_id, reason="crash_recovery")
 
     return event
 
@@ -443,11 +461,7 @@ def build_request_unblocked(index: int, request_id: str) -> RequestUnblocked:
     """Return the event that releases one waiting request."""
     arguments = build_base(index)
 
-    arguments["type"] = "RequestUnblocked"
-
-    arguments["request_id"] = request_id
-
-    event = RequestUnblocked(**arguments)
+    event = make_request_unblocked(**arguments, request_id=request_id)
 
     return event
 
@@ -456,13 +470,7 @@ def build_request_cancelled(index: int, request_id: str) -> RequestCancelled:
     """Return the event that cancels one request."""
     arguments = build_base(index)
 
-    arguments["type"] = "RequestCancelled"
-
-    arguments["request_id"] = request_id
-
-    arguments["cancel_message_id"] = None
-
-    event = RequestCancelled(**arguments)
+    event = make_request_cancelled(**arguments, request_id=request_id, cancel_message_id=None)
 
     return event
 
@@ -476,30 +484,23 @@ def build_post_intended(
     chat_id: str = CHAT_ID,
 ) -> PostIntended:
     """Return the event that writes one post down before it is sent."""
-    payload_arguments: dict[str, Any] = {
-        "post_key": post_key,
-        "chat_id": chat_id,
-        "text": "working on it",
-        "reply_to": None,
-    }
-
-    payload = OutgoingPost(**payload_arguments)
+    payload = make_outgoing_post(
+        post_key=post_key,
+        chat_id=chat_id,
+        text="working on it",
+        reply_to=None,
+    )
 
     arguments = build_base(index, chat_id)
 
-    arguments["type"] = "PostIntended"
-
-    arguments["post_key"] = post_key
-
-    arguments["request_id"] = request_id
-
-    arguments["revision"] = revision
-
-    arguments["part"] = part
-
-    arguments["payload"] = payload
-
-    event = PostIntended(**arguments)
+    event = make_post_intended(
+        **arguments,
+        post_key=post_key,
+        request_id=request_id,
+        revision=revision,
+        part=part,
+        payload=payload,
+    )
 
     return event
 
@@ -508,30 +509,23 @@ def build_reaction_intended(
     index: int, post_key: str, reacted_to: str, chat_id: str = CHAT_ID
 ) -> PostIntended:
     """Return the event that writes down an ack, whose payload is a reaction rather than a post."""
-    payload_arguments: dict[str, Any] = {
-        "post_key": post_key,
-        "chat_id": chat_id,
-        "message_id": reacted_to,
-        "emoji": "eyes",
-    }
-
-    payload = Reaction(**payload_arguments)
+    payload = make_reaction(
+        post_key=post_key,
+        chat_id=chat_id,
+        message_id=reacted_to,
+        emoji="eyes",
+    )
 
     arguments = build_base(index, chat_id)
 
-    arguments["type"] = "PostIntended"
-
-    arguments["post_key"] = post_key
-
-    arguments["request_id"] = None
-
-    arguments["revision"] = None
-
-    arguments["part"] = "ack"
-
-    arguments["payload"] = payload
-
-    event = PostIntended(**arguments)
+    event = make_post_intended(
+        **arguments,
+        post_key=post_key,
+        request_id=None,
+        revision=None,
+        part="ack",
+        payload=payload,
+    )
 
     return event
 
@@ -542,13 +536,11 @@ def build_post_confirmed(
     """Return the event that closes one outbox entry."""
     arguments = build_base(index, chat_id)
 
-    arguments["type"] = "PostConfirmed"
-
-    arguments["post_key"] = post_key
-
-    arguments["platform_message_id"] = platform_message_id
-
-    event = PostConfirmed(**arguments)
+    event = make_post_confirmed(
+        **arguments,
+        post_key=post_key,
+        platform_message_id=platform_message_id,
+    )
 
     return event
 
@@ -563,19 +555,16 @@ def build_clarification_asked(
     """Return the event that puts one clarifying question to one user."""
     arguments = build_base(index)
 
-    arguments["type"] = "ClarificationAsked"
+    expires_at = step_time(index) + window
 
-    arguments["user_id"] = user_id
-
-    arguments["request_id"] = request_id
-
-    arguments["message_ids"] = message_ids
-
-    arguments["question"] = "which five years did you mean"
-
-    arguments["expires_at"] = step_time(index) + window
-
-    event = ClarificationAsked(**arguments)
+    event = make_clarification_asked(
+        **arguments,
+        user_id=user_id,
+        request_id=request_id,
+        message_ids=message_ids,
+        question="which five years did you mean",
+        expires_at=expires_at,
+    )
 
     return event
 
@@ -586,13 +575,11 @@ def build_clarification_answered(
     """Return the event that answers one clarifying question."""
     arguments = build_base(index)
 
-    arguments["type"] = "ClarificationAnswered"
-
-    arguments["user_id"] = user_id
-
-    arguments["answer_message_id"] = answer_message_id
-
-    event = ClarificationAnswered(**arguments)
+    event = make_clarification_answered(
+        **arguments,
+        user_id=user_id,
+        answer_message_id=answer_message_id,
+    )
 
     return event
 
@@ -601,11 +588,7 @@ def build_clarification_expired(index: int, user_id: str = SENDER_ID) -> Clarifi
     """Return the event that times one clarifying question out."""
     arguments = build_base(index)
 
-    arguments["type"] = "ClarificationExpired"
-
-    arguments["user_id"] = user_id
-
-    event = ClarificationExpired(**arguments)
+    event = make_clarification_expired(**arguments, user_id=user_id)
 
     return event
 
@@ -614,44 +597,36 @@ def build_burst_collected(index: int, user_id: str = SENDER_ID) -> BurstCollecte
     """Return the event that closes one debounce window."""
     arguments = build_base(index)
 
-    arguments["type"] = "BurstCollected"
-
-    arguments["user_id"] = user_id
-
-    arguments["message_ids"] = (FIRST_MESSAGE_ID,)
-
-    event = BurstCollected(**arguments)
+    event = make_burst_collected(
+        **arguments,
+        user_id=user_id,
+        message_ids=(FIRST_MESSAGE_ID,),
+    )
 
     return event
 
 
 def build_intake_decided(index: int) -> IntakeDecided:
     """Return the event that records what intake concluded."""
-    decision_arguments: dict[str, Any] = {
-        "kind": "new",
-        "target_request_id": None,
-        "standalone_question": "what is the price of NVDA",
-        "tickers": ("NVDA",),
-        "depends_on": frozenset(),
-        "cost_class": "quick",
-        "confidence": "high",
-    }
-
-    decision = IntakeDecision(**decision_arguments)
+    decision = make_intake_decision(
+        kind="new",
+        target_request_id=None,
+        standalone_question="what is the price of NVDA",
+        tickers=("NVDA",),
+        depends_on=frozenset(),
+        cost_class="quick",
+        confidence="high",
+    )
 
     arguments = build_base(index)
 
-    arguments["type"] = "IntakeDecided"
-
-    arguments["message_ids"] = (FIRST_MESSAGE_ID,)
-
-    arguments["decision"] = decision
-
-    arguments["source"] = "rule"
-
-    arguments["model_call_id"] = None
-
-    event = IntakeDecided(**arguments)
+    event = make_intake_decided(
+        **arguments,
+        message_ids=(FIRST_MESSAGE_ID,),
+        decision=decision,
+        source="rule",
+        model_call_id=None,
+    )
 
     return event
 
@@ -660,11 +635,7 @@ def build_chatter_ignored(index: int) -> ChatterIgnored:
     """Return the event that records the bot staying quiet."""
     arguments = build_base(index)
 
-    arguments["type"] = "ChatterIgnored"
-
-    arguments["message_id"] = FIRST_MESSAGE_ID
-
-    event = ChatterIgnored(**arguments)
+    event = make_chatter_ignored(**arguments, message_id=FIRST_MESSAGE_ID)
 
     return event
 
@@ -673,19 +644,14 @@ def build_tool_called(index: int, request_id: str = FIRST_REQUEST_ID) -> ToolCal
     """Return the event that records one tool call."""
     arguments = build_base(index)
 
-    arguments["type"] = "ToolCalled"
-
-    arguments["request_id"] = request_id
-
-    arguments["worker_id"] = WORKER_ID
-
-    arguments["tool"] = "price"
-
-    arguments["args_hash"] = "abc123"
-
-    arguments["cache_hit"] = False
-
-    event = ToolCalled(**arguments)
+    event = make_tool_called(
+        **arguments,
+        request_id=request_id,
+        worker_id=WORKER_ID,
+        tool="price",
+        args_hash="abc123",
+        cache_hit=False,
+    )
 
     return event
 
@@ -696,15 +662,12 @@ def build_result_discarded(
     """Return the event that records a fenced result."""
     arguments = build_base(index)
 
-    arguments["type"] = "ResultDiscarded"
-
-    arguments["request_id"] = request_id
-
-    arguments["revision"] = revision
-
-    arguments["reason"] = "stale_revision"
-
-    event = ResultDiscarded(**arguments)
+    event = make_result_discarded(
+        **arguments,
+        request_id=request_id,
+        revision=revision,
+        reason="stale_revision",
+    )
 
     return event
 
@@ -718,19 +681,14 @@ def build_request_amended(
     """Return the event that moves one request to a new revision."""
     arguments = build_base(index)
 
-    arguments["type"] = "RequestAmended"
-
-    arguments["request_id"] = request_id
-
-    arguments["new_revision"] = new_revision
-
-    arguments["new_spec"] = build_spec()
-
-    arguments["amend_message_id"] = FIRST_MESSAGE_ID
-
-    arguments["mode"] = mode
-
-    event = RequestAmended(**arguments)
+    event = make_request_amended(
+        **arguments,
+        request_id=request_id,
+        new_revision=new_revision,
+        new_spec=build_spec(),
+        amend_message_id=FIRST_MESSAGE_ID,
+        mode=mode,
+    )
 
     return event
 
@@ -812,7 +770,9 @@ def build_situation_walk(name: str) -> ChatWalk:
         worker_id=make_worker_id(WORKER_ID),
     )
 
-    request_walk = WalkState(state=RequestState.QUEUED, revision=1, posted_revision=None)
+    request_walk = WalkState(
+        state=RequestState.QUEUED, revision=1, posted_revision=None, active_workers=()
+    )
 
     created = RequestWalk(context=context, walk=request_walk, seq=0)
 
@@ -1014,20 +974,47 @@ def test_a_duplicate_request_id_is_a_state_error() -> None:
         state.apply(repeated)
 
 
-def test_a_request_may_be_created_from_a_message_the_chat_has_not_seen() -> None:
-    """The fold enforces the rules the requirement lists and no others.
+def test_a_request_created_from_a_message_the_chat_has_not_seen_is_a_state_error() -> None:
+    """A request takes its arrival position from one message, so that message must have arrived.
 
-    Nothing in part 1.5 ties a request's origin message or seq to the message index, so a
-    RequestCreated that arrives without its message is accepted. The chat-level generator keeps
-    them consistent because a real actor does; the fold does not police it.
+    Part 1.5 accepted such a request and recorded the reading that the fold policed only the
+    rules the requirement listed. This part lists it: a request whose origin message is not in
+    the index has a ``seq`` that nothing in the chat agrees with, and the whole ordering of
+    answers is by ``seq``.
     """
     created = build_request_created(1, build_request(FIRST_REQUEST_ID, 0))
 
-    state = folded([created])
+    state = empty(make_chat_id(CHAT_ID))
 
-    assert state.requests[make_request_id(FIRST_REQUEST_ID)].seq == 0
+    with pytest.raises(StateError, match="never received"):
+        state.apply(created)
 
-    assert state.messages == {}
+
+def test_a_request_whose_seq_disagrees_with_its_origin_message_is_a_state_error() -> None:
+    """The position is the message's, not the request's own, so the two may not disagree."""
+    message = build_message(FIRST_MESSAGE_ID, 0)
+
+    received = build_message_received(1, message)
+
+    state = folded([received])
+
+    mismatched = build_request_created(2, build_request(FIRST_REQUEST_ID, 1))
+
+    with pytest.raises(StateError, match="seq"):
+        state.apply(mismatched)
+
+
+def test_a_request_created_from_a_message_that_arrived_is_recorded() -> None:
+    """The positive half of the rule: the origin message is in the index at the request's seq."""
+    events = ingest_and_create()
+
+    state = folded(events)
+
+    created_request = state.requests[make_request_id(FIRST_REQUEST_ID)]
+
+    assert created_request.seq == 0
+
+    assert created_request.origin_message_id == make_message_id(FIRST_MESSAGE_ID)
 
 
 def test_a_request_event_moves_the_request_through_the_state_machine() -> None:
@@ -1360,22 +1347,42 @@ def test_a_clarification_naming_a_request_does_not_move_that_request() -> None:
     assert after.requests == before.requests
 
 
-def test_a_clarification_whose_window_runs_backwards_is_refused() -> None:
-    """A question that expires before it was asked is never answerable, so it is refused.
+def test_a_clarification_whose_window_runs_backwards_cannot_even_be_built() -> None:
+    """The rule now lives on the event, so the fold never sees such a question at all.
 
-    Part 1.3 deliberately left ``expires_at`` unconstrained on the event and part 1.5's D20 puts
-    the rule on ``OpenQuestion``, so such an event is valid and the state it would produce is not.
-    The requirement does not say which error the fold raises, so this pins only that one of the
-    two is raised and the question is not quietly stored with an impossible window.
+    Part 1.3 left ``expires_at`` unconstrained on the event and part 1.5 put a second copy of the
+    rule in the fold. This part makes the event strict, which makes the fold's copy unreachable
+    through any valid event, so the fold's copy is gone and this test is about the event. The
+    fold is left with one fewer rule rather than a dead branch.
+    """
+    with pytest.raises(ValidationError, match="expires_at"):
+        build_clarification_asked(3, window=-CLARIFICATION_WINDOW)
+
+
+def test_a_clarification_that_expires_the_moment_it_is_asked_cannot_be_built_either() -> None:
+    """An empty window is as unanswerable as a backwards one, so both are refused."""
+    with pytest.raises(ValidationError, match="expires_at"):
+        build_clarification_asked(3, window=timedelta(0))
+
+
+def test_the_fold_no_longer_keeps_its_own_copy_of_the_window_rule() -> None:
+    """One rule, one home: the narrowest window there is folds without comment.
+
+    A microsecond is a window, and the fold has nothing to say about it. If a second copy of the
+    rule were put back in the fold it would have to be looser than the event's to be reachable,
+    which is how part 1.5 ended up accepting a window the event now refuses.
     """
     events = ingest_and_create()
 
     state = folded(events)
 
-    backwards = build_clarification_asked(3, window=-CLARIFICATION_WINDOW)
+    narrow = build_clarification_asked(3, window=timedelta(microseconds=1))
 
-    with pytest.raises((StateError, ValidationError)):
-        state.apply(backwards)
+    next_state = state.apply(narrow)
+
+    stored_question = next_state.open_questions[make_user_id(SENDER_ID)]
+
+    assert stored_question.expires_at > stored_question.asked_at
 
 
 def test_an_answer_closes_the_open_question() -> None:
@@ -1441,13 +1448,15 @@ def test_closing_one_users_question_leaves_the_other_open() -> None:
     assert make_user_id(OTHER_SENDER_ID) in state.open_questions
 
 
-VERSION_ONLY_BUILDER_NAMES: list[str] = [
+TELEMETRY_BUILDER_NAMES: list[str] = sorted(TELEMETRY_EVENTS)
+
+CHAT_LEVEL_VERSION_ONLY_NAMES: list[str] = [
     "BurstCollected",
     "IntakeDecided",
     "ChatterIgnored",
-    "ToolCalled",
-    "ResultDiscarded",
 ]
+
+VERSION_ONLY_BUILDER_NAMES: list[str] = CHAT_LEVEL_VERSION_ONLY_NAMES + TELEMETRY_BUILDER_NAMES
 
 
 def build_version_only_event(type_name: str, index: int) -> Event:
@@ -1472,9 +1481,14 @@ def build_version_only_event(type_name: str, index: int) -> Event:
 
         return called
 
-    discarded = build_result_discarded(index)
+    if type_name == "ResultDiscarded":
+        discarded = build_result_discarded(index)
 
-    return discarded
+        return discarded
+
+    unknown_message = f"this file has no version-only builder for {type_name}"
+
+    raise ValueError(unknown_message)
 
 
 @pytest.mark.parametrize("type_name", VERSION_ONLY_BUILDER_NAMES)
@@ -1509,7 +1523,7 @@ def test_a_version_only_event_changes_nothing_but_the_version(type_name: str) ->
     assert after.next_seq == before.next_seq
 
 
-@pytest.mark.parametrize("type_name", ["ToolCalled", "ResultDiscarded"])
+@pytest.mark.parametrize("type_name", TELEMETRY_BUILDER_NAMES)
 def test_telemetry_for_a_request_the_chat_never_created_only_bumps_the_version(
     type_name: str,
 ) -> None:
@@ -1554,13 +1568,14 @@ def build_open_question(
     asked_index: int = 1,
     expires_index: int = 2,
     request_id: str | None = None,
+    window: timedelta = timedelta(0),
 ) -> OpenQuestion:
     """Return one open question, built through its constructor."""
     arguments: dict[str, Any] = {
         "request_id": request_id,
         "message_ids": message_ids,
         "asked_at": step_time(asked_index),
-        "expires_at": step_time(expires_index),
+        "expires_at": step_time(expires_index) + window,
     }
 
     question = OpenQuestion(**arguments)
@@ -1568,11 +1583,23 @@ def build_open_question(
     return question
 
 
-def test_an_open_question_may_expire_exactly_when_it_was_asked() -> None:
-    """D20 is an inclusive bound, so a zero-length window is allowed."""
-    question = build_open_question(asked_index=1, expires_index=1)
+def test_an_open_question_may_not_expire_exactly_when_it_was_asked() -> None:
+    """The bound is strict, which reverses part 1.5's D20 on purpose.
 
-    assert question.expires_at == question.asked_at
+    A question that expires the instant it is asked was never answerable, so storing one would
+    put the state in a position no clock could have produced. The same rule now holds on the
+    event, and holding it in both places means the model cannot be loaded from a payload the
+    event would have refused.
+    """
+    with pytest.raises(ValidationError, match="expires_at"):
+        build_open_question(asked_index=1, expires_index=1)
+
+
+def test_an_open_question_may_expire_one_tick_after_it_was_asked() -> None:
+    """Strictly greater is the rule, so the narrowest window there is passes."""
+    question = build_open_question(asked_index=1, expires_index=1, window=timedelta(microseconds=1))
+
+    assert question.expires_at > question.asked_at
 
 
 def test_an_open_question_that_expires_before_it_was_asked_is_rejected() -> None:
@@ -1715,6 +1742,7 @@ def test_a_scripted_chat_history_folds_to_the_expected_state() -> None:
     assert state.bot_messages == {make_message_id("bot-1"): make_post_key("p-full")}
 
 
+@slow_property
 @given(ANY_CHAT_HISTORIES)
 def test_apply_never_mutates_the_state_it_was_given(history: ChatHistory) -> None:
     """Purity is a test, not a type: the dicts in a frozen model are still mutable.
@@ -1738,16 +1766,53 @@ def test_apply_never_mutates_the_state_it_was_given(history: ChatHistory) -> Non
         state = next_state
 
 
+@slow_property
 @given(ANY_CHAT_HISTORIES)
 def test_fold_is_deterministic_and_dumps_to_identical_json(history: ChatHistory) -> None:
-    """The same events give the same state, down to the serialised bytes."""
+    """The same events give the same state, down to the canonical bytes.
+
+    The comparison is ``canonical_json`` rather than ``model_dump_json``, because the latter is not
+    a canonical form: a ``frozenset`` serialises in iteration order, so two *equal* states can dump
+    to different bytes, and a determinism claim resting on that only holds because both folds ran in
+    one process over the same objects.
+    """
     first = fold(history.chat_id, history.events)
 
     second = fold(history.chat_id, history.events)
 
     assert first == second
 
-    assert first.model_dump_json() == second.model_dump_json()
+    assert canonical_json(first) == canonical_json(second)
+
+
+def assert_order_rises_by_seq(state: ChatState) -> None:
+    """Assert the arrival order holds every request once, in strictly rising seq order.
+
+    A split property on its own cannot see a sorting bug: both sides of ``fold(a + b)`` equals
+    ``fold(a)`` then ``b`` sort, or neither does, so the two sides agree either way. Part 1.5's
+    verifier measured exactly that - deleting the sort left both split properties green. This
+    adds a claim about the state itself rather than about the two ways of reaching it, and with a
+    generator that can create a request out of seq order it is a claim that fails when the sort
+    goes.
+
+    Args:
+        state: The state to check, from either side of the split.
+
+    Raises:
+        AssertionError: If the order repeats a request, omits one, or is not rising by seq.
+    """
+    assert len(state.request_order) == len(state.requests)
+
+    assert sorted(state.request_order) == sorted(state.requests)
+
+    previous_seq = -1
+
+    for one_id in state.request_order:
+        one_seq = state.requests[one_id].seq
+
+        assert one_seq > previous_seq, "request_order is not in rising seq order"
+
+        previous_seq = one_seq
 
 
 def check_fold_split(history_chat_id: str, events: tuple[Event, ...], cut: int) -> None:
@@ -1762,14 +1827,21 @@ def check_fold_split(history_chat_id: str, events: tuple[Event, ...], cut: int) 
 
     state = fold(chat_id, prefix_events)
 
+    assert_order_rises_by_seq(state)
+
     for one_event in suffix_events:
         state = state.apply(one_event)
+
+        assert_order_rises_by_seq(state)
 
     assert state == whole_state
 
     assert state.version == len(events)
 
+    assert_order_rises_by_seq(whole_state)
 
+
+@slow_property
 @given(history=CHAT_HISTORIES, drawn=st.data())
 def test_folding_a_split_chat_history_matches_folding_it_whole(
     history: ChatHistory, drawn: DataObject
@@ -1784,6 +1856,7 @@ def test_folding_a_split_chat_history_matches_folding_it_whole(
     check_fold_split(history.chat_id, history.events, cut)
 
 
+@slow_property
 @given(history=BUSY_CHAT_HISTORIES, drawn=st.data())
 def test_folding_a_split_busy_chat_history_matches_folding_it_whole(
     history: ChatHistory, drawn: DataObject
@@ -1799,8 +1872,20 @@ def test_folding_a_split_busy_chat_history_matches_folding_it_whole(
 
 
 def request_history_events(history: LegalHistory) -> tuple[Event, ...]:
-    """Return one request-level history as the event log of a chat."""
-    collected: list[Event] = [history.created]
+    """Return one request-level history as the event log of a chat.
+
+    The prelude comes first, because a chat has to have received the message a request comes
+    from, and to have created the request it waits for, before the creation is acceptable.
+    """
+    collected: list[Event] = []
+
+    for one_event in history.prelude:
+        collected.append(one_event)
+
+    collected.append(history.created)
+
+    for one_event in history.dependency_finish:
+        collected.append(one_event)
 
     for one_event in history.events:
         collected.append(one_event)
@@ -1842,6 +1927,55 @@ def test_folding_a_split_posting_history_matches_folding_it_whole(
     check_fold_split(history.chat_id, events, cut)
 
 
+def expected_request_order(history: ChatHistory) -> tuple[RequestId, ...]:
+    """Return the arrival order the walk says a fold over this history must produce.
+
+    The walk records its requests in the order it *created* them, which since part 1.6 is not the
+    order they arrived in: intake can come back for a later burst first. So the oracle sorts the
+    walk's own record by ``seq``, breaking a tie by creation position, and that sorted tuple is
+    what ``request_order`` must equal. Comparing against the creation order instead, as part 1.5
+    did, is an assertion that holds whether or not the fold sorts at all.
+
+    Args:
+        history: The chat history, carrying the walk's own account of each request.
+
+    Returns:
+        Every request id in the order their origin messages arrived.
+    """
+    orderable: list[tuple[int, int, RequestId]] = []
+
+    position = 0
+
+    for one_outcome in history.final_requests:
+        orderable.append((one_outcome.seq, position, one_outcome.request_id))
+
+        position = position + 1
+
+    orderable.sort()
+
+    ordered_ids: list[RequestId] = []
+
+    for one_entry in orderable:
+        ordered_ids.append(one_entry[2])
+
+    expected_order = tuple(ordered_ids)
+
+    return expected_order
+
+
+def expected_results(history: ChatHistory) -> dict[RequestId, ResultReady]:
+    """Return the answers the walk says the chat is still holding."""
+    held: dict[RequestId, ResultReady] = {}
+
+    for one_outcome in history.final_requests:
+        if one_outcome.held_result is None:
+            continue
+
+        held[one_outcome.request_id] = one_outcome.held_result
+
+    return held
+
+
 def check_history_facts(history: ChatHistory) -> ChatState:
     """Check that a fold over a chat history agrees with what the walk recorded."""
     state = fold(history.chat_id, history.events)
@@ -1852,9 +1986,11 @@ def check_history_facts(history: ChatHistory) -> ChatState:
 
     assert state.next_seq == history.message_count
 
-    assert state.request_order == history.request_ids
+    assert state.request_order == expected_request_order(history)
 
     assert len(state.requests) == len(history.request_ids)
+
+    assert sorted(state.request_order) == sorted(history.request_ids)
 
     previous_seq = -1
 
@@ -1864,6 +2000,8 @@ def check_history_facts(history: ChatHistory) -> ChatState:
         assert one_seq > previous_seq
 
         previous_seq = one_seq
+
+    assert state.results == expected_results(history)
 
     for one_outcome in history.final_requests:
         folded_request = state.requests[one_outcome.request_id]
@@ -1875,6 +2013,8 @@ def check_history_facts(history: ChatHistory) -> ChatState:
         assert folded_request.posted_revision == one_outcome.posted_revision
 
         assert folded_request.seq == one_outcome.seq
+
+        assert folded_request.active_workers == one_outcome.active_workers
 
     open_users = sorted(state.open_questions)
 
@@ -1901,12 +2041,14 @@ def check_history_facts(history: ChatHistory) -> ChatState:
     return state
 
 
+@slow_property
 @given(CHAT_HISTORIES)
 def test_a_chat_history_folds_to_the_facts_the_walk_recorded(history: ChatHistory) -> None:
     """The walker's own account of the chat and the fold's account are the same account."""
     check_history_facts(history)
 
 
+@slow_property
 @given(BUSY_CHAT_HISTORIES)
 def test_a_busy_chat_history_folds_to_the_facts_and_really_reaches_them(
     history: ChatHistory,
@@ -1939,6 +2081,7 @@ def test_a_busy_chat_history_folds_to_the_facts_and_really_reaches_them(
     assert highest_attempts >= 2
 
 
+@slow_property
 @given(BUSY_CHAT_HISTORIES)
 def test_the_forced_spine_fills_every_container_a_chat_state_holds(history: ChatHistory) -> None:
     """Each of the ten containers is non-empty at some prefix, which the end state cannot show.
@@ -1983,6 +2126,7 @@ def test_the_forced_spine_fills_every_container_a_chat_state_holds(history: Chat
     assert missing_names == [], failure_message
 
 
+@slow_property
 @given(ANY_CHAT_HISTORIES)
 def test_a_chat_history_ingests_every_message_in_seq_order(history: ChatHistory) -> None:
     """Messages arrive in the chat's own arrival order and no id arrives twice."""
@@ -2005,6 +2149,7 @@ def test_a_chat_history_ingests_every_message_in_seq_order(history: ChatHistory)
     assert expected_seq == history.message_count
 
 
+@slow_property
 @given(ANY_CHAT_HISTORIES)
 def test_no_two_requests_of_one_chat_share_a_seq(history: ChatHistory) -> None:
     """Seq is the chat's arrival order, and the outbox releases strictly by it."""
@@ -2026,6 +2171,7 @@ def test_no_two_requests_of_one_chat_share_a_seq(history: ChatHistory) -> None:
         outcome_seqs.append(one_outcome.seq)
 
 
+@slow_property
 @given(ANY_CHAT_HISTORIES)
 def test_every_dependency_and_replacement_names_a_request_of_the_same_chat(
     history: ChatHistory,
@@ -2046,6 +2192,7 @@ def test_every_dependency_and_replacement_names_a_request_of_the_same_chat(
         created_ids.append(one_event.request.request_id)
 
 
+@slow_property
 @given(ANY_CHAT_HISTORIES)
 def test_the_clock_of_a_chat_history_never_goes_backwards(history: ChatHistory) -> None:
     """Every event of one chat is stamped from one clock, so the log rises."""
@@ -2058,6 +2205,7 @@ def test_the_clock_of_a_chat_history_never_goes_backwards(history: ChatHistory) 
         previous_time = one_event.at
 
 
+@slow_property
 @given(ANY_CHAT_HISTORIES)
 def test_no_two_posts_of_one_chat_share_a_post_key(history: ChatHistory) -> None:
     """A repeated post key would be a duplicate delivery, and the fold refuses one."""
@@ -2095,6 +2243,33 @@ def test_the_chat_weight_table_covers_exactly_the_chat_tokens() -> None:
         assert one_weight >= 1
 
 
+WALK_WORKER_COUNTS = [0, 1, 2]
+
+WALK_TEST_WORKER_IDS: list[str] = ["w-a", "w-b"]
+
+
+def build_request_walk_state(state: RequestState, revision: int, worker_count: int) -> WalkState:
+    """Return the walker's view of one request in one state tracking a number of workers."""
+    tracked_ids: list[WorkerId] = []
+
+    for index in range(worker_count):
+        tracked_ids.append(make_worker_id(WALK_TEST_WORKER_IDS[index]))
+
+    posted_revision = None
+
+    if state == RequestState.POSTED:
+        posted_revision = revision
+
+    walk = WalkState(
+        state=state,
+        revision=revision,
+        posted_revision=posted_revision,
+        active_workers=tuple(tracked_ids),
+    )
+
+    return walk
+
+
 def collect_request_token_universe() -> list[str]:
     """Return every request-level step the chat walk's table can offer anywhere."""
     collected: list[str] = []
@@ -2103,13 +2278,16 @@ def collect_request_token_universe() -> list[str]:
 
     for one_state in ALL_REQUEST_STATES:
         for one_revision in revisions:
-            offered = chat_request_step_tokens(one_state, one_revision)
+            for one_count in WALK_WORKER_COUNTS:
+                walk = build_request_walk_state(one_state, one_revision, one_count)
 
-            for one_token in offered:
-                if one_token in collected:
-                    continue
+                offered = chat_request_step_tokens(walk)
 
-                collected.append(one_token)
+                for one_token in offered:
+                    if one_token in collected:
+                        continue
+
+                    collected.append(one_token)
 
     return collected
 
@@ -2129,29 +2307,46 @@ def test_the_request_weight_table_covers_exactly_the_request_tokens() -> None:
     assert weighted_names == sorted_expected
 
 
+@pytest.mark.parametrize("worker_count", WALK_WORKER_COUNTS)
 @pytest.mark.parametrize("state", ALL_REQUEST_STATES)
-def test_the_chat_request_table_offers_everything_part_1_4_offers(state: RequestState) -> None:
+def test_the_chat_request_table_offers_everything_the_single_walk_offers(
+    state: RequestState, worker_count: int
+) -> None:
     """The chat walk never withholds a request-level step the single-request walk allows."""
-    inherited_tokens = legal_step_tokens(state, 3)
+    walk = build_request_walk_state(state, 3, worker_count)
 
-    offered_tokens = chat_request_step_tokens(state, 3)
+    inherited_tokens = legal_step_tokens(walk)
+
+    offered_tokens = chat_request_step_tokens(walk)
 
     for one_token in inherited_tokens:
         assert one_token in offered_tokens
 
 
 @pytest.mark.parametrize("state", ALL_REQUEST_STATES)
-def test_the_stale_worker_failure_is_offered_only_to_a_live_amended_request(
+def test_the_stale_worker_failure_is_offered_only_to_a_live_amended_running_request(
     state: RequestState,
 ) -> None:
-    """A stale worker failure needs a RUNNING request that an amendment has moved on."""
-    first_revision_tokens = chat_request_step_tokens(state, 1)
+    """It needs a RUNNING request an amendment has moved on, still tracking a worker."""
+    first_revision_walk = build_request_walk_state(state, 1, 1)
+
+    first_revision_tokens = chat_request_step_tokens(first_revision_walk)
 
     assert "stale_worker_failed_retry" not in first_revision_tokens
 
     assert "stale_worker_failed_final" not in first_revision_tokens
 
-    later_tokens = chat_request_step_tokens(state, 2)
+    idle_walk = build_request_walk_state(state, 2, 0)
+
+    idle_tokens = chat_request_step_tokens(idle_walk)
+
+    assert "stale_worker_failed_retry" not in idle_tokens
+
+    assert "stale_worker_failed_final" not in idle_tokens
+
+    later_walk = build_request_walk_state(state, 2, 1)
+
+    later_tokens = chat_request_step_tokens(later_walk)
 
     state_is_running = state == RequestState.RUNNING
 
@@ -2164,11 +2359,13 @@ def test_the_stale_worker_failure_is_offered_only_to_a_live_amended_request(
 def test_a_stale_worker_failure_decides_a_live_request_by_its_retry_flag(
     will_retry: bool,
 ) -> None:
-    """Part 1.4 gave WorkerFailed no revision guard, and this is what that means.
+    """WorkerFailed carries no revision guard, and this is what that means.
 
-    A worker an amendment left behind reports against revision one while revision two is current,
-    and the request still follows the flag: back to the queue for a retry, still running for a
-    final failure. The chat walk can draw this step; the single-request walk never could.
+    A worker an amendment left behind reports against revision one while revision two is current.
+    It is still a worker the request is tracking, so the report counts: it is the last one, so a
+    retry sends the request back to the queue and a final failure ends it in FAILED. Part 1.5
+    expected RUNNING for the final case, because the request then waited for a ``RequestFailed``
+    that no longer exists; the route to FAILED is now this event and only this event.
     """
     events = ingest_and_create()
 
@@ -2188,7 +2385,7 @@ def test_a_stale_worker_failure_decides_a_live_request_by_its_retry_flag(
 
     next_state = state.apply(stale)
 
-    expected_state = RequestState.RUNNING
+    expected_state = RequestState.FAILED
 
     if will_retry:
         expected_state = RequestState.QUEUED
@@ -2196,6 +2393,35 @@ def test_a_stale_worker_failure_decides_a_live_request_by_its_retry_flag(
     assert next_state.requests[request_id].state == expected_state
 
     assert next_state.requests[request_id].revision == 2
+
+    assert next_state.requests[request_id].active_workers == frozenset()
+
+
+def test_a_stale_worker_failure_leaves_a_hedged_request_running() -> None:
+    """With the hedge still live the retry flag decides nothing, whatever revision it names."""
+    events = ingest_and_create()
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    events.append(build_worker_started(4, FIRST_REQUEST_ID, worker_id="worker-2", hedge=True))
+
+    events.append(build_request_amended(5, FIRST_REQUEST_ID, 2))
+
+    state = folded(events)
+
+    request_id = make_request_id(FIRST_REQUEST_ID)
+
+    assert state.requests[request_id].active_workers == frozenset({WORKER_ID, "worker-2"})
+
+    stale = build_worker_failed(6, FIRST_REQUEST_ID, revision=1, will_retry=False)
+
+    next_state = state.apply(stale)
+
+    moved_request = next_state.requests[request_id]
+
+    assert moved_request.state == RequestState.RUNNING
+
+    assert moved_request.active_workers == frozenset({"worker-2"})
 
 
 @pytest.mark.parametrize("name", CHAT_SITUATION_NAMES)
@@ -2225,6 +2451,7 @@ def test_the_chat_table_never_offers_a_token_it_does_not_define() -> None:
             assert one_token in CHAT_STEP_TOKENS
 
 
+@slow_property
 @given(drawn=st.data())
 def test_every_chat_level_step_the_table_offers_is_accepted_by_the_fold(
     drawn: DataObject,
@@ -2335,3 +2562,819 @@ def test_the_table_withholds_closing_a_question_the_fold_would_refuse_to_close()
 
     with pytest.raises(StateError):
         state.apply(build_clarification_expired(3))
+
+
+def ingest_many(count: int) -> list[Event]:
+    """Return the events that deliver ``count`` messages, each at the seq the chat expects next."""
+    collected: list[Event] = []
+
+    for one_index in range(count):
+        one_message = build_message(f"m-{one_index}", one_index)
+
+        step_index = one_index + 1
+
+        collected.append(build_message_received(step_index, one_message))
+
+    return collected
+
+
+def drive_request_to(events: list[Event], request_id: str, target: RequestState) -> list[Event]:
+    """Append the events that carry one QUEUED request to one terminal or holding state.
+
+    Args:
+        events: The log so far, which is extended in place and returned.
+        request_id: The request to drive, which must be QUEUED and tracking no worker.
+        target: QUEUED, RUNNING, READY, POSTED, CANCELLED or FAILED.
+
+    Returns:
+        The same list, with the events appended.
+    """
+    index = len(events)
+
+    if target == RequestState.QUEUED:
+        return events
+
+    if target == RequestState.CANCELLED:
+        events.append(build_request_cancelled(index + 1, request_id))
+
+        return events
+
+    events.append(build_worker_started(index + 1, request_id))
+
+    if target == RequestState.RUNNING:
+        return events
+
+    if target == RequestState.FAILED:
+        events.append(build_worker_failed(index + 2, request_id, will_retry=False))
+
+        return events
+
+    events.append(build_result_ready(index + 2, request_id))
+
+    if target == RequestState.READY:
+        return events
+
+    post_key = f"p-{request_id}"
+
+    events.append(build_post_intended(index + 3, post_key, "full", request_id, 1))
+
+    return events
+
+
+def test_a_request_that_becomes_ready_holds_its_answer() -> None:
+    """``results`` is how a READY request keeps the answer the outbox has not released yet."""
+    events = ingest_and_create()
+
+    answer = build_result_ready(4, FIRST_REQUEST_ID)
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    events.append(answer)
+
+    state = folded(events)
+
+    request_id = make_request_id(FIRST_REQUEST_ID)
+
+    assert state.requests[request_id].state == RequestState.READY
+
+    assert state.results == {request_id: answer}
+
+
+def test_a_request_that_is_posted_lets_its_answer_go() -> None:
+    """The answer is in the chat, so the chat no longer needs to hold it."""
+    events = driven_to_posted()
+
+    state = folded(events)
+
+    request_id = make_request_id(FIRST_REQUEST_ID)
+
+    assert state.requests[request_id].state == RequestState.POSTED
+
+    assert state.results == {}
+
+
+def test_a_restarting_amendment_throws_the_held_answer_away() -> None:
+    """The question changed, so the answer to the old one must not survive to be posted."""
+    events = driven_to_ready()
+
+    events.append(build_request_amended(5, FIRST_REQUEST_ID, 2, mode="restart"))
+
+    state = folded(events)
+
+    request_id = make_request_id(FIRST_REQUEST_ID)
+
+    assert state.requests[request_id].state == RequestState.QUEUED
+
+    assert state.results == {}
+
+
+def test_cancelling_a_ready_request_throws_the_held_answer_away() -> None:
+    """Nothing is posted for a cancelled request, so nothing is kept for it either."""
+    events = driven_to_ready()
+
+    events.append(build_request_cancelled(5, FIRST_REQUEST_ID))
+
+    state = folded(events)
+
+    request_id = make_request_id(FIRST_REQUEST_ID)
+
+    assert state.requests[request_id].state == RequestState.CANCELLED
+
+    assert state.results == {}
+
+
+def test_a_requeued_request_was_never_holding_an_answer_to_lose() -> None:
+    """Requeuing a RUNNING request touches ``results`` not at all, rather than failing on it."""
+    events = ingest_and_create()
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    events.append(build_request_requeued(4, FIRST_REQUEST_ID))
+
+    state = folded(events)
+
+    request_id = make_request_id(FIRST_REQUEST_ID)
+
+    assert state.requests[request_id].state == RequestState.QUEUED
+
+    assert state.requests[request_id].active_workers == frozenset()
+
+    assert state.results == {}
+
+
+def test_a_restarting_amendment_on_a_running_request_holds_nothing_to_throw_away() -> None:
+    """The same removal rule, reached from the state that has no entry to remove."""
+    events = ingest_and_create()
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    events.append(build_request_amended(4, FIRST_REQUEST_ID, 2, mode="restart"))
+
+    state = folded(events)
+
+    assert state.results == {}
+
+
+def test_an_untracked_answer_does_not_replace_the_one_a_ready_request_holds() -> None:
+    """A worker that lost the race must not overwrite the answer that won it.
+
+    The rule is that a result is stored when a request *becomes* READY. A request that is already
+    READY tracks no worker, so a second result is an untracked report, changes nothing about the
+    request, and must change nothing about what it is holding either.
+    """
+    events = driven_to_ready()
+
+    winning_answer = build_result_ready(4, FIRST_REQUEST_ID)
+
+    losing_answer = build_result_ready(5, FIRST_REQUEST_ID, worker_id="worker-9")
+
+    events.append(losing_answer)
+
+    state = folded(events)
+
+    request_id = make_request_id(FIRST_REQUEST_ID)
+
+    assert state.requests[request_id].state == RequestState.READY
+
+    assert state.results == {request_id: winning_answer}
+
+
+def test_two_requests_hold_their_own_answers() -> None:
+    """``results`` is keyed by request, so posting one does not release the other's answer."""
+    events = ingest_many(2)
+
+    first_request = build_request("r-a", 0, origin_message_id="m-0")
+
+    events.append(build_request_created(3, first_request))
+
+    second_request = build_request("r-b", 1, origin_message_id="m-1")
+
+    events.append(build_request_created(4, second_request))
+
+    events.append(build_worker_started(5, "r-a"))
+
+    events.append(build_result_ready(6, "r-a"))
+
+    events.append(build_worker_started(7, "r-b"))
+
+    second_answer = build_result_ready(8, "r-b")
+
+    events.append(second_answer)
+
+    events.append(build_post_intended(9, "p-a", "full", "r-a", 1))
+
+    state = folded(events)
+
+    assert sorted(state.results) == [make_request_id("r-b")]
+
+    assert state.results[make_request_id("r-b")] == second_answer
+
+
+def test_a_request_depending_on_one_the_chat_never_created_is_a_state_error() -> None:
+    """Intake drops unknown dependencies, so one in the log means the log disagrees with intake."""
+    events = ingest_many(1)
+
+    state = folded(events)
+
+    orphan = build_request(
+        FIRST_REQUEST_ID,
+        0,
+        state=RequestState.WAITING,
+        depends_on=frozenset({"r-nowhere"}),
+    )
+
+    with pytest.raises(StateError, match="never created"):
+        state.apply(build_request_created(2, orphan))
+
+
+@pytest.mark.parametrize(
+    "target",
+    [RequestState.POSTED, RequestState.CANCELLED, RequestState.FAILED],
+)
+def test_a_request_depending_on_a_finished_request_is_a_state_error(
+    target: RequestState,
+) -> None:
+    """Intake drops finished dependencies too, and all three ways of finishing count."""
+    events = ingest_many(2)
+
+    parent = build_request("r-parent", 0, origin_message_id="m-0")
+
+    events.append(build_request_created(3, parent))
+
+    events = drive_request_to(events, "r-parent", target)
+
+    state = folded(events)
+
+    assert state.requests[make_request_id("r-parent")].state == target
+
+    child = build_request(
+        "r-child",
+        1,
+        state=RequestState.WAITING,
+        depends_on=frozenset({"r-parent"}),
+        origin_message_id="m-1",
+    )
+
+    step_index = len(events) + 1
+
+    with pytest.raises(StateError, match="already finished"):
+        state.apply(build_request_created(step_index, child))
+
+
+@pytest.mark.parametrize("dependency_seq", [1, 2])
+def test_a_request_depending_on_one_that_did_not_arrive_first_is_a_state_error(
+    dependency_seq: int,
+) -> None:
+    """A question cannot refer back to one that had not been asked yet, or to one asked with it."""
+    events = ingest_many(3)
+
+    parent = build_request("r-parent", dependency_seq, origin_message_id=f"m-{dependency_seq}")
+
+    events.append(build_request_created(4, parent))
+
+    state = folded(events)
+
+    child = build_request(
+        "r-child",
+        1,
+        state=RequestState.WAITING,
+        depends_on=frozenset({"r-parent"}),
+        origin_message_id="m-1",
+    )
+
+    with pytest.raises(StateError, match="is not earlier"):
+        state.apply(build_request_created(5, child))
+
+
+def test_a_request_depending_on_a_live_earlier_request_waits() -> None:
+    """The positive half of all three dependency rules at once."""
+    events = ingest_many(2)
+
+    parent = build_request("r-parent", 0, origin_message_id="m-0")
+
+    events.append(build_request_created(3, parent))
+
+    child = build_request(
+        "r-child",
+        1,
+        state=RequestState.WAITING,
+        depends_on=frozenset({"r-parent"}),
+        origin_message_id="m-1",
+    )
+
+    events.append(build_request_created(4, child))
+
+    state = folded(events)
+
+    assert state.requests[make_request_id("r-child")].state == RequestState.WAITING
+
+    assert state.requests[make_request_id("r-child")].depends_on == frozenset(
+        {make_request_id("r-parent")}
+    )
+
+
+def test_a_dependency_may_name_a_request_that_is_still_only_queued() -> None:
+    """Non-terminal is the rule, not "running": a queued dependency is a live dependency."""
+    events = ingest_many(2)
+
+    parent = build_request("r-parent", 0, origin_message_id="m-0")
+
+    events.append(build_request_created(3, parent))
+
+    state = folded(events)
+
+    assert state.requests[make_request_id("r-parent")].state == RequestState.QUEUED
+
+    child = build_request(
+        "r-child",
+        1,
+        state=RequestState.WAITING,
+        depends_on=frozenset({"r-parent"}),
+        origin_message_id="m-1",
+    )
+
+    next_state = state.apply(build_request_created(4, child))
+
+    assert next_state.requests[make_request_id("r-child")].state == RequestState.WAITING
+
+
+def build_chain_of_two(target: RequestState) -> ChatState:
+    """Return a chat with one child waiting on one parent driven to the state given."""
+    events = ingest_many(2)
+
+    parent = build_request("r-parent", 0, origin_message_id="m-0")
+
+    events.append(build_request_created(3, parent))
+
+    child = build_request(
+        "r-child",
+        1,
+        state=RequestState.WAITING,
+        depends_on=frozenset({"r-parent"}),
+        origin_message_id="m-1",
+    )
+
+    events.append(build_request_created(4, child))
+
+    events = drive_request_to(events, "r-parent", target)
+
+    state = folded(events)
+
+    return state
+
+
+def test_a_chat_with_nothing_waiting_has_nothing_to_unblock() -> None:
+    """``unblockable`` reports, so an empty chat and a busy one with no WAITING both report none."""
+    assert unblockable(empty(make_chat_id(CHAT_ID))) == ()
+
+    assert unblockable(folded(ingest_and_create())) == ()
+
+
+@pytest.mark.parametrize(
+    "target",
+    [RequestState.POSTED, RequestState.CANCELLED, RequestState.FAILED],
+)
+def test_a_waiting_request_becomes_unblockable_when_its_dependency_finishes(
+    target: RequestState,
+) -> None:
+    """A dependency is cleared by finishing, and all three ways of finishing clear it.
+
+    The three routes are listed separately in the requirement and they are reached by three
+    different events, so a rule that only looked for POSTED would hold a request waiting for
+    ever on one that was cancelled or that ran out of retries.
+    """
+    state = build_chain_of_two(target)
+
+    assert state.requests[make_request_id("r-parent")].state == target
+
+    assert unblockable(state) == (make_request_id("r-child"),)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [RequestState.QUEUED, RequestState.RUNNING, RequestState.READY],
+)
+def test_a_waiting_request_stays_blocked_while_its_dependency_is_live(
+    target: RequestState,
+) -> None:
+    """Every non-terminal state leaves the dependency outstanding, READY included."""
+    state = build_chain_of_two(target)
+
+    assert state.requests[make_request_id("r-parent")].state == target
+
+    assert unblockable(state) == ()
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        RequestState.QUEUED,
+        RequestState.RUNNING,
+        RequestState.READY,
+    ],
+)
+def test_unblocking_a_request_whose_dependency_is_still_live_is_a_state_error(
+    target: RequestState,
+) -> None:
+    """The move SPEC section 4 draws is conditional, and this layer is the only one that can see it.
+
+    ``state_machine`` is handed one request and queues whatever it is given, so without this check
+    nothing anywhere enforced "WAITING, last dependency posted, QUEUED" — the one dependency
+    transition the spec actually draws.
+    """
+    state = build_chain_of_two(target)
+
+    event = build_request_unblocked(9, "r-child")
+
+    with pytest.raises(StateError, match="dependencies have not all finished"):
+        state.apply(event)
+
+
+def test_unblocking_a_request_that_is_not_waiting_is_still_an_illegal_transition() -> None:
+    """The dependency check does not usurp the state machine's judgement about the state.
+
+    An unblock aimed at a request that is not waiting is a rejected move, not a dependency
+    problem, so it must keep raising what it always raised.
+    """
+    events = ingest_many(1)
+
+    queued = build_request("r-queued", 0, origin_message_id="m-0")
+
+    events.append(build_request_created(2, queued))
+
+    state = folded(events)
+
+    event = build_request_unblocked(3, "r-queued")
+
+    with pytest.raises(IllegalTransition):
+        state.apply(event)
+
+
+def test_a_request_waiting_on_two_is_unblockable_only_once_both_have_finished() -> None:
+    """ "All terminal" is the rule, so one finished dependency out of two is not enough."""
+    events = ingest_many(3)
+
+    first_parent = build_request("r-p1", 0, origin_message_id="m-0")
+
+    events.append(build_request_created(4, first_parent))
+
+    second_parent = build_request("r-p2", 1, origin_message_id="m-1")
+
+    events.append(build_request_created(5, second_parent))
+
+    child = build_request(
+        "r-child",
+        2,
+        state=RequestState.WAITING,
+        depends_on=frozenset({"r-p1", "r-p2"}),
+        origin_message_id="m-2",
+    )
+
+    events.append(build_request_created(6, child))
+
+    events.append(build_request_cancelled(7, "r-p1"))
+
+    half_state = folded(events)
+
+    assert unblockable(half_state) == ()
+
+    events.append(build_request_cancelled(8, "r-p2"))
+
+    whole_state = folded(events)
+
+    assert unblockable(whole_state) == (make_request_id("r-child"),)
+
+
+def test_two_requests_freed_by_one_dependency_are_reported_in_seq_order() -> None:
+    """The order is the order they were asked in, which is what the outbox releases by.
+
+    The two children are created in the reverse of their arrival order, so a helper that
+    reported them in creation order rather than in ``seq`` order would answer the other way round.
+    """
+    events = ingest_many(3)
+
+    parent = build_request("r-p", 0, origin_message_id="m-0")
+
+    events.append(build_request_created(4, parent))
+
+    later_child = build_request(
+        "r-later",
+        2,
+        state=RequestState.WAITING,
+        depends_on=frozenset({"r-p"}),
+        origin_message_id="m-2",
+    )
+
+    events.append(build_request_created(5, later_child))
+
+    earlier_child = build_request(
+        "r-earlier",
+        1,
+        state=RequestState.WAITING,
+        depends_on=frozenset({"r-p"}),
+        origin_message_id="m-1",
+    )
+
+    events.append(build_request_created(6, earlier_child))
+
+    events.append(build_request_cancelled(7, "r-p"))
+
+    state = folded(events)
+
+    expected_order = (make_request_id("r-earlier"), make_request_id("r-later"))
+
+    assert unblockable(state) == expected_order
+
+
+def test_an_unblocked_request_is_no_longer_reported_as_unblockable() -> None:
+    """The helper reports what the actor has still to do, so emitting the event takes it off."""
+    state = build_chain_of_two(RequestState.CANCELLED)
+
+    assert unblockable(state) == (make_request_id("r-child"),)
+
+    step_index = state.version + 1
+
+    next_state = state.apply(build_request_unblocked(step_index, "r-child"))
+
+    assert unblockable(next_state) == ()
+
+
+def test_a_chat_with_nothing_running_has_nothing_to_requeue() -> None:
+    """``requeue_on_recovery`` reports the RUNNING requests, of which there may be none."""
+    assert requeue_on_recovery(empty(make_chat_id(CHAT_ID))) == ()
+
+    assert requeue_on_recovery(folded(ingest_and_create())) == ()
+
+
+def test_requeue_on_recovery_names_exactly_the_running_requests() -> None:
+    """A crash loses the workers of exactly the running requests and of no others."""
+    events = ingest_many(3)
+
+    running = build_request("r-running", 0, origin_message_id="m-0")
+
+    events.append(build_request_created(4, running))
+
+    ready = build_request("r-ready", 1, origin_message_id="m-1")
+
+    events.append(build_request_created(5, ready))
+
+    queued = build_request("r-queued", 2, origin_message_id="m-2")
+
+    events.append(build_request_created(6, queued))
+
+    events.append(build_worker_started(7, "r-running"))
+
+    events.append(build_worker_started(8, "r-ready"))
+
+    events.append(build_result_ready(9, "r-ready"))
+
+    state = folded(events)
+
+    assert requeue_on_recovery(state) == (make_request_id("r-running"),)
+
+
+def test_requeue_on_recovery_reports_running_requests_in_seq_order() -> None:
+    """Two running requests come back in the order they were asked, not the order they started."""
+    events = ingest_many(2)
+
+    later = build_request("r-later", 1, origin_message_id="m-1")
+
+    events.append(build_request_created(3, later))
+
+    earlier = build_request("r-earlier", 0, origin_message_id="m-0")
+
+    events.append(build_request_created(4, earlier))
+
+    events.append(build_worker_started(5, "r-later"))
+
+    events.append(build_worker_started(6, "r-earlier"))
+
+    state = folded(events)
+
+    expected_order = (make_request_id("r-earlier"), make_request_id("r-later"))
+
+    assert requeue_on_recovery(state) == expected_order
+
+
+def test_requeue_on_recovery_names_a_hedged_request_once() -> None:
+    """It reports requests, not workers, so a hedged pair is still one request to re-queue."""
+    events = ingest_and_create()
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    events.append(build_worker_started(4, FIRST_REQUEST_ID, worker_id="worker-2", hedge=True))
+
+    state = folded(events)
+
+    assert requeue_on_recovery(state) == (make_request_id(FIRST_REQUEST_ID),)
+
+
+def test_the_fold_does_not_de_duplicate_by_event_id() -> None:
+    """Event ids are unique by construction at the store, so the projection does not check them.
+
+    This is a recorded decision rather than an oversight: the store's ``event_id UNIQUE`` column
+    is where a repeat is refused, and a second check here would be a rule stated twice in two
+    layers that cannot both be reached. What the fold refuses instead is the *content* being
+    impossible - a message delivered twice, a post key used twice - which is why the two events
+    below differ only in what they say and not in their ids.
+    """
+    events = ingest_and_create()
+
+    state = folded(events)
+
+    first_tool_call = build_tool_called(3, FIRST_REQUEST_ID)
+
+    second_tool_call = build_tool_called(3, FIRST_REQUEST_ID)
+
+    assert first_tool_call.event_id == second_tool_call.event_id
+
+    once_state = state.apply(first_tool_call)
+
+    twice_state = once_state.apply(second_tool_call)
+
+    assert twice_state.version == state.version + 2
+
+
+def test_a_hedged_pair_counts_as_two_attempts_and_two_live_workers() -> None:
+    """A hedge is a second attempt on the same revision, which is what the attempt count counts."""
+    events = ingest_and_create()
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    events.append(build_worker_started(4, FIRST_REQUEST_ID, attempt=2, worker_id="w-2", hedge=True))
+
+    state = folded(events)
+
+    request_id = make_request_id(FIRST_REQUEST_ID)
+
+    assert state.requests[request_id].state == RequestState.RUNNING
+
+    assert state.requests[request_id].active_workers == frozenset({WORKER_ID, "w-2"})
+
+    assert state.attempts[request_id] == 2
+
+
+def test_the_winner_of_a_hedged_pair_ends_the_race_for_both() -> None:
+    """One answer is the answer, and the loser's late report then changes nothing at all."""
+    events = ingest_and_create()
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    events.append(build_worker_started(4, FIRST_REQUEST_ID, attempt=2, worker_id="w-2", hedge=True))
+
+    winning_answer = build_result_ready(5, FIRST_REQUEST_ID, worker_id="w-2")
+
+    events.append(winning_answer)
+
+    state = folded(events)
+
+    request_id = make_request_id(FIRST_REQUEST_ID)
+
+    assert state.requests[request_id].state == RequestState.READY
+
+    assert state.requests[request_id].active_workers == frozenset()
+
+    assert state.results == {request_id: winning_answer}
+
+    loser_report = build_worker_failed(6, FIRST_REQUEST_ID, will_retry=True)
+
+    next_state = state.apply(loser_report)
+
+    assert next_state.requests[request_id] == state.requests[request_id]
+
+    assert next_state.results == state.results
+
+
+def test_a_steer_that_races_a_result_through_the_fold_leaves_the_answer_standing() -> None:
+    """The amendment reaches the worker, the worker answers, and the steer arrives again late.
+
+    This is the race the actor has to survive on a real chat: two messages about one request
+    cross, and whichever of the two lands second must not undo the other. The late steer comes
+    from a worker the request has already dropped, so it is an untracked report and changes
+    nothing - not the state, not the revision, and not the held answer.
+    """
+    events = ingest_and_create()
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    events.append(build_request_amended(4, FIRST_REQUEST_ID, 2, mode="steer"))
+
+    answer = build_result_ready(5, FIRST_REQUEST_ID, revision=2)
+
+    events.append(answer)
+
+    state = folded(events)
+
+    request_id = make_request_id(FIRST_REQUEST_ID)
+
+    assert state.requests[request_id].state == RequestState.READY
+
+    assert state.requests[request_id].revision == 2
+
+    assert state.results == {request_id: answer}
+
+    late_steer_arguments = build_base(6)
+
+    late_steer = make_worker_steered(
+        **late_steer_arguments,
+        request_id=FIRST_REQUEST_ID,
+        revision=2,
+        worker_id=WORKER_ID,
+    )
+
+    next_state = state.apply(late_steer)
+
+    assert next_state.requests[request_id] == state.requests[request_id]
+
+    assert next_state.results == state.results
+
+    assert next_state.version == state.version + 1
+
+
+@slow_property
+@given(history=DEPENDENCY_CHAIN_HISTORIES, drawn=st.data())
+def test_folding_a_split_dependency_chain_matches_folding_it_whole(
+    history: ChatHistory, drawn: DataObject
+) -> None:
+    """The split property over the histories that clear a dependency three different ways."""
+    event_count = len(history.events)
+
+    cut_points = st.integers(min_value=0, max_value=event_count)
+
+    cut = drawn.draw(cut_points)
+
+    check_fold_split(history.chat_id, history.events, cut)
+
+
+@slow_property
+@given(history=OUT_OF_ORDER_HISTORIES, drawn=st.data())
+def test_folding_a_split_out_of_order_history_matches_folding_it_whole(
+    history: ChatHistory, drawn: DataObject
+) -> None:
+    """The split property over the histories whose requests arrive in the reverse of their order.
+
+    Part 1.5's two split properties could not see a sorting bug, because both sides of the split
+    sort or neither does. What makes them see it now is this strategy plus the rising-seq claim
+    ``check_fold_split`` makes about each state it builds.
+    """
+    event_count = len(history.events)
+
+    cut_points = st.integers(min_value=0, max_value=event_count)
+
+    cut = drawn.draw(cut_points)
+
+    check_fold_split(history.chat_id, history.events, cut)
+
+
+@slow_property
+@given(DEPENDENCY_CHAIN_HISTORIES)
+def test_a_dependency_chain_history_folds_to_the_facts_the_walk_recorded(
+    history: ChatHistory,
+) -> None:
+    """The same facts check over the forced chains, which also reach every terminal state."""
+    state = check_history_facts(history)
+
+    reached_states: list[RequestState] = []
+
+    for one_request in state.requests.values():
+        if one_request.state not in reached_states:
+            reached_states.append(one_request.state)
+
+    assert RequestState.POSTED in reached_states
+
+    assert RequestState.CANCELLED in reached_states
+
+    assert RequestState.FAILED in reached_states
+
+
+@slow_property
+@given(OUT_OF_ORDER_HISTORIES)
+def test_an_out_of_order_history_really_creates_requests_out_of_seq_order(
+    history: ChatHistory,
+) -> None:
+    """The strategy's whole purpose, asserted rather than assumed.
+
+    A generator that quietly stopped producing out-of-order creations would leave every ordering
+    test passing and prove nothing, which is exactly what part 1.5 measured. So the claim that
+    the creation order differs from the arrival order is itself a claim under test.
+    """
+    state = check_history_facts(history)
+
+    creation_order = list(history.request_ids)
+
+    arrival_order = list(state.request_order)
+
+    assert len(creation_order) >= 2
+
+    assert creation_order != arrival_order
+
+
+@slow_property
+@given(OUT_OF_ORDER_HISTORIES)
+def test_an_out_of_order_history_still_leaves_the_arrival_order_rising(
+    history: ChatHistory,
+) -> None:
+    """Whatever order the creations arrive in, the order the fold keeps rises by seq."""
+    state = fold(history.chat_id, history.events)
+
+    assert_order_rises_by_seq(state)

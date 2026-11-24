@@ -1,8 +1,10 @@
 """A Hypothesis state machine that drives ChatState with legal actions only.
 
-The rules below are a second, independent statement of the chat-level rules: each one builds its
-own event rather than borrowing the generator in ``tests/histories.py``, so a mistake in that
-module's rule table cannot hide a matching mistake here. The request-level steps are the one
+The rules below are a second, independent statement of the chat-level rules: each one decides for
+itself which event to raise and with what, rather than borrowing the generator in
+``tests/histories.py``, so a mistake in that module's rule table cannot hide a matching mistake
+here. What it does share is ``tests/builders.py``, which only names each event type's fields and
+chooses nothing, so the two statements of the rules stay two. The request-level steps are the one
 exception, because part 1.4 already owns that table and its draw functions and a fourth copy of
 them would be a drift risk rather than a second opinion.
 
@@ -18,19 +20,9 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, 
 from hypothesis.strategies import DataObject
 
 from chatagent.domain.chat_state import ChatState, empty
-from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.events import (
-    BurstCollected,
-    ChatterIgnored,
-    ClarificationAnswered,
-    ClarificationAsked,
-    ClarificationExpired,
     Event,
-    IntakeDecided,
-    MessageReceived,
-    PostConfirmed,
     PostIntended,
-    RequestCreated,
     WorkerStarted,
 )
 from chatagent.domain.ids import (
@@ -45,8 +37,22 @@ from chatagent.domain.ids import (
     make_user_id,
     make_worker_id,
 )
-from chatagent.domain.messages import ChatMessage
-from chatagent.domain.requests import Request, RequestSpec, RequestState
+from chatagent.domain.requests import TERMINAL_STATES, RequestSpec, RequestState
+from tests.builders import (
+    make_burst_collected,
+    make_chat_message,
+    make_chatter_ignored,
+    make_clarification_answered,
+    make_clarification_asked,
+    make_clarification_expired,
+    make_intake_decided,
+    make_intake_decision,
+    make_message_received,
+    make_post_confirmed,
+    make_request,
+    make_request_created,
+    make_request_spec,
+)
 from tests.histories import (
     CHAT_REQUEST_STEP_WEIGHTS,
     HISTORY_START,
@@ -62,6 +68,9 @@ from tests.histories import (
     draw_unchanged_step,
     weighted_tokens,
 )
+from tests.histories import (
+    UNBLOCK as UNBLOCK_TOKEN,
+)
 
 STATEFUL_CHAT_ID = "stateful-chat"
 
@@ -74,6 +83,12 @@ MAX_CHOICE = 1000
 MAX_DEPENDENCIES = 2
 
 CLARIFICATION_SECONDS = 30
+
+FINISHED_REQUEST_STATES: list[RequestState] = [
+    RequestState.POSTED,
+    RequestState.CANCELLED,
+    RequestState.FAILED,
+]
 
 VALID_REQUEST_STATES: list[RequestState] = [
     RequestState.WAITING,
@@ -180,6 +195,8 @@ class ChatStateMachine(RuleBasedStateMachine):
 
         self.request_walks: list[WalkState] = []
 
+        self.request_dependencies: list[frozenset[RequestId]] = []
+
         self.request_seqs: list[int] = []
 
         self.open_users: list[UserId] = []
@@ -223,20 +240,16 @@ class ChatStateMachine(RuleBasedStateMachine):
     def spare_origin_indexes(self) -> list[int]:
         """Return the messages that may originate the next request.
 
-        A message may originate at most one request, because a request takes its message's seq and
-        two requests may not share one. A request may also not take a seq earlier than one already
-        created, because the arrival order the fold keeps is sorted by seq and the actor works
-        through bursts in order.
+        A message may originate at most one request, because a request takes its message's seq
+        and two requests may not share one. That is the only rule. Part 1.5 also refused any
+        message below the highest seq already used, which meant this machine created requests in
+        rising seq order for its whole run: across 9,148 observations the fold's sort never
+        reordered anything and deleting the sort left this file green. Intake is a separate task
+        per burst, so the real system has no such rule either.
 
         Returns:
             The positions in the message list that are still available as an origin.
         """
-        highest_used_seq = -1
-
-        for one_seq in self.request_seqs:
-            if one_seq > highest_used_seq:
-                highest_used_seq = one_seq
-
         spare_indexes: list[int] = []
 
         message_count = len(self.message_ids)
@@ -245,12 +258,67 @@ class ChatStateMachine(RuleBasedStateMachine):
             if one_index in self.used_origin_indexes:
                 continue
 
-            if one_index <= highest_used_seq:
-                continue
-
             spare_indexes.append(one_index)
 
         return spare_indexes
+
+    def live_dependency_indexes(self, origin_index: int) -> list[int]:
+        """Return the requests a new request at one arrival position may wait for.
+
+        A dependency must exist, must not have finished, and must have arrived strictly earlier,
+        which is what the fold requires of a created request.
+
+        Args:
+            origin_index: The arrival position the new request takes from its origin message.
+
+        Returns:
+            The positions in this machine's own request list that may be depended on.
+        """
+        available_indexes: list[int] = []
+
+        request_count = len(self.request_ids)
+
+        for one_index in range(request_count):
+            one_walk = self.request_walks[one_index]
+
+            request_is_finished = one_walk.state in FINISHED_REQUEST_STATES
+
+            if request_is_finished:
+                continue
+
+            if self.request_seqs[one_index] >= origin_index:
+                continue
+
+            available_indexes.append(one_index)
+
+        return available_indexes
+
+    def expected_arrival_order(self) -> list[RequestId]:
+        """Return the arrival order this machine's own record says the fold must hold.
+
+        The machine remembers the order it *created* requests in, which is no longer the order
+        they arrived in, so this sorts its record by seq and breaks a tie by creation position.
+        An invariant that only checked the order was rising would miss a wrong tie-break; one
+        that compared against the creation order would pass whether or not the fold sorted.
+
+        Returns:
+            Every request id in the order their origin messages arrived.
+        """
+        orderable: list[tuple[int, int, RequestId]] = []
+
+        request_count = len(self.request_ids)
+
+        for one_index in range(request_count):
+            orderable.append((self.request_seqs[one_index], one_index, self.request_ids[one_index]))
+
+        orderable.sort()
+
+        ordered_ids: list[RequestId] = []
+
+        for one_entry in orderable:
+            ordered_ids.append(one_entry[2])
+
+        return ordered_ids
 
     def distinct_senders(self) -> list[UserId]:
         """Return everyone who has written to the chat, in first-arrival order."""
@@ -280,14 +348,12 @@ class ChatStateMachine(RuleBasedStateMachine):
 
     def build_spec(self) -> RequestSpec:
         """Return the one spec this machine's requests ask for."""
-        arguments: dict[str, Any] = {
-            "question": "what is the price of NVDA",
-            "tickers": ("NVDA",),
-            "as_of": HISTORY_START,
-            "cost_class": "quick",
-        }
-
-        spec = RequestSpec(**arguments)
+        spec = make_request_spec(
+            question="what is the price of NVDA",
+            tickers=("NVDA",),
+            as_of=HISTORY_START,
+            cost_class="quick",
+        )
 
         return spec
 
@@ -304,23 +370,17 @@ class ChatStateMachine(RuleBasedStateMachine):
 
         arguments = self.next_step_base()
 
-        message_arguments: dict[str, Any] = {
-            "message_id": message_id,
-            "chat_id": self.chat_id,
-            "sender": sender,
-            "text": "what is the price of NVDA",
-            "reply_to": None,
-            "received_at": arguments["at"],
-            "seq": message_seq,
-        }
+        message = make_chat_message(
+            message_id=message_id,
+            chat_id=self.chat_id,
+            sender=sender,
+            text="what is the price of NVDA",
+            reply_to=None,
+            received_at=arguments["at"],
+            seq=message_seq,
+        )
 
-        message = ChatMessage(**message_arguments)
-
-        arguments["type"] = "MessageReceived"
-
-        arguments["message"] = message
-
-        event = MessageReceived(**arguments)
+        event = make_message_received(**arguments, message=message)
 
         self.apply_event(event)
 
@@ -338,13 +398,11 @@ class ChatStateMachine(RuleBasedStateMachine):
 
         arguments = self.next_step_base()
 
-        arguments["type"] = "BurstCollected"
-
-        arguments["user_id"] = known_senders[sender_index]
-
-        arguments["message_ids"] = (self.message_ids[0],)
-
-        event = BurstCollected(**arguments)
+        event = make_burst_collected(
+            **arguments,
+            user_id=known_senders[sender_index],
+            message_ids=(self.message_ids[0],),
+        )
 
         self.apply_event(event)
 
@@ -352,31 +410,25 @@ class ChatStateMachine(RuleBasedStateMachine):
     @rule()
     def decide_intake(self) -> None:
         """Record what intake concluded about the first message of the chat."""
-        decision_arguments: dict[str, Any] = {
-            "kind": "new",
-            "target_request_id": None,
-            "standalone_question": "what is the price of NVDA",
-            "tickers": ("NVDA",),
-            "depends_on": frozenset(),
-            "cost_class": "quick",
-            "confidence": "high",
-        }
-
-        decision = IntakeDecision(**decision_arguments)
+        decision = make_intake_decision(
+            kind="new",
+            target_request_id=None,
+            standalone_question="what is the price of NVDA",
+            tickers=("NVDA",),
+            depends_on=frozenset(),
+            cost_class="quick",
+            confidence="high",
+        )
 
         arguments = self.next_step_base()
 
-        arguments["type"] = "IntakeDecided"
-
-        arguments["message_ids"] = (self.message_ids[0],)
-
-        arguments["decision"] = decision
-
-        arguments["source"] = "rule"
-
-        arguments["model_call_id"] = None
-
-        event = IntakeDecided(**arguments)
+        event = make_intake_decided(
+            **arguments,
+            message_ids=(self.message_ids[0],),
+            decision=decision,
+            source="rule",
+            model_call_id=None,
+        )
 
         self.apply_event(event)
 
@@ -388,11 +440,7 @@ class ChatStateMachine(RuleBasedStateMachine):
 
         arguments = self.next_step_base()
 
-        arguments["type"] = "ChatterIgnored"
-
-        arguments["message_id"] = self.message_ids[message_index]
-
-        event = ChatterIgnored(**arguments)
+        event = make_chatter_ignored(**arguments, message_id=self.message_ids[message_index])
 
         self.apply_event(event)
 
@@ -413,9 +461,11 @@ class ChatStateMachine(RuleBasedStateMachine):
 
         requester = self.message_senders[origin_index]
 
+        available_indexes = self.live_dependency_indexes(origin_index)
+
         dependency_count = dependency_choice
 
-        available_count = len(self.request_ids)
+        available_count = len(available_indexes)
 
         if dependency_count > available_count:
             dependency_count = available_count
@@ -423,7 +473,9 @@ class ChatStateMachine(RuleBasedStateMachine):
         dependency_ids: list[RequestId] = []
 
         for one_position in range(dependency_count):
-            dependency_ids.append(self.request_ids[one_position])
+            chosen_index = available_indexes[one_position]
+
+            dependency_ids.append(self.request_ids[chosen_index])
 
         depends_on = frozenset(dependency_ids)
 
@@ -438,27 +490,24 @@ class ChatStateMachine(RuleBasedStateMachine):
 
         worker_id = make_worker_id(f"w-{self.step_index}")
 
-        request_arguments: dict[str, Any] = {
-            "request_id": request_id,
-            "chat_id": self.chat_id,
-            "requester": requester,
-            "origin_message_id": origin_message_id,
-            "seq": origin_index,
-            "revision": 1,
-            "spec": self.build_spec(),
-            "state": initial_state,
-            "depends_on": depends_on,
-            "replaces": None,
-            "posted_revision": None,
-        }
+        request = make_request(
+            request_id=request_id,
+            chat_id=self.chat_id,
+            requester=requester,
+            origin_message_id=origin_message_id,
+            seq=origin_index,
+            revision=1,
+            spec=self.build_spec(),
+            state=initial_state,
+            depends_on=depends_on,
+            replaces=None,
+            posted_revision=None,
+            active_workers=frozenset(),
+        )
 
-        request = Request(**request_arguments)
+        event = make_request_created(**arguments, request=request)
 
-        arguments["type"] = "RequestCreated"
-
-        arguments["request"] = request
-
-        event = RequestCreated(**arguments)
+        self.request_dependencies.append(depends_on)
 
         self.apply_event(event)
 
@@ -470,7 +519,7 @@ class ChatStateMachine(RuleBasedStateMachine):
             worker_id=worker_id,
         )
 
-        walk = WalkState(state=initial_state, revision=1, posted_revision=None)
+        walk = WalkState(state=initial_state, revision=1, posted_revision=None, active_workers=())
 
         self.request_ids.append(request_id)
 
@@ -481,6 +530,52 @@ class ChatStateMachine(RuleBasedStateMachine):
         self.request_seqs.append(origin_index)
 
         self.used_origin_indexes.append(origin_index)
+
+    def every_dependency_has_finished(self, request_index: int) -> bool:
+        """Report whether every request the chosen one waits on has reached a terminal state."""
+        dependencies = self.request_dependencies[request_index]
+
+        for one_index in range(len(self.request_ids)):
+            one_id = self.request_ids[one_index]
+
+            dependency_is_named = one_id in dependencies
+
+            if not dependency_is_named:
+                continue
+
+            one_walk = self.request_walks[one_index]
+
+            dependency_has_finished = one_walk.state in TERMINAL_STATES
+
+            if not dependency_has_finished:
+                return False
+
+        return True
+
+    def tokens_this_chat_allows(self, request_index: int, offered: list[str]) -> list[str]:
+        """Return the offered steps with the unblock withheld while a dependency is still live.
+
+        The fold refuses a RequestUnblocked whose dependencies have not all finished, which is the
+        condition the spec writes for the move. One request's own token list cannot apply it,
+        because it sees one request; this machine holds them all.
+        """
+        unblock_is_offered = UNBLOCK_TOKEN in offered
+
+        if not unblock_is_offered:
+            return offered
+
+        dependencies_have_finished = self.every_dependency_has_finished(request_index)
+
+        if dependencies_have_finished:
+            return offered
+
+        allowed_tokens: list[str] = []
+
+        for one_token in offered:
+            if one_token != UNBLOCK_TOKEN:
+                allowed_tokens.append(one_token)
+
+        return allowed_tokens
 
     @precondition(has_request)
     @rule(drawn=st.data(), request_choice=st.integers(min_value=0, max_value=MAX_CHOICE))
@@ -498,7 +593,9 @@ class ChatStateMachine(RuleBasedStateMachine):
 
         walk = self.request_walks[request_index]
 
-        available_tokens = chat_request_step_tokens(walk.state, walk.revision)
+        offered_tokens = chat_request_step_tokens(walk)
+
+        available_tokens = self.tokens_this_chat_allows(request_index, offered_tokens)
 
         weighted_choices = weighted_tokens(available_tokens, CHAT_REQUEST_STEP_WEIGHTS)
 
@@ -557,13 +654,13 @@ class ChatStateMachine(RuleBasedStateMachine):
 
         arguments = self.next_step_base()
 
-        arguments["type"] = "PostConfirmed"
+        platform_message_id = make_message_id(f"bot-{self.step_index}")
 
-        arguments["post_key"] = post_key
-
-        arguments["platform_message_id"] = make_message_id(f"bot-{self.step_index}")
-
-        event = PostConfirmed(**arguments)
+        event = make_post_confirmed(
+            **arguments,
+            post_key=post_key,
+            platform_message_id=platform_message_id,
+        )
 
         self.apply_event(event)
 
@@ -581,19 +678,16 @@ class ChatStateMachine(RuleBasedStateMachine):
 
         arguments = self.next_step_base()
 
-        arguments["type"] = "ClarificationAsked"
+        expires_at = arguments["at"] + STEP_INTERVAL * CLARIFICATION_SECONDS
 
-        arguments["user_id"] = user_id
-
-        arguments["request_id"] = None
-
-        arguments["message_ids"] = (self.message_ids[0],)
-
-        arguments["question"] = "which five years did you mean"
-
-        arguments["expires_at"] = arguments["at"] + STEP_INTERVAL * CLARIFICATION_SECONDS
-
-        event = ClarificationAsked(**arguments)
+        event = make_clarification_asked(
+            **arguments,
+            user_id=user_id,
+            request_id=None,
+            message_ids=(self.message_ids[0],),
+            question="which five years did you mean",
+            expires_at=expires_at,
+        )
 
         self.apply_event(event)
 
@@ -609,13 +703,11 @@ class ChatStateMachine(RuleBasedStateMachine):
 
         arguments = self.next_step_base()
 
-        arguments["type"] = "ClarificationAnswered"
-
-        arguments["user_id"] = user_id
-
-        arguments["answer_message_id"] = self.message_ids[0]
-
-        event = ClarificationAnswered(**arguments)
+        event = make_clarification_answered(
+            **arguments,
+            user_id=user_id,
+            answer_message_id=self.message_ids[0],
+        )
 
         self.apply_event(event)
 
@@ -631,11 +723,7 @@ class ChatStateMachine(RuleBasedStateMachine):
 
         arguments = self.next_step_base()
 
-        arguments["type"] = "ClarificationExpired"
-
-        arguments["user_id"] = user_id
-
-        event = ClarificationExpired(**arguments)
+        event = make_clarification_expired(**arguments, user_id=user_id)
 
         self.apply_event(event)
 
@@ -700,6 +788,53 @@ class ChatStateMachine(RuleBasedStateMachine):
             assert one_seq > previous_seq
 
             previous_seq = one_seq
+
+    @invariant()
+    def the_arrival_order_is_the_one_this_machine_expects(self) -> None:
+        """The order is the machine's own record sorted by seq, tie broken by creation order."""
+        folded_order = list(self.state.request_order)
+
+        expected_order = self.expected_arrival_order()
+
+        assert folded_order == expected_order
+
+    @invariant()
+    def only_a_running_request_tracks_a_worker(self) -> None:
+        """A worker is live only while the request is running, and the walk agrees which."""
+        request_count = len(self.request_ids)
+
+        for one_index in range(request_count):
+            one_id = self.request_ids[one_index]
+
+            folded_request = self.state.requests[one_id]
+
+            expected_workers = frozenset(self.request_walks[one_index].active_workers)
+
+            assert folded_request.active_workers == expected_workers
+
+            worker_count = len(folded_request.active_workers)
+
+            if worker_count > 0:
+                assert folded_request.state == RequestState.RUNNING
+
+    @invariant()
+    def a_result_is_held_for_exactly_the_requests_that_are_ready(self) -> None:
+        """``results`` holds an answer for every READY request and for no other.
+
+        The fold keeps the two indexes in step from ``empty`` onwards, which is what makes the
+        unguarded removal in ``_results_after`` safe, so the claim is worth checking after every
+        single step rather than only at the end of a history.
+        """
+        ready_ids: list[RequestId] = []
+
+        for one_id, one_request in self.state.requests.items():
+            if one_request.state == RequestState.READY:
+                ready_ids.append(one_id)
+
+        assert sorted(self.state.results) == sorted(ready_ids)
+
+        for one_id, one_result in self.state.results.items():
+            assert one_result.request_id == one_id
 
     @invariant()
     def the_bot_messages_agree_with_the_confirmed_posts(self) -> None:

@@ -1,6 +1,6 @@
 """Tests for the Pydantic field aliases, the UTC datetime rule and the evolve helper."""
 
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 
 import pytest
@@ -19,6 +19,7 @@ from chatagent.domain.fields import (
     UserIdField,
     UtcDatetime,
     WorkerIdField,
+    canonical_json,
     evolve,
     validated_utc_datetime,
 )
@@ -29,6 +30,7 @@ from chatagent.domain.ids import (
     make_revision,
     make_seq,
     make_user_id,
+    make_worker_id,
 )
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import Request, RequestSpec, RequestState
@@ -184,6 +186,7 @@ def build_request() -> Request:
         depends_on=frozenset([make_request_id("req-0")]),
         replaces=None,
         posted_revision=None,
+        active_workers=frozenset([make_worker_id("worker-1")]),
     )
 
     return built_request
@@ -254,3 +257,269 @@ def test_evolve_with_no_changes_returns_an_equal_model() -> None:
     assert evolved_request.depends_on == request.depends_on
 
     assert evolved_request.spec.tickers == request.spec.tickers
+
+
+class CanonicalProbe(BaseModel):
+    """A throwaway model whose dump holds one value of every kind ``canonical_json`` renders.
+
+    ``canonical_json`` works on whatever ``model_dump()`` produces rather than on the fields it
+    came from, so the only way to reach its rendering rules is through a model that really
+    carries each shape. No domain model carries bytes, a naive timestamp or a bare date, which is
+    why this probe does: those are the three shapes the canonical form refuses, and a refusal
+    nothing exercises is a refusal nobody has checked.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    nothing: str | None
+
+    flag: bool
+
+    count: int
+
+    ratio: float
+
+    label: str
+
+    moment: UtcDatetime
+
+    state: RequestState
+
+    tags: frozenset[str]
+
+    order: tuple[int, ...]
+
+    index: dict[str, int]
+
+
+def build_canonical_probe_arguments() -> dict[str, Any]:
+    """Return a valid keyword argument set for the canonical probe."""
+    arguments: dict[str, Any] = {
+        "nothing": None,
+        "flag": True,
+        "count": 7,
+        "ratio": 1.5,
+        "label": 'he said "hi"\n',
+        "moment": datetime(2026, 3, 1, 12, 0, tzinfo=UTC),
+        "state": RequestState.QUEUED,
+        "tags": frozenset({"b", "a"}),
+        "order": (3, 1, 2),
+        "index": {"z": 1, "a": 2},
+    }
+
+    return arguments
+
+
+EXPECTED_CANONICAL_TEXT = (
+    '{"count":7,"flag":true,"index":{"a":2,"z":1},"label":"he said \\"hi\\"\\n",'
+    '"moment":"2026-03-01T12:00:00.000000Z","nothing":null,"order":[3,1,2],'
+    '"ratio":1.5,"state":"QUEUED","tags":["a","b"]}'
+)
+
+
+def test_canonical_json_renders_every_shape_a_dumped_model_can_hold() -> None:
+    """One text, with sorted object keys, sorted set elements and the sequence's own order."""
+    probe = CanonicalProbe(**build_canonical_probe_arguments())
+
+    canonical_text = canonical_json(probe)
+
+    assert canonical_text == EXPECTED_CANONICAL_TEXT
+
+
+def test_canonical_json_renders_a_false_flag_as_false() -> None:
+    """``bool`` is rendered before ``int``, so False must not come out as the integer zero."""
+    arguments = build_canonical_probe_arguments()
+
+    arguments["flag"] = False
+
+    probe = CanonicalProbe(**arguments)
+
+    canonical_text = canonical_json(probe)
+
+    assert '"flag":false' in canonical_text
+
+
+def test_canonical_json_gives_two_equal_models_the_same_text() -> None:
+    """Which is the whole point: a frozenset dumps in iteration order and equal must mean equal.
+
+    ``model_dump_json()`` does not promise this and part 1.5 reproduced two equal models dumping
+    different bytes, which is why comparisons and hashes of model content go through this form.
+    """
+    first_arguments = build_canonical_probe_arguments()
+
+    first_arguments["tags"] = frozenset({"a", "b", "c"})
+
+    second_arguments = build_canonical_probe_arguments()
+
+    second_arguments["tags"] = frozenset({"c", "b", "a"})
+
+    first_probe = CanonicalProbe(**first_arguments)
+
+    second_probe = CanonicalProbe(**second_arguments)
+
+    assert first_probe == second_probe
+
+    assert canonical_json(first_probe) == canonical_json(second_probe)
+
+
+def test_canonical_json_keeps_a_sequence_in_its_own_order() -> None:
+    """A list's order is part of its value, so two orders are two different values."""
+    first_arguments = build_canonical_probe_arguments()
+
+    first_arguments["order"] = (1, 2)
+
+    second_arguments = build_canonical_probe_arguments()
+
+    second_arguments["order"] = (2, 1)
+
+    first_text = canonical_json(CanonicalProbe(**first_arguments))
+
+    second_text = canonical_json(CanonicalProbe(**second_arguments))
+
+    assert first_text != second_text
+
+
+def test_canonical_json_writes_every_timestamp_in_utc_with_six_digits() -> None:
+    """One instant has one spelling, whatever offset it arrived with."""
+    arguments = build_canonical_probe_arguments()
+
+    arguments["moment"] = datetime(2026, 3, 1, 12, 0, 0, 123456, tzinfo=UTC)
+
+    canonical_text = canonical_json(CanonicalProbe(**arguments))
+
+    assert '"moment":"2026-03-01T12:00:00.123456Z"' in canonical_text
+
+
+class NaiveMomentProbe(BaseModel):
+    """A model whose timestamp carries no zone, which no domain model allows."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    moment: datetime
+
+
+def test_canonical_json_refuses_a_naive_timestamp() -> None:
+    """A naive timestamp means whatever zone the reader is in, which is the opposite of stable."""
+    probe = NaiveMomentProbe(moment=datetime(2026, 3, 1, 12, 0))
+
+    with pytest.raises(ValueError, match="aware datetime"):
+        canonical_json(probe)
+
+
+def test_canonical_json_converts_a_timestamp_that_arrived_in_another_zone() -> None:
+    """The refusal is about being naive, not about being elsewhere: an offset is converted."""
+    elsewhere = datetime(2026, 3, 1, 17, 30, tzinfo=NON_UTC_ZONE)
+
+    probe = NaiveMomentProbe(moment=elsewhere)
+
+    canonical_text = canonical_json(probe)
+
+    assert canonical_text == '{"moment":"2026-03-01T12:00:00.000000Z"}'
+
+
+class RatioProbe(BaseModel):
+    """A model carrying one float, so the non-finite cases are reachable."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ratio: float
+
+
+NON_FINITE_RATIOS = [float("nan"), float("inf"), float("-inf")]
+
+
+@pytest.mark.parametrize("ratio", NON_FINITE_RATIOS)
+def test_canonical_json_refuses_a_float_json_cannot_hold(ratio: float) -> None:
+    """JSON has no NaN and no infinity, so there is no canonical text to give."""
+    probe = RatioProbe(ratio=ratio)
+
+    with pytest.raises(ValueError, match="finite float"):
+        canonical_json(probe)
+
+
+class BytesProbe(BaseModel):
+    """A model carrying bytes, which the canonical form has no spelling for."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    blob: bytes
+
+
+def test_canonical_json_refuses_bytes() -> None:
+    """Bytes could be base64, hex or a string, and picking one silently is worse than refusing."""
+    probe = BytesProbe(blob=b"abc")
+
+    with pytest.raises(ValueError, match="bytes"):
+        canonical_json(probe)
+
+
+class DateProbe(BaseModel):
+    """A model carrying a bare date, which is neither a datetime nor a string."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    day: date
+
+
+def test_canonical_json_refuses_a_value_it_has_no_rendering_for() -> None:
+    """A bare date is the readiest example, and the message names the type it could not render."""
+    probe = DateProbe(day=date(2026, 3, 1))
+
+    with pytest.raises(ValueError, match="date"):
+        canonical_json(probe)
+
+
+class NumberKeyedProbe(BaseModel):
+    """A model whose mapping is keyed by numbers rather than by strings."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    index: dict[int, str]
+
+
+def test_canonical_json_refuses_an_object_key_that_is_not_a_string() -> None:
+    """A non-string key has no JSON spelling and no obvious order, so it is refused."""
+    probe = NumberKeyedProbe(index={1: "a"})
+
+    with pytest.raises(ValueError, match="string object keys"):
+        canonical_json(probe)
+
+
+class MixedSetProbe(BaseModel):
+    """A model whose set holds something other than strings, to pin how a set is ordered."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    numbers: frozenset[int]
+
+
+def test_canonical_json_sorts_a_set_by_its_rendered_text() -> None:
+    """Rendering first and sorting the texts is what gives a set of anything one order.
+
+    Sorting the elements themselves would work for strings and numbers and fail for a set of
+    mixed or nested values, so the order is by text: ``"10"`` sorts before ``"9"``.
+    """
+    probe = MixedSetProbe(numbers=frozenset({9, 10}))
+
+    canonical_text = canonical_json(probe)
+
+    assert canonical_text == '{"numbers":[10,9]}'
+
+
+def test_canonical_json_renders_a_real_domain_model() -> None:
+    """The form exists for the domain's own models, so one of those is rendered too."""
+    request_spec = RequestSpec(
+        question="what is the price",
+        tickers=("NVDA",),
+        as_of=datetime(2026, 3, 1, tzinfo=UTC),
+        cost_class="quick",
+    )
+
+    canonical_text = canonical_json(request_spec)
+
+    expected_text = (
+        '{"as_of":"2026-03-01T00:00:00.000000Z","cost_class":"quick",'
+        '"question":"what is the price","tickers":["NVDA"]}'
+    )
+
+    assert canonical_text == expected_text

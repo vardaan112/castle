@@ -1,12 +1,16 @@
 """Table-driven tests for the IntakeDecision the intake step returns."""
 
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from hypothesis import given
 from pydantic import ValidationError
 
-from chatagent.domain.decisions import IntakeDecision
+from chatagent.domain.decisions import (
+    KINDS_REQUIRING_A_QUESTION,
+    IntakeDecision,
+    IntakeKind,
+)
 from tests.strategies import INTAKE_DECISIONS
 
 KIND_VALUES = ["new", "amend", "cancel", "answer", "chatter"]
@@ -246,3 +250,68 @@ def test_generated_intake_decision_survives_a_json_round_trip(
     rebuilt_decision = IntakeDecision.model_validate(dumped)
 
     assert rebuilt_decision == intake_decision
+
+
+KINDS_THAT_NEED_A_QUESTION = ["new", "amend"]
+
+KINDS_THAT_DO_NOT = ["cancel", "answer", "chatter"]
+
+
+@pytest.mark.parametrize("kind", KINDS_THAT_NEED_A_QUESTION)
+def test_intake_decision_rejects_an_empty_question_for_a_kind_that_needs_one(kind: str) -> None:
+    """A ``new`` and an ``amend`` both become a RequestSpec, whose question cannot be empty.
+
+    Until this part the rule was reached only through the Hypothesis strategy, which drew the
+    question independently of the kind and so produced the invalid pair by accident. The strategy
+    now derives one from the other, as every cross-field rule in it does, which is what makes
+    this an explicit test rather than a side effect of a generator.
+    """
+    arguments = build_intake_decision_arguments()
+
+    arguments["kind"] = kind
+
+    arguments["standalone_question"] = ""
+
+    with pytest.raises(ValidationError, match="standalone_question"):
+        IntakeDecision(**arguments)
+
+
+@pytest.mark.parametrize("kind", KINDS_THAT_NEED_A_QUESTION)
+def test_intake_decision_accepts_a_one_character_question_for_a_kind_that_needs_one(
+    kind: str,
+) -> None:
+    """Emptiness is measured in characters, so a single space is a question as far as this goes."""
+    arguments = build_intake_decision_arguments()
+
+    arguments["kind"] = kind
+
+    arguments["standalone_question"] = " "
+
+    intake_decision = IntakeDecision(**arguments)
+
+    assert intake_decision.standalone_question == " "
+
+
+@pytest.mark.parametrize("kind", KINDS_THAT_DO_NOT)
+def test_intake_decision_accepts_an_empty_question_for_every_other_kind(kind: str) -> None:
+    """A cancel, an answer and a chatter burst ask nothing, so there is nothing to carry."""
+    arguments = build_intake_decision_arguments()
+
+    arguments["kind"] = kind
+
+    arguments["standalone_question"] = ""
+
+    intake_decision = IntakeDecision(**arguments)
+
+    assert intake_decision.standalone_question == ""
+
+
+def test_the_kinds_that_need_a_question_are_the_two_the_domain_names() -> None:
+    """The two lists this file parametrizes over partition the five kinds, as the domain says."""
+    required_kinds = sorted(KINDS_REQUIRING_A_QUESTION)
+
+    assert required_kinds == sorted(KINDS_THAT_NEED_A_QUESTION)
+
+    every_kind = sorted(KINDS_THAT_NEED_A_QUESTION + KINDS_THAT_DO_NOT)
+
+    assert every_kind == sorted(get_args(IntakeKind))

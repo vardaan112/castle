@@ -1,12 +1,29 @@
 """Independent tests for the request state machine.
 
 The tables in the first half of this file were transcribed by hand from the rule table in the
-Part 1.4 requirement. Nothing here reads ``TRANSITIONS`` to decide what to expect, so a
-disagreement between this file and ``state_machine.py`` is a real disagreement about the spec
-rather than a tautology. The two tables are deliberately separate statements:
-``MATRIX_EXPECTATIONS`` says what one canonical event of each type does in each state, and
-``EXPECTED_LEGAL_PAIRS`` says which keys the transition table itself must hold. Neither is
-derived from the other.
+Part 1.6 requirement, which supersedes 1.4's wherever the two differ: ``active_workers``, the hedge
+rows and ``RequestRequeued`` are 1.6's and appear in no earlier statement of the rules. Nothing
+here reads ``TRANSITIONS`` to decide what to expect, so a disagreement between this file and
+``state_machine.py`` is a real disagreement about the spec rather than a tautology. The two
+tables are deliberately separate statements:
+``IDLE_MATRIX`` and ``BUSY_MATRIX`` say what one canonical event of each type does in each
+state, and ``EXPECTED_LEGAL_PAIRS`` says which keys the transition table itself must hold.
+Neither is derived from the other.
+
+There are two matrices rather than one because a cell's answer is no longer a function of
+``(state, event type)`` alone. Three of the event types are reports from a worker, and whether the
+request is *tracking* that worker decides the answer: an untracked report changes nothing in all
+seven states, while the same event from a tracked worker is a move in RUNNING and refused
+everywhere else. ``IDLE_MATRIX`` is the whole seven-by-twenty-one grid for a request tracking
+nothing, which is the shape every created request and every finished request has.
+``BUSY_MATRIX`` is the four live states for a request tracking the one worker the canonical
+events come from.
+
+What neither matrix can pin is the part of an answer that depends on *how many* workers remain:
+``(RUNNING, ResultReady)`` lands in READY, RUNNING or QUEUED and ``(RUNNING, WorkerFailed)`` in
+RUNNING, QUEUED or FAILED, according to the size of the worker set and, for a failure, the retry
+flag. Those are scripted below, one test per outcome, as are the hedge rules, the mis-routed
+event, the steer that races a result and the requeue.
 """
 
 from collections.abc import Callable
@@ -20,10 +37,10 @@ from hypothesis import strategies as st
 from hypothesis.strategies import DataObject
 from pydantic import ValidationError
 
-from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.errors import DomainError, IllegalTransition
 from chatagent.domain.events import (
     EVENT_TYPE_NAMES,
+    AmendMode,
     AmendRejected,
     BurstCollected,
     ChatterIgnored,
@@ -39,7 +56,7 @@ from chatagent.domain.events import (
     RequestAmended,
     RequestCancelled,
     RequestCreated,
-    RequestFailed,
+    RequestRequeued,
     RequestUnblocked,
     ResultDiscarded,
     ResultReady,
@@ -50,7 +67,6 @@ from chatagent.domain.events import (
 )
 from chatagent.domain.fields import evolve
 from chatagent.domain.ids import make_worker_id
-from chatagent.domain.messages import ChatMessage, OutgoingPost
 from chatagent.domain.requests import Request, RequestSpec, RequestState
 from chatagent.domain.state_machine import (
     CHAT_EVENTS,
@@ -59,6 +75,34 @@ from chatagent.domain.state_machine import (
     TRANSITIONS,
     create,
     transition,
+)
+from tests.builders import (
+    make_amend_rejected,
+    make_burst_collected,
+    make_chat_message,
+    make_chatter_ignored,
+    make_clarification_answered,
+    make_clarification_asked,
+    make_clarification_expired,
+    make_intake_decided,
+    make_intake_decision,
+    make_message_received,
+    make_outgoing_post,
+    make_post_confirmed,
+    make_post_intended,
+    make_request,
+    make_request_amended,
+    make_request_cancelled,
+    make_request_created,
+    make_request_requeued,
+    make_request_spec,
+    make_request_unblocked,
+    make_result_discarded,
+    make_result_ready,
+    make_tool_called,
+    make_worker_failed,
+    make_worker_started,
+    make_worker_steered,
 )
 from tests.histories import (
     LEGAL_HISTORIES,
@@ -104,7 +148,7 @@ EXPECTED_EVENT_TYPE_NAMES: list[str] = [
     "AmendRejected",
     "RequestCancelled",
     "RequestUnblocked",
-    "RequestFailed",
+    "RequestRequeued",
     "WorkerStarted",
     "WorkerSteered",
     "WorkerFailed",
@@ -132,16 +176,31 @@ EXPECTED_CHAT_EVENT_NAMES: list[str] = [
 
 EXPECTED_TELEMETRY_EVENT_NAMES: list[str] = ["ToolCalled", "ResultDiscarded"]
 
-EXPECTED_LATE_WORKER_EVENT_NAMES: list[str] = ["ResultReady", "WorkerFailed", "WorkerSteered"]
+EXPECTED_WORKER_REPORT_EVENT_NAMES: list[str] = ["ResultReady", "WorkerFailed", "WorkerSteered"]
 
 NON_FULL_POST_PARTS: list[str] = ["ack", "status", "fast", "clarify", "apology"]
 
 ExpectationKind = Literal["value_error", "illegal", "unchanged", "moves", "posts"]
 
+WORKER_ID = "worker-1"
+
+HEDGE_WORKER_ID = "worker-2"
+
+ONE_WORKER: frozenset[str] = frozenset({WORKER_ID})
+
+NO_WORKERS: frozenset[str] = frozenset()
+
 
 @dataclass(frozen=True)
 class Expected:
-    """What one ``(state, event type)`` cell of the matrix must produce."""
+    """What one ``(state, event type)`` cell of the matrix must produce.
+
+    ``workers`` is the set of workers the cell must leave live on the request, and ``None`` means
+    the cell leaves them exactly as they were. It exists because 1.6 made the worker set part of
+    every answer: a result clears it, a cancel clears it, a first start fills it and an unblock
+    does not touch it, and a cell that got the state right and the worker set wrong would be a
+    request the actor then hedges or cancels against a worker that is gone.
+    """
 
     kind: ExpectationKind
 
@@ -151,6 +210,8 @@ class Expected:
 
     spec_replaced: bool
 
+    workers: frozenset[str] | None = None
+
 
 VALUE_ERROR = Expected(kind="value_error", state=None, revision_delta=0, spec_replaced=False)
 
@@ -158,36 +219,64 @@ ILLEGAL = Expected(kind="illegal", state=None, revision_delta=0, spec_replaced=F
 
 UNCHANGED = Expected(kind="unchanged", state=None, revision_delta=0, spec_replaced=False)
 
-MOVES_TO_QUEUED = Expected(
-    kind="moves", state=RequestState.QUEUED, revision_delta=0, spec_replaced=False
+UNBLOCKS_TO_QUEUED = Expected(
+    kind="moves", state=RequestState.QUEUED, revision_delta=0, spec_replaced=False, workers=None
 )
 
-MOVES_TO_RUNNING = Expected(
-    kind="moves", state=RequestState.RUNNING, revision_delta=0, spec_replaced=False
+REQUEUES_TO_QUEUED = Expected(
+    kind="moves",
+    state=RequestState.QUEUED,
+    revision_delta=0,
+    spec_replaced=False,
+    workers=NO_WORKERS,
+)
+
+STARTS_RUNNING = Expected(
+    kind="moves",
+    state=RequestState.RUNNING,
+    revision_delta=0,
+    spec_replaced=False,
+    workers=ONE_WORKER,
 )
 
 MOVES_TO_READY = Expected(
-    kind="moves", state=RequestState.READY, revision_delta=0, spec_replaced=False
+    kind="moves",
+    state=RequestState.READY,
+    revision_delta=0,
+    spec_replaced=False,
+    workers=NO_WORKERS,
 )
 
 MOVES_TO_CANCELLED = Expected(
-    kind="moves", state=RequestState.CANCELLED, revision_delta=0, spec_replaced=False
+    kind="moves",
+    state=RequestState.CANCELLED,
+    revision_delta=0,
+    spec_replaced=False,
+    workers=NO_WORKERS,
 )
 
 MOVES_TO_FAILED = Expected(
-    kind="moves", state=RequestState.FAILED, revision_delta=0, spec_replaced=False
+    kind="moves",
+    state=RequestState.FAILED,
+    revision_delta=0,
+    spec_replaced=False,
+    workers=NO_WORKERS,
 )
 
 AMEND_STAYS_WAITING = Expected(
-    kind="moves", state=RequestState.WAITING, revision_delta=1, spec_replaced=True
+    kind="moves", state=RequestState.WAITING, revision_delta=1, spec_replaced=True, workers=None
 )
 
 AMEND_STAYS_QUEUED = Expected(
-    kind="moves", state=RequestState.QUEUED, revision_delta=1, spec_replaced=True
+    kind="moves", state=RequestState.QUEUED, revision_delta=1, spec_replaced=True, workers=None
 )
 
 POSTS_FULL = Expected(
-    kind="posts", state=RequestState.POSTED, revision_delta=0, spec_replaced=False
+    kind="posts",
+    state=RequestState.POSTED,
+    revision_delta=0,
+    spec_replaced=False,
+    workers=NO_WORKERS,
 )
 
 
@@ -201,7 +290,17 @@ def expectation_for_every_state(expectation: Expected) -> dict[RequestState, Exp
     return table
 
 
-MATRIX_BY_EVENT_TYPE: dict[str, dict[RequestState, Expected]] = {
+def expectation_for_live_states(expectation: Expected) -> dict[RequestState, Expected]:
+    """Return one expectation repeated once for each state a request has not finished in."""
+    table: dict[RequestState, Expected] = {}
+
+    for one_state in NON_TERMINAL_STATES:
+        table[one_state] = expectation
+
+    return table
+
+
+IDLE_MATRIX_BY_EVENT_TYPE: dict[str, dict[RequestState, Expected]] = {
     "MessageReceived": expectation_for_every_state(VALUE_ERROR),
     "BurstCollected": expectation_for_every_state(VALUE_ERROR),
     "IntakeDecided": expectation_for_every_state(VALUE_ERROR),
@@ -213,6 +312,9 @@ MATRIX_BY_EVENT_TYPE: dict[str, dict[RequestState, Expected]] = {
     "ToolCalled": expectation_for_every_state(UNCHANGED),
     "ResultDiscarded": expectation_for_every_state(UNCHANGED),
     "RequestCreated": expectation_for_every_state(ILLEGAL),
+    "WorkerSteered": expectation_for_every_state(UNCHANGED),
+    "WorkerFailed": expectation_for_every_state(UNCHANGED),
+    "ResultReady": expectation_for_every_state(UNCHANGED),
     "RequestAmended": {
         RequestState.WAITING: AMEND_STAYS_WAITING,
         RequestState.QUEUED: AMEND_STAYS_QUEUED,
@@ -241,7 +343,7 @@ MATRIX_BY_EVENT_TYPE: dict[str, dict[RequestState, Expected]] = {
         RequestState.FAILED: ILLEGAL,
     },
     "RequestUnblocked": {
-        RequestState.WAITING: MOVES_TO_QUEUED,
+        RequestState.WAITING: UNBLOCKS_TO_QUEUED,
         RequestState.QUEUED: ILLEGAL,
         RequestState.RUNNING: ILLEGAL,
         RequestState.READY: ILLEGAL,
@@ -249,10 +351,10 @@ MATRIX_BY_EVENT_TYPE: dict[str, dict[RequestState, Expected]] = {
         RequestState.CANCELLED: ILLEGAL,
         RequestState.FAILED: ILLEGAL,
     },
-    "RequestFailed": {
+    "RequestRequeued": {
         RequestState.WAITING: ILLEGAL,
         RequestState.QUEUED: ILLEGAL,
-        RequestState.RUNNING: MOVES_TO_FAILED,
+        RequestState.RUNNING: REQUEUES_TO_QUEUED,
         RequestState.READY: ILLEGAL,
         RequestState.POSTED: ILLEGAL,
         RequestState.CANCELLED: ILLEGAL,
@@ -260,39 +362,12 @@ MATRIX_BY_EVENT_TYPE: dict[str, dict[RequestState, Expected]] = {
     },
     "WorkerStarted": {
         RequestState.WAITING: ILLEGAL,
-        RequestState.QUEUED: MOVES_TO_RUNNING,
+        RequestState.QUEUED: STARTS_RUNNING,
         RequestState.RUNNING: ILLEGAL,
         RequestState.READY: ILLEGAL,
         RequestState.POSTED: ILLEGAL,
         RequestState.CANCELLED: ILLEGAL,
         RequestState.FAILED: ILLEGAL,
-    },
-    "WorkerSteered": {
-        RequestState.WAITING: ILLEGAL,
-        RequestState.QUEUED: ILLEGAL,
-        RequestState.RUNNING: MOVES_TO_RUNNING,
-        RequestState.READY: ILLEGAL,
-        RequestState.POSTED: UNCHANGED,
-        RequestState.CANCELLED: UNCHANGED,
-        RequestState.FAILED: UNCHANGED,
-    },
-    "WorkerFailed": {
-        RequestState.WAITING: ILLEGAL,
-        RequestState.QUEUED: ILLEGAL,
-        RequestState.RUNNING: MOVES_TO_QUEUED,
-        RequestState.READY: ILLEGAL,
-        RequestState.POSTED: UNCHANGED,
-        RequestState.CANCELLED: UNCHANGED,
-        RequestState.FAILED: UNCHANGED,
-    },
-    "ResultReady": {
-        RequestState.WAITING: ILLEGAL,
-        RequestState.QUEUED: ILLEGAL,
-        RequestState.RUNNING: MOVES_TO_READY,
-        RequestState.READY: ILLEGAL,
-        RequestState.POSTED: UNCHANGED,
-        RequestState.CANCELLED: UNCHANGED,
-        RequestState.FAILED: UNCHANGED,
     },
     "PostIntended": {
         RequestState.WAITING: ILLEGAL,
@@ -305,15 +380,76 @@ MATRIX_BY_EVENT_TYPE: dict[str, dict[RequestState, Expected]] = {
     },
 }
 
+BUSY_MATRIX_BY_EVENT_TYPE: dict[str, dict[RequestState, Expected]] = {
+    "MessageReceived": expectation_for_live_states(VALUE_ERROR),
+    "BurstCollected": expectation_for_live_states(VALUE_ERROR),
+    "IntakeDecided": expectation_for_live_states(VALUE_ERROR),
+    "PostConfirmed": expectation_for_live_states(VALUE_ERROR),
+    "ChatterIgnored": expectation_for_live_states(VALUE_ERROR),
+    "ClarificationAsked": expectation_for_live_states(VALUE_ERROR),
+    "ClarificationAnswered": expectation_for_live_states(VALUE_ERROR),
+    "ClarificationExpired": expectation_for_live_states(VALUE_ERROR),
+    "ToolCalled": expectation_for_live_states(UNCHANGED),
+    "ResultDiscarded": expectation_for_live_states(UNCHANGED),
+    "RequestCreated": expectation_for_live_states(ILLEGAL),
+    "WorkerStarted": expectation_for_live_states(ILLEGAL),
+    "RequestAmended": {
+        RequestState.WAITING: AMEND_STAYS_WAITING,
+        RequestState.QUEUED: AMEND_STAYS_QUEUED,
+        RequestState.RUNNING: ILLEGAL,
+        RequestState.READY: ILLEGAL,
+    },
+    "AmendRejected": expectation_for_live_states(ILLEGAL),
+    "RequestCancelled": expectation_for_live_states(MOVES_TO_CANCELLED),
+    "RequestUnblocked": {
+        RequestState.WAITING: UNBLOCKS_TO_QUEUED,
+        RequestState.QUEUED: ILLEGAL,
+        RequestState.RUNNING: ILLEGAL,
+        RequestState.READY: ILLEGAL,
+    },
+    "RequestRequeued": {
+        RequestState.WAITING: ILLEGAL,
+        RequestState.QUEUED: ILLEGAL,
+        RequestState.RUNNING: REQUEUES_TO_QUEUED,
+        RequestState.READY: ILLEGAL,
+    },
+    "WorkerSteered": {
+        RequestState.WAITING: ILLEGAL,
+        RequestState.QUEUED: ILLEGAL,
+        RequestState.RUNNING: UNCHANGED,
+        RequestState.READY: ILLEGAL,
+    },
+    "WorkerFailed": {
+        RequestState.WAITING: ILLEGAL,
+        RequestState.QUEUED: ILLEGAL,
+        RequestState.RUNNING: REQUEUES_TO_QUEUED,
+        RequestState.READY: ILLEGAL,
+    },
+    "ResultReady": {
+        RequestState.WAITING: ILLEGAL,
+        RequestState.QUEUED: ILLEGAL,
+        RequestState.RUNNING: MOVES_TO_READY,
+        RequestState.READY: ILLEGAL,
+    },
+    "PostIntended": {
+        RequestState.WAITING: ILLEGAL,
+        RequestState.QUEUED: ILLEGAL,
+        RequestState.RUNNING: ILLEGAL,
+        RequestState.READY: POSTS_FULL,
+    },
+}
 
-def build_matrix_expectations() -> dict[tuple[RequestState, str], Expected]:
-    """Return the full seven-by-twenty-one matrix, keyed by state and event type name."""
+
+def build_matrix_expectations(
+    per_type: dict[str, dict[RequestState, Expected]], states: list[RequestState]
+) -> dict[tuple[RequestState, str], Expected]:
+    """Return one matrix, keyed by state and event type name, over the states given."""
     table: dict[tuple[RequestState, str], Expected] = {}
 
     for one_type in EXPECTED_EVENT_TYPE_NAMES:
-        per_state = MATRIX_BY_EVENT_TYPE[one_type]
+        per_state = per_type[one_type]
 
-        for one_state in ALL_STATES:
+        for one_state in states:
             one_expectation = per_state[one_state]
 
             table[(one_state, one_type)] = one_expectation
@@ -321,7 +457,13 @@ def build_matrix_expectations() -> dict[tuple[RequestState, str], Expected]:
     return table
 
 
-MATRIX_EXPECTATIONS: dict[tuple[RequestState, str], Expected] = build_matrix_expectations()
+IDLE_MATRIX: dict[tuple[RequestState, str], Expected] = build_matrix_expectations(
+    IDLE_MATRIX_BY_EVENT_TYPE, ALL_STATES
+)
+
+BUSY_MATRIX: dict[tuple[RequestState, str], Expected] = build_matrix_expectations(
+    BUSY_MATRIX_BY_EVENT_TYPE, NON_TERMINAL_STATES
+)
 
 EXPECTED_LEGAL_PAIRS: list[tuple[RequestState, str]] = [
     (RequestState.WAITING, "RequestUnblocked"),
@@ -330,10 +472,11 @@ EXPECTED_LEGAL_PAIRS: list[tuple[RequestState, str]] = [
     (RequestState.QUEUED, "WorkerStarted"),
     (RequestState.QUEUED, "RequestAmended"),
     (RequestState.QUEUED, "RequestCancelled"),
+    (RequestState.RUNNING, "WorkerStarted"),
     (RequestState.RUNNING, "WorkerSteered"),
     (RequestState.RUNNING, "ResultReady"),
     (RequestState.RUNNING, "WorkerFailed"),
-    (RequestState.RUNNING, "RequestFailed"),
+    (RequestState.RUNNING, "RequestRequeued"),
     (RequestState.RUNNING, "RequestAmended"),
     (RequestState.RUNNING, "RequestCancelled"),
     (RequestState.READY, "RequestAmended"),
@@ -352,7 +495,7 @@ LEGAL_AMEND_MODES_BY_STATE: dict[RequestState, list[str]] = {
     RequestState.FAILED: [],
 }
 
-ALL_AMEND_MODES: list[str] = ["in_place", "steer", "restart"]
+ALL_AMEND_MODES: list[str] = list(get_args(AmendMode))
 
 AMEND_TARGET_STATES: dict[tuple[RequestState, str], RequestState] = {
     (RequestState.WAITING, "in_place"): RequestState.WAITING,
@@ -360,6 +503,14 @@ AMEND_TARGET_STATES: dict[tuple[RequestState, str], RequestState] = {
     (RequestState.RUNNING, "steer"): RequestState.RUNNING,
     (RequestState.RUNNING, "restart"): RequestState.QUEUED,
     (RequestState.READY, "restart"): RequestState.QUEUED,
+}
+
+AMEND_TARGET_WORKERS: dict[tuple[RequestState, str], frozenset[str]] = {
+    (RequestState.WAITING, "in_place"): ONE_WORKER,
+    (RequestState.QUEUED, "in_place"): ONE_WORKER,
+    (RequestState.RUNNING, "steer"): ONE_WORKER,
+    (RequestState.RUNNING, "restart"): NO_WORKERS,
+    (RequestState.READY, "restart"): NO_WORKERS,
 }
 
 
@@ -411,6 +562,19 @@ def build_matrix_cases() -> list[tuple[RequestState, str]]:
     return cases
 
 
+def build_busy_matrix_cases() -> list[tuple[RequestState, str]]:
+    """Return every ``(state, event type)`` pair for a request that still has a worker."""
+    cases: list[tuple[RequestState, str]] = []
+
+    for one_state in NON_TERMINAL_STATES:
+        for one_type in EXPECTED_EVENT_TYPE_NAMES:
+            cases.append((one_state, one_type))
+
+    return cases
+
+
+BUSY_MATRIX_CASES: list[tuple[RequestState, str]] = build_busy_matrix_cases()
+
 MATRIX_CASES: list[tuple[RequestState, str]] = build_matrix_cases()
 
 CHAT_ID = "chat-1"
@@ -419,11 +583,11 @@ REQUEST_ID = "request-1"
 
 FOLLOW_UP_REQUEST_ID = "request-2"
 
+OTHER_REQUEST_ID = "request-8"
+
 DEPENDENCY_REQUEST_ID = "request-9"
 
 USER_ID = "alice"
-
-WORKER_ID = "worker-1"
 
 ORIGIN_MESSAGE_ID = "message-1"
 
@@ -440,28 +604,24 @@ EXPIRES_AT = datetime(2026, 11, 22, 12, 5, tzinfo=UTC)
 
 def build_base_spec() -> RequestSpec:
     """Return the spec a request starts out with."""
-    arguments: dict[str, Any] = {
-        "question": "What is the NVDA price?",
-        "tickers": ("NVDA",),
-        "as_of": AS_OF,
-        "cost_class": "quick",
-    }
-
-    request_spec = RequestSpec(**arguments)
+    request_spec = make_request_spec(
+        question="What is the NVDA price?",
+        tickers=("NVDA",),
+        as_of=AS_OF,
+        cost_class="quick",
+    )
 
     return request_spec
 
 
 def build_amended_spec() -> RequestSpec:
     """Return the spec an amendment replaces the original with."""
-    arguments: dict[str, Any] = {
-        "question": "What is the NVDA price over the last five years?",
-        "tickers": ("NVDA", "AMD"),
-        "as_of": AS_OF,
-        "cost_class": "deep",
-    }
-
-    request_spec = RequestSpec(**arguments)
+    request_spec = make_request_spec(
+        question="What is the NVDA price over the last five years?",
+        tickers=("NVDA", "AMD"),
+        as_of=AS_OF,
+        cost_class="deep",
+    )
 
     return request_spec
 
@@ -471,51 +631,74 @@ BASE_SPEC = build_base_spec()
 AMENDED_SPEC = build_amended_spec()
 
 
-def build_request_in(state: RequestState) -> Request:
-    """Return a request sitting in one state at revision three, with no dependencies.
+def build_request_tracking(state: RequestState, active_workers: frozenset[str]) -> Request:
+    """Return a request in one state at revision three, tracking the workers given.
 
     Revision three is chosen so that a strictly older revision and a strictly newer one both
-    exist, which is what the stale and future result rules need.
+    exist, which is what the out-of-date and future result rules need.
     """
-    arguments: dict[str, Any] = {
-        "request_id": REQUEST_ID,
-        "chat_id": CHAT_ID,
-        "requester": USER_ID,
-        "origin_message_id": ORIGIN_MESSAGE_ID,
-        "seq": 0,
-        "revision": 3,
-        "spec": BASE_SPEC,
-        "state": state,
-        "depends_on": frozenset(),
-        "replaces": None,
-        "posted_revision": None,
-    }
+    posted_revision = None
 
     if state == RequestState.POSTED:
-        arguments["posted_revision"] = 3
+        posted_revision = 3
 
-    request = Request(**arguments)
+    request = make_request(
+        request_id=REQUEST_ID,
+        chat_id=CHAT_ID,
+        requester=USER_ID,
+        origin_message_id=ORIGIN_MESSAGE_ID,
+        seq=0,
+        revision=3,
+        spec=BASE_SPEC,
+        state=state,
+        depends_on=frozenset(),
+        replaces=None,
+        posted_revision=posted_revision,
+        active_workers=active_workers,
+    )
+
+    return request
+
+
+def build_request_in(state: RequestState) -> Request:
+    """Return a request in one state with no worker live on it."""
+    request = build_request_tracking(state, NO_WORKERS)
+
+    return request
+
+
+def build_busy_request_in(state: RequestState) -> Request:
+    """Return a request in one state tracking the one worker the canonical events come from."""
+    request = build_request_tracking(state, ONE_WORKER)
+
+    return request
+
+
+def build_hedged_request_in(state: RequestState) -> Request:
+    """Return a request in one state tracking both halves of a hedged pair."""
+    both_workers = frozenset({WORKER_ID, HEDGE_WORKER_ID})
+
+    request = build_request_tracking(state, both_workers)
 
     return request
 
 
 def build_waiting_request_with_a_dependency() -> Request:
     """Return a WAITING request that really is waiting on another request."""
-    arguments: dict[str, Any] = {
-        "request_id": REQUEST_ID,
-        "chat_id": CHAT_ID,
-        "requester": USER_ID,
-        "origin_message_id": ORIGIN_MESSAGE_ID,
-        "seq": 0,
-        "revision": 3,
-        "spec": BASE_SPEC,
-        "state": RequestState.WAITING,
-        "depends_on": frozenset({DEPENDENCY_REQUEST_ID}),
-        "replaces": None,
-        "posted_revision": None,
-    }
-
-    request = Request(**arguments)
+    request = make_request(
+        request_id=REQUEST_ID,
+        chat_id=CHAT_ID,
+        requester=USER_ID,
+        origin_message_id=ORIGIN_MESSAGE_ID,
+        seq=0,
+        revision=3,
+        spec=BASE_SPEC,
+        state=RequestState.WAITING,
+        depends_on=frozenset({DEPENDENCY_REQUEST_ID}),
+        replaces=None,
+        posted_revision=None,
+        active_workers=NO_WORKERS,
+    )
 
     return request
 
@@ -534,25 +717,19 @@ def build_base_arguments(request: Request) -> dict[str, Any]:
 
 def build_message_received(request: Request) -> MessageReceived:
     """Return a MessageReceived for the request's chat."""
-    message_arguments: dict[str, Any] = {
-        "message_id": ORIGIN_MESSAGE_ID,
-        "chat_id": request.chat_id,
-        "sender": USER_ID,
-        "text": "NVDA price?",
-        "reply_to": None,
-        "received_at": RECEIVED_AT,
-        "seq": 0,
-    }
-
-    chat_message = ChatMessage(**message_arguments)
+    chat_message = make_chat_message(
+        message_id=ORIGIN_MESSAGE_ID,
+        chat_id=request.chat_id,
+        sender=USER_ID,
+        text="NVDA price?",
+        reply_to=None,
+        received_at=RECEIVED_AT,
+        seq=0,
+    )
 
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "MessageReceived"
-
-    arguments["message"] = chat_message
-
-    event = MessageReceived(**arguments)
+    event = make_message_received(**arguments, message=chat_message)
 
     return event
 
@@ -561,65 +738,56 @@ def build_burst_collected(request: Request) -> BurstCollected:
     """Return a BurstCollected for the request's chat."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "BurstCollected"
-
-    arguments["user_id"] = USER_ID
-
-    arguments["message_ids"] = (ORIGIN_MESSAGE_ID,)
-
-    event = BurstCollected(**arguments)
+    event = make_burst_collected(
+        **arguments,
+        user_id=USER_ID,
+        message_ids=(ORIGIN_MESSAGE_ID,),
+    )
 
     return event
 
 
 def build_intake_decided(request: Request) -> IntakeDecided:
     """Return an IntakeDecided for the request's chat."""
-    decision_arguments: dict[str, Any] = {
-        "kind": "new",
-        "target_request_id": None,
-        "standalone_question": "What is the NVDA price?",
-        "tickers": ("NVDA",),
-        "depends_on": frozenset(),
-        "cost_class": "quick",
-        "confidence": "high",
-    }
-
-    intake_decision = IntakeDecision(**decision_arguments)
+    intake_decision = make_intake_decision(
+        kind="new",
+        target_request_id=None,
+        standalone_question="What is the NVDA price?",
+        tickers=("NVDA",),
+        depends_on=frozenset(),
+        cost_class="quick",
+        confidence="high",
+    )
 
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "IntakeDecided"
-
-    arguments["message_ids"] = (ORIGIN_MESSAGE_ID,)
-
-    arguments["decision"] = intake_decision
-
-    arguments["source"] = "rule"
-
-    arguments["model_call_id"] = None
-
-    event = IntakeDecided(**arguments)
+    event = make_intake_decided(
+        **arguments,
+        message_ids=(ORIGIN_MESSAGE_ID,),
+        decision=intake_decision,
+        source="rule",
+        model_call_id=None,
+    )
 
     return event
 
 
 def build_created_request(chat_id: str) -> Request:
     """Return a request in the shape a RequestCreated event carries."""
-    arguments: dict[str, Any] = {
-        "request_id": REQUEST_ID,
-        "chat_id": chat_id,
-        "requester": USER_ID,
-        "origin_message_id": ORIGIN_MESSAGE_ID,
-        "seq": 0,
-        "revision": 1,
-        "spec": BASE_SPEC,
-        "state": RequestState.QUEUED,
-        "depends_on": frozenset(),
-        "replaces": None,
-        "posted_revision": None,
-    }
-
-    request = Request(**arguments)
+    request = make_request(
+        request_id=REQUEST_ID,
+        chat_id=chat_id,
+        requester=USER_ID,
+        origin_message_id=ORIGIN_MESSAGE_ID,
+        seq=0,
+        revision=1,
+        spec=BASE_SPEC,
+        state=RequestState.QUEUED,
+        depends_on=frozenset(),
+        replaces=None,
+        posted_revision=None,
+        active_workers=NO_WORKERS,
+    )
 
     return request
 
@@ -630,11 +798,7 @@ def build_request_created(request: Request) -> RequestCreated:
 
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "RequestCreated"
-
-    arguments["request"] = created_request
-
-    event = RequestCreated(**arguments)
+    event = make_request_created(**arguments, request=created_request)
 
     return event
 
@@ -643,19 +807,14 @@ def build_request_amended_as(request: Request, mode: str, new_revision: int) -> 
     """Return a RequestAmended carrying one amendment mode and one new revision."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "RequestAmended"
-
-    arguments["request_id"] = request.request_id
-
-    arguments["new_revision"] = new_revision
-
-    arguments["new_spec"] = AMENDED_SPEC
-
-    arguments["amend_message_id"] = AMEND_MESSAGE_ID
-
-    arguments["mode"] = mode
-
-    event = RequestAmended(**arguments)
+    event = make_request_amended(
+        **arguments,
+        request_id=request.request_id,
+        new_revision=new_revision,
+        new_spec=AMENDED_SPEC,
+        amend_message_id=AMEND_MESSAGE_ID,
+        mode=mode,
+    )
 
     return event
 
@@ -673,15 +832,12 @@ def build_amend_rejected(request: Request) -> AmendRejected:
     """Return an AmendRejected naming a different follow-up request."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "AmendRejected"
-
-    arguments["request_id"] = request.request_id
-
-    arguments["reason"] = "the answer was already posted"
-
-    arguments["follow_up_request_id"] = FOLLOW_UP_REQUEST_ID
-
-    event = AmendRejected(**arguments)
+    event = make_amend_rejected(
+        **arguments,
+        request_id=request.request_id,
+        reason="already_posted",
+        follow_up_request_id=FOLLOW_UP_REQUEST_ID,
+    )
 
     return event
 
@@ -690,13 +846,11 @@ def build_request_cancelled(request: Request) -> RequestCancelled:
     """Return a RequestCancelled naming the message that cancelled the request."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "RequestCancelled"
-
-    arguments["request_id"] = request.request_id
-
-    arguments["cancel_message_id"] = AMEND_MESSAGE_ID
-
-    event = RequestCancelled(**arguments)
+    event = make_request_cancelled(
+        **arguments,
+        request_id=request.request_id,
+        cancel_message_id=AMEND_MESSAGE_ID,
+    )
 
     return event
 
@@ -705,69 +859,80 @@ def build_request_unblocked(request: Request) -> RequestUnblocked:
     """Return a RequestUnblocked for the request."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "RequestUnblocked"
-
-    arguments["request_id"] = request.request_id
-
-    event = RequestUnblocked(**arguments)
+    event = make_request_unblocked(**arguments, request_id=request.request_id)
 
     return event
 
 
-def build_request_failed(request: Request) -> RequestFailed:
-    """Return a RequestFailed for the request."""
+def build_request_requeued(request: Request) -> RequestRequeued:
+    """Return a RequestRequeued for the request."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "RequestFailed"
+    event = make_request_requeued(
+        **arguments,
+        request_id=request.request_id,
+        reason="crash_recovery",
+    )
 
-    arguments["request_id"] = request.request_id
+    return event
 
-    arguments["last_reason"] = "internal"
 
-    event = RequestFailed(**arguments)
+def build_worker_started_as(
+    request: Request, revision: int, worker_id: str, hedge: bool
+) -> WorkerStarted:
+    """Return a WorkerStarted naming one revision, one worker and one hedge decision."""
+    arguments = build_base_arguments(request)
+
+    event = make_worker_started(
+        **arguments,
+        request_id=request.request_id,
+        revision=revision,
+        attempt=1,
+        worker_id=worker_id,
+        hedge=hedge,
+    )
 
     return event
 
 
 def build_worker_started_at(request: Request, revision: int) -> WorkerStarted:
-    """Return a WorkerStarted naming one revision."""
-    arguments = build_base_arguments(request)
-
-    arguments["type"] = "WorkerStarted"
-
-    arguments["request_id"] = request.request_id
-
-    arguments["revision"] = revision
-
-    arguments["attempt"] = 1
-
-    arguments["worker_id"] = WORKER_ID
-
-    event = WorkerStarted(**arguments)
+    """Return a first worker's start naming one revision."""
+    event = build_worker_started_as(request, revision, WORKER_ID, False)
 
     return event
 
 
 def build_worker_started(request: Request) -> WorkerStarted:
-    """Return the canonical WorkerStarted, at the request's own revision."""
+    """Return the canonical WorkerStarted: a first worker at the request's own revision."""
     event = build_worker_started_at(request, request.revision)
 
     return event
 
 
-def build_worker_steered_at(request: Request, revision: int) -> WorkerSteered:
-    """Return a WorkerSteered naming one revision."""
+def build_hedge_started(request: Request) -> WorkerStarted:
+    """Return the start of a second worker hedging the one already running."""
+    event = build_worker_started_as(request, request.revision, HEDGE_WORKER_ID, True)
+
+    return event
+
+
+def build_worker_steered_from(request: Request, revision: int, worker_id: str) -> WorkerSteered:
+    """Return a WorkerSteered naming one revision and the worker it reached."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "WorkerSteered"
+    event = make_worker_steered(
+        **arguments,
+        request_id=request.request_id,
+        revision=revision,
+        worker_id=worker_id,
+    )
 
-    arguments["request_id"] = request.request_id
+    return event
 
-    arguments["revision"] = revision
 
-    arguments["worker_id"] = WORKER_ID
-
-    event = WorkerSteered(**arguments)
+def build_worker_steered_at(request: Request, revision: int) -> WorkerSteered:
+    """Return a WorkerSteered from the canonical worker, naming one revision."""
+    event = build_worker_steered_from(request, revision, WORKER_ID)
 
     return event
 
@@ -779,25 +944,28 @@ def build_worker_steered(request: Request) -> WorkerSteered:
     return event
 
 
-def build_worker_failed_at(request: Request, revision: int, will_retry: bool) -> WorkerFailed:
-    """Return a WorkerFailed naming one revision and one retry decision."""
+def build_worker_failed_from(
+    request: Request, revision: int, will_retry: bool, worker_id: str
+) -> WorkerFailed:
+    """Return a WorkerFailed naming one revision, one retry decision and the worker."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "WorkerFailed"
+    event = make_worker_failed(
+        **arguments,
+        request_id=request.request_id,
+        revision=revision,
+        attempt=1,
+        worker_id=worker_id,
+        reason="timeout",
+        will_retry=will_retry,
+    )
 
-    arguments["request_id"] = request.request_id
+    return event
 
-    arguments["revision"] = revision
 
-    arguments["attempt"] = 1
-
-    arguments["worker_id"] = WORKER_ID
-
-    arguments["reason"] = "timeout"
-
-    arguments["will_retry"] = will_retry
-
-    event = WorkerFailed(**arguments)
+def build_worker_failed_at(request: Request, revision: int, will_retry: bool) -> WorkerFailed:
+    """Return the canonical worker's failure, naming one revision and one retry decision."""
+    event = build_worker_failed_from(request, revision, will_retry, WORKER_ID)
 
     return event
 
@@ -813,42 +981,38 @@ def build_tool_called(request: Request) -> ToolCalled:
     """Return a ToolCalled for the request."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "ToolCalled"
+    event = make_tool_called(
+        **arguments,
+        request_id=request.request_id,
+        worker_id=WORKER_ID,
+        tool="price",
+        args_hash="hash-1",
+        cache_hit=False,
+    )
 
-    arguments["request_id"] = request.request_id
+    return event
 
-    arguments["worker_id"] = WORKER_ID
 
-    arguments["tool"] = "price"
+def build_result_ready_from(request: Request, revision: int, worker_id: str) -> ResultReady:
+    """Return a ResultReady naming one revision and the worker that produced it."""
+    arguments = build_base_arguments(request)
 
-    arguments["args_hash"] = "hash-1"
-
-    arguments["cache_hit"] = False
-
-    event = ToolCalled(**arguments)
+    event = make_result_ready(
+        **arguments,
+        request_id=request.request_id,
+        revision=revision,
+        worker_id=worker_id,
+        attempt=1,
+        answer="NVDA closed at 100.",
+        model_call_id=None,
+    )
 
     return event
 
 
 def build_result_ready_at(request: Request, revision: int) -> ResultReady:
-    """Return a ResultReady naming one revision."""
-    arguments = build_base_arguments(request)
-
-    arguments["type"] = "ResultReady"
-
-    arguments["request_id"] = request.request_id
-
-    arguments["revision"] = revision
-
-    arguments["worker_id"] = WORKER_ID
-
-    arguments["attempt"] = 1
-
-    arguments["answer"] = "NVDA closed at 100."
-
-    arguments["model_call_id"] = None
-
-    event = ResultReady(**arguments)
+    """Return the canonical worker's ResultReady, naming one revision."""
+    event = build_result_ready_from(request, revision, WORKER_ID)
 
     return event
 
@@ -864,15 +1028,12 @@ def build_result_discarded(request: Request) -> ResultDiscarded:
     """Return a ResultDiscarded for the request."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "ResultDiscarded"
-
-    arguments["request_id"] = request.request_id
-
-    arguments["revision"] = request.revision
-
-    arguments["reason"] = "stale_revision"
-
-    event = ResultDiscarded(**arguments)
+    event = make_result_discarded(
+        **arguments,
+        request_id=request.request_id,
+        revision=request.revision,
+        reason="stale_revision",
+    )
 
     return event
 
@@ -881,30 +1042,23 @@ def build_post_intended_as(request: Request, part: str, revision: int) -> PostIn
     """Return a PostIntended that names the request, one part and one revision."""
     post_key = f"{request.request_id}:{revision}:{part}"
 
-    payload_arguments: dict[str, Any] = {
-        "post_key": post_key,
-        "chat_id": request.chat_id,
-        "text": "NVDA closed at 100.",
-        "reply_to": ORIGIN_MESSAGE_ID,
-    }
-
-    payload = OutgoingPost(**payload_arguments)
+    payload = make_outgoing_post(
+        post_key=post_key,
+        chat_id=request.chat_id,
+        text="NVDA closed at 100.",
+        reply_to=ORIGIN_MESSAGE_ID,
+    )
 
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "PostIntended"
-
-    arguments["post_key"] = post_key
-
-    arguments["request_id"] = request.request_id
-
-    arguments["revision"] = revision
-
-    arguments["part"] = part
-
-    arguments["payload"] = payload
-
-    event = PostIntended(**arguments)
+    event = make_post_intended(
+        **arguments,
+        post_key=post_key,
+        request_id=request.request_id,
+        revision=revision,
+        part=part,
+        payload=payload,
+    )
 
     return event
 
@@ -913,30 +1067,23 @@ def build_unlinked_post_intended(request: Request, part: str) -> PostIntended:
     """Return a PostIntended that names no request and no revision at all."""
     post_key = f"{request.chat_id}:{part}"
 
-    payload_arguments: dict[str, Any] = {
-        "post_key": post_key,
-        "chat_id": request.chat_id,
-        "text": "working on it",
-        "reply_to": None,
-    }
-
-    payload = OutgoingPost(**payload_arguments)
+    payload = make_outgoing_post(
+        post_key=post_key,
+        chat_id=request.chat_id,
+        text="working on it",
+        reply_to=None,
+    )
 
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "PostIntended"
-
-    arguments["post_key"] = post_key
-
-    arguments["request_id"] = None
-
-    arguments["revision"] = None
-
-    arguments["part"] = part
-
-    arguments["payload"] = payload
-
-    event = PostIntended(**arguments)
+    event = make_post_intended(
+        **arguments,
+        post_key=post_key,
+        request_id=None,
+        revision=None,
+        part=part,
+        payload=payload,
+    )
 
     return event
 
@@ -952,13 +1099,13 @@ def build_post_confirmed(request: Request) -> PostConfirmed:
     """Return a PostConfirmed for the request's chat."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "PostConfirmed"
+    post_key = f"{request.request_id}:{request.revision}:full"
 
-    arguments["post_key"] = f"{request.request_id}:{request.revision}:full"
-
-    arguments["platform_message_id"] = "message-3"
-
-    event = PostConfirmed(**arguments)
+    event = make_post_confirmed(
+        **arguments,
+        post_key=post_key,
+        platform_message_id="message-3",
+    )
 
     return event
 
@@ -967,11 +1114,7 @@ def build_chatter_ignored(request: Request) -> ChatterIgnored:
     """Return a ChatterIgnored for the request's chat."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "ChatterIgnored"
-
-    arguments["message_id"] = ORIGIN_MESSAGE_ID
-
-    event = ChatterIgnored(**arguments)
+    event = make_chatter_ignored(**arguments, message_id=ORIGIN_MESSAGE_ID)
 
     return event
 
@@ -980,19 +1123,14 @@ def build_clarification_asked(request: Request) -> ClarificationAsked:
     """Return a ClarificationAsked for the request's chat."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "ClarificationAsked"
-
-    arguments["user_id"] = USER_ID
-
-    arguments["request_id"] = request.request_id
-
-    arguments["message_ids"] = (ORIGIN_MESSAGE_ID,)
-
-    arguments["question"] = "which five years?"
-
-    arguments["expires_at"] = EXPIRES_AT
-
-    event = ClarificationAsked(**arguments)
+    event = make_clarification_asked(
+        **arguments,
+        user_id=USER_ID,
+        request_id=request.request_id,
+        message_ids=(ORIGIN_MESSAGE_ID,),
+        question="which five years?",
+        expires_at=EXPIRES_AT,
+    )
 
     return event
 
@@ -1001,13 +1139,11 @@ def build_clarification_answered(request: Request) -> ClarificationAnswered:
     """Return a ClarificationAnswered for the request's chat."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "ClarificationAnswered"
-
-    arguments["user_id"] = USER_ID
-
-    arguments["answer_message_id"] = AMEND_MESSAGE_ID
-
-    event = ClarificationAnswered(**arguments)
+    event = make_clarification_answered(
+        **arguments,
+        user_id=USER_ID,
+        answer_message_id=AMEND_MESSAGE_ID,
+    )
 
     return event
 
@@ -1016,11 +1152,7 @@ def build_clarification_expired(request: Request) -> ClarificationExpired:
     """Return a ClarificationExpired for the request's chat."""
     arguments = build_base_arguments(request)
 
-    arguments["type"] = "ClarificationExpired"
-
-    arguments["user_id"] = USER_ID
-
-    event = ClarificationExpired(**arguments)
+    event = make_clarification_expired(**arguments, user_id=USER_ID)
 
     return event
 
@@ -1036,7 +1168,7 @@ CANONICAL_BUILDERS: dict[str, CanonicalBuilder] = {
     "AmendRejected": build_amend_rejected,
     "RequestCancelled": build_request_cancelled,
     "RequestUnblocked": build_request_unblocked,
-    "RequestFailed": build_request_failed,
+    "RequestRequeued": build_request_requeued,
     "WorkerStarted": build_worker_started,
     "WorkerSteered": build_worker_steered,
     "WorkerFailed": build_worker_failed,
@@ -1061,11 +1193,28 @@ def build_canonical_event(event_type: str, request: Request) -> Event:
     return event
 
 
+def expected_workers_for(request: Request, expectation: Expected) -> frozenset[str]:
+    """Return the worker set the matrix expects a cell to leave behind."""
+    named_workers = expectation.workers
+
+    if named_workers is None:
+        unchanged_workers = request.active_workers
+
+        return unchanged_workers
+
+    return named_workers
+
+
 def expected_request_for(request: Request, expectation: Expected) -> Request:
     """Return the request the matrix expects a state-changing cell to produce."""
+    target_workers = expected_workers_for(request, expectation)
+
     if expectation.kind == "posts":
         posted_request = evolve(
-            request, state=RequestState.POSTED, posted_revision=request.revision
+            request,
+            state=RequestState.POSTED,
+            posted_revision=request.revision,
+            active_workers=target_workers,
         )
 
         return posted_request
@@ -1073,13 +1222,19 @@ def expected_request_for(request: Request, expectation: Expected) -> Request:
     target_state = expectation.state
 
     if expectation.revision_delta == 0:
-        moved_request = evolve(request, state=target_state)
+        moved_request = evolve(request, state=target_state, active_workers=target_workers)
 
         return moved_request
 
     next_revision = request.revision + expectation.revision_delta
 
-    amended_request = evolve(request, state=target_state, revision=next_revision, spec=AMENDED_SPEC)
+    amended_request = evolve(
+        request,
+        state=target_state,
+        revision=next_revision,
+        spec=AMENDED_SPEC,
+        active_workers=target_workers,
+    )
 
     return amended_request
 
@@ -1216,25 +1371,27 @@ def test_telemetry_events_are_request_events_too() -> None:
     assert uncovered_names == frozenset()
 
 
-def test_matrix_expectation_table_covers_every_state_and_event_pair() -> None:
-    """The hand-written matrix holds one cell for all seven states by twenty-one types."""
-    table_keys = set(MATRIX_EXPECTATIONS.keys())
+def test_both_matrices_cover_every_pair_they_claim_to() -> None:
+    """The idle matrix is the whole grid and the busy matrix is every live state."""
+    idle_keys = set(IDLE_MATRIX.keys())
 
-    case_keys = set(MATRIX_CASES)
+    idle_cases = set(MATRIX_CASES)
 
-    missing_keys = case_keys - table_keys
+    assert sorted(idle_cases - idle_keys) == []
 
-    extra_keys = table_keys - case_keys
+    assert sorted(idle_keys - idle_cases) == []
 
-    sorted_missing = sorted(missing_keys)
+    assert len(IDLE_MATRIX) == 147
 
-    sorted_extra = sorted(extra_keys)
+    busy_keys = set(BUSY_MATRIX.keys())
 
-    assert sorted_missing == []
+    busy_cases = set(BUSY_MATRIX_CASES)
 
-    assert sorted_extra == []
+    assert sorted(busy_cases - busy_keys) == []
 
-    assert len(MATRIX_EXPECTATIONS) == 147
+    assert sorted(busy_keys - busy_cases) == []
+
+    assert len(BUSY_MATRIX) == 84
 
 
 def test_transitions_covers_exactly_the_legal_pairs() -> None:
@@ -1255,7 +1412,7 @@ def test_transitions_covers_exactly_the_legal_pairs() -> None:
 
     assert sorted_extra == [], "TRANSITIONS holds a pair the rule table does not allow"
 
-    assert len(EXPECTED_LEGAL_PAIRS) == 16
+    assert len(EXPECTED_LEGAL_PAIRS) == 17
 
 
 def test_every_transition_handler_is_callable() -> None:
@@ -1271,6 +1428,15 @@ def test_every_transition_handler_is_callable() -> None:
             uncallable_keys.append(one_key)
 
     assert uncallable_keys == []
+
+
+def test_worker_started_is_handled_in_two_states_for_two_reasons() -> None:
+    """A first start and a hedge are different rules, so they are different rows."""
+    queued_handler = TRANSITIONS[(RequestState.QUEUED, "WorkerStarted")]
+
+    running_handler = TRANSITIONS[(RequestState.RUNNING, "WorkerStarted")]
+
+    assert queued_handler is not running_handler
 
 
 def test_canonical_builder_table_covers_every_event_type() -> None:
@@ -1296,13 +1462,10 @@ def test_canonical_event_declares_the_type_it_is_filed_under(
     assert event.type == event_type
 
 
-@pytest.mark.parametrize(("state", "event_type"), MATRIX_CASES)
-def test_every_state_and_event_pair_is_decided(state: RequestState, event_type: str) -> None:
-    """Each of the 147 pairs produces the exact request the rule table says, or an error."""
-    expectation = MATRIX_EXPECTATIONS[(state, event_type)]
-
-    request = build_request_in(state)
-
+def assert_cell_is_decided(
+    request: Request, event_type: str, expectation: Expected, state: RequestState
+) -> None:
+    """Assert one matrix cell produces exactly the request, or the error, the table names."""
     event = build_canonical_event(event_type, request)
 
     if expectation.kind == "value_error":
@@ -1334,6 +1497,60 @@ def test_every_state_and_event_pair_is_decided(state: RequestState, event_type: 
     assert result == expected_request
 
 
+@pytest.mark.parametrize(("state", "event_type"), MATRIX_CASES)
+def test_every_pair_is_decided_for_a_request_with_no_worker(
+    state: RequestState, event_type: str
+) -> None:
+    """Each of the 147 pairs produces the exact request the idle table says, or an error."""
+    expectation = IDLE_MATRIX[(state, event_type)]
+
+    request = build_request_in(state)
+
+    assert_cell_is_decided(request, event_type, expectation, state)
+
+
+@pytest.mark.parametrize(("state", "event_type"), BUSY_MATRIX_CASES)
+def test_every_pair_is_decided_for_a_request_with_a_worker(
+    state: RequestState, event_type: str
+) -> None:
+    """Each of the 84 live pairs produces what the busy table says when the worker is tracked."""
+    expectation = BUSY_MATRIX[(state, event_type)]
+
+    request = build_busy_request_in(state)
+
+    assert_cell_is_decided(request, event_type, expectation, state)
+
+
+def test_the_two_matrices_disagree_about_the_three_worker_reports() -> None:
+    """The worker set, not the state, is what decides a report, so the two tables must differ.
+
+    This is the one place the two matrices are compared with each other, and it is an assertion
+    about the shape of the rules rather than about any code: if tracking a worker made no
+    difference to a report, one matrix would do and the whole hedge design would be inert.
+
+    Eleven of the twelve live cells differ. The twelfth is a steer on a RUNNING request, which
+    comes out unchanged either way for two unrelated reasons: an untracked steer is dropped, and
+    a tracked one is accepted and does nothing. That coincidence is named here, so a change that
+    made the two reasons diverge would be noticed rather than hidden inside a count.
+    """
+    differing_cells: list[tuple[RequestState, str]] = []
+
+    for one_state in NON_TERMINAL_STATES:
+        for one_type in EXPECTED_WORKER_REPORT_EVENT_NAMES:
+            idle_cell = IDLE_MATRIX[(one_state, one_type)]
+
+            busy_cell = BUSY_MATRIX[(one_state, one_type)]
+
+            if idle_cell != busy_cell:
+                differing_cells.append((one_state, one_type))
+
+    assert len(differing_cells) == 11
+
+    steering_a_running_worker = (RequestState.RUNNING, "WorkerSteered")
+
+    assert steering_a_running_worker not in differing_cells
+
+
 def test_waiting_request_unblocked_moves_to_queued() -> None:
     """WAITING plus RequestUnblocked queues the request."""
     request = build_request_in(RequestState.WAITING)
@@ -1344,40 +1561,42 @@ def test_waiting_request_unblocked_moves_to_queued() -> None:
 
     assert result.state == RequestState.QUEUED
 
-    assert result.revision == 3
+    assert result.revision == request.revision
 
-    assert result.posted_revision is None
+    assert result.spec == request.spec
 
 
 def test_waiting_request_unblocked_keeps_its_dependencies() -> None:
-    """Unblocking changes the state and nothing else, so the dependency list survives."""
+    """Queuing a request does not forget what it was waiting for."""
     request = build_waiting_request_with_a_dependency()
 
     event = build_request_unblocked(request)
 
     result = transition(request, event)
 
-    expected_request = evolve(request, state=RequestState.QUEUED)
+    assert result.state == RequestState.QUEUED
 
-    assert result == expected_request
-
-    assert result.depends_on == frozenset({DEPENDENCY_REQUEST_ID})
+    assert result.depends_on == request.depends_on
 
 
 def test_queued_worker_started_at_the_current_revision_runs() -> None:
-    """QUEUED plus WorkerStarted at the current revision starts the run."""
+    """QUEUED plus WorkerStarted runs the request and tracks the worker that started."""
     request = build_request_in(RequestState.QUEUED)
 
-    event = build_worker_started_at(request, 3)
+    event = build_worker_started(request)
 
     result = transition(request, event)
 
     assert result.state == RequestState.RUNNING
 
+    assert result.active_workers == frozenset({WORKER_ID})
+
+    assert result.revision == request.revision
+
 
 @pytest.mark.parametrize("revision", [1, 2, 4])
 def test_queued_worker_started_at_another_revision_is_illegal(revision: int) -> None:
-    """A WorkerStarted that names any revision but the current one is illegal."""
+    """A worker that started on a revision nobody is on now is a bug, not a race."""
     request = build_request_in(RequestState.QUEUED)
 
     event = build_worker_started_at(request, revision)
@@ -1386,11 +1605,95 @@ def test_queued_worker_started_at_another_revision_is_illegal(revision: int) -> 
         transition(request, event)
 
 
-def test_running_worker_steered_at_the_current_revision_keeps_running() -> None:
-    """RUNNING plus WorkerSteered at the current revision leaves the request running."""
+def test_a_queued_request_refuses_a_hedge() -> None:
+    """A hedge joins a worker that is already running, so there is nothing to join in QUEUED."""
+    request = build_request_in(RequestState.QUEUED)
+
+    event = build_hedge_started(request)
+
+    with pytest.raises(IllegalTransition):
+        transition(request, event)
+
+
+def test_a_queued_request_that_already_has_a_worker_refuses_a_first_start() -> None:
+    """A first start must find nothing running, which is what makes the worker set its own."""
+    request = build_busy_request_in(RequestState.QUEUED)
+
+    event = build_worker_started_as(request, request.revision, HEDGE_WORKER_ID, False)
+
+    with pytest.raises(IllegalTransition):
+        transition(request, event)
+
+
+def test_a_hedge_joins_the_worker_already_running() -> None:
+    """RUNNING plus a hedged WorkerStarted keeps running and tracks both workers."""
+    request = build_busy_request_in(RequestState.RUNNING)
+
+    event = build_hedge_started(request)
+
+    result = transition(request, event)
+
+    assert result.state == RequestState.RUNNING
+
+    assert result.active_workers == frozenset({WORKER_ID, HEDGE_WORKER_ID})
+
+    assert result.revision == request.revision
+
+    assert result.spec == request.spec
+
+
+def test_a_second_hedge_joins_a_pair_that_is_already_hedged() -> None:
+    """The rule is about the set being non-empty, not about there being exactly one worker."""
+    request = build_hedged_request_in(RequestState.RUNNING)
+
+    event = build_worker_started_as(request, request.revision, "worker-3", True)
+
+    result = transition(request, event)
+
+    assert result.active_workers == frozenset({WORKER_ID, HEDGE_WORKER_ID, "worker-3"})
+
+
+def test_a_running_request_refuses_a_second_worker_that_is_not_a_hedge() -> None:
+    """Two workers on one revision are a hedged pair on purpose or they are a bug."""
+    request = build_busy_request_in(RequestState.RUNNING)
+
+    event = build_worker_started_as(request, request.revision, HEDGE_WORKER_ID, False)
+
+    with pytest.raises(IllegalTransition):
+        transition(request, event)
+
+
+def test_a_running_request_with_no_worker_refuses_a_hedge() -> None:
+    """There is nothing to hedge against, so the start is refused rather than absorbed.
+
+    No fold reaches a RUNNING request with an empty worker set, because the only way into RUNNING
+    fills it. This one is built directly, which is the only way the guard is reachable and the
+    reason the guard is written as a condition rather than assumed away.
+    """
     request = build_request_in(RequestState.RUNNING)
 
-    event = build_worker_steered_at(request, 3)
+    event = build_hedge_started(request)
+
+    with pytest.raises(IllegalTransition):
+        transition(request, event)
+
+
+@pytest.mark.parametrize("revision", [1, 2, 4])
+def test_a_hedge_at_another_revision_is_illegal(revision: int) -> None:
+    """A hedge runs the same revision as the worker it is hedging, or it is not a hedge."""
+    request = build_busy_request_in(RequestState.RUNNING)
+
+    event = build_worker_started_as(request, revision, HEDGE_WORKER_ID, True)
+
+    with pytest.raises(IllegalTransition):
+        transition(request, event)
+
+
+def test_running_worker_steered_at_the_current_revision_keeps_running() -> None:
+    """A steer that reaches one of the request's own workers changes nothing at all."""
+    request = build_busy_request_in(RequestState.RUNNING)
+
+    event = build_worker_steered_at(request, request.revision)
 
     result = transition(request, event)
 
@@ -1399,8 +1702,8 @@ def test_running_worker_steered_at_the_current_revision_keeps_running() -> None:
 
 @pytest.mark.parametrize("revision", [1, 2, 4])
 def test_running_worker_steered_at_another_revision_is_illegal(revision: int) -> None:
-    """A WorkerSteered on a running request must name the revision the request is at."""
-    request = build_request_in(RequestState.RUNNING)
+    """A tracked worker steered on a revision nobody is on now is a bug, not a race."""
+    request = build_busy_request_in(RequestState.RUNNING)
 
     event = build_worker_steered_at(request, revision)
 
@@ -1409,26 +1712,73 @@ def test_running_worker_steered_at_another_revision_is_illegal(revision: int) ->
 
 
 def test_running_result_ready_at_the_current_revision_becomes_ready() -> None:
-    """RUNNING plus ResultReady at the current revision makes the answer available."""
-    request = build_request_in(RequestState.RUNNING)
+    """A tracked worker's answer for the current revision is the answer, and clears the set."""
+    request = build_busy_request_in(RequestState.RUNNING)
 
-    event = build_result_ready_at(request, 3)
+    event = build_result_ready(request)
 
     result = transition(request, event)
 
     assert result.state == RequestState.READY
 
-    assert result.revision == 3
+    assert result.active_workers == frozenset()
+
+    assert result.revision == request.revision
 
     assert result.posted_revision is None
 
 
+def test_the_first_half_of_a_hedged_pair_to_answer_clears_the_other() -> None:
+    """One answer ends the race, so the sibling is dropped here and cancelled by the actor."""
+    request = build_hedged_request_in(RequestState.RUNNING)
+
+    event = build_result_ready_from(request, request.revision, HEDGE_WORKER_ID)
+
+    result = transition(request, event)
+
+    assert result.state == RequestState.READY
+
+    assert result.active_workers == frozenset()
+
+
+@pytest.mark.parametrize("revision", [1, 2])
+def test_an_out_of_date_answer_from_the_last_worker_requeues_the_request(revision: int) -> None:
+    """A tracked worker answering an old revision leaves nothing running, so the request waits."""
+    request = build_busy_request_in(RequestState.RUNNING)
+
+    event = build_result_ready_at(request, revision)
+
+    result = transition(request, event)
+
+    assert result.state == RequestState.QUEUED
+
+    assert result.active_workers == frozenset()
+
+    assert result.revision == request.revision
+
+    assert result.spec == request.spec
+
+
+@pytest.mark.parametrize("revision", [1, 2])
+def test_an_out_of_date_answer_leaves_a_hedged_request_running(revision: int) -> None:
+    """The other half of the pair may still answer the revision that is current."""
+    request = build_hedged_request_in(RequestState.RUNNING)
+
+    event = build_result_ready_from(request, revision, HEDGE_WORKER_ID)
+
+    result = transition(request, event)
+
+    assert result.state == RequestState.RUNNING
+
+    assert result.active_workers == frozenset({WORKER_ID})
+
+
 @pytest.mark.parametrize("state", NON_TERMINAL_STATES)
 @pytest.mark.parametrize("revision", [1, 2])
-def test_stale_result_ready_leaves_a_non_terminal_request_unchanged(
+def test_an_out_of_date_answer_from_an_untracked_worker_changes_nothing(
     state: RequestState, revision: int
 ) -> None:
-    """A result for an older revision is stale, so the request does not move."""
+    """A worker the request is not tracking cannot move it, whatever revision it names."""
     request = build_request_in(state)
 
     event = build_result_ready_at(request, revision)
@@ -1439,9 +1789,9 @@ def test_stale_result_ready_leaves_a_non_terminal_request_unchanged(
 
 
 @pytest.mark.parametrize("state", NON_TERMINAL_STATES)
-def test_future_result_ready_on_a_non_terminal_request_is_illegal(state: RequestState) -> None:
-    """A result from a revision that does not exist yet is a bug, not a race."""
-    request = build_request_in(state)
+def test_a_future_result_from_a_tracked_worker_is_illegal(state: RequestState) -> None:
+    """A result past the current revision means the worker and the actor disagree: a bug."""
+    request = build_busy_request_in(state)
 
     event = build_result_ready_at(request, 4)
 
@@ -1449,34 +1799,72 @@ def test_future_result_ready_on_a_non_terminal_request_is_illegal(state: Request
         transition(request, event)
 
 
-def test_running_worker_failed_with_a_retry_returns_to_the_queue() -> None:
-    """RUNNING plus WorkerFailed that will retry puts the request back in the queue."""
-    request = build_request_in(RequestState.RUNNING)
+@pytest.mark.parametrize("state", ALL_STATES)
+def test_a_future_result_from_an_untracked_worker_changes_nothing(state: RequestState) -> None:
+    """The membership check is answered before the revision check, in every state.
 
-    event = build_worker_failed_at(request, 3, True)
+    The two clauses overlap for exactly this event, and the API file lists the untracked rule
+    first and says it holds "in any state including terminal". The conservative reading is the one
+    tested here: a report from a worker nothing is tracking is dropped before its revision is even
+    read, because the actor is not waiting on that worker and has no revision to disagree with it
+    about. If the implementation answers the revision clause first, this test fails rather than
+    the whole suite, which is why the ordering is pinned here and nowhere else.
+    """
+    request = build_request_in(state)
 
-    result = transition(request, event)
-
-    assert result.state == RequestState.QUEUED
-
-    assert result.revision == 3
-
-
-def test_running_worker_failed_without_a_retry_keeps_running() -> None:
-    """RUNNING plus a final WorkerFailed stays running until the RequestFailed follows."""
-    request = build_request_in(RequestState.RUNNING)
-
-    event = build_worker_failed_at(request, 3, False)
+    event = build_result_ready_at(request, 4)
 
     result = transition(request, event)
 
     assert result == request
 
 
+def test_running_worker_failed_from_the_last_worker_with_a_retry_requeues() -> None:
+    """Nothing is running and another attempt follows, so the request goes back in the queue."""
+    request = build_busy_request_in(RequestState.RUNNING)
+
+    event = build_worker_failed_at(request, request.revision, True)
+
+    result = transition(request, event)
+
+    assert result.state == RequestState.QUEUED
+
+    assert result.active_workers == frozenset()
+
+
+def test_running_worker_failed_from_the_last_worker_without_a_retry_fails() -> None:
+    """Nothing is running and no attempt follows, which is the only route to FAILED."""
+    request = build_busy_request_in(RequestState.RUNNING)
+
+    event = build_worker_failed_at(request, request.revision, False)
+
+    result = transition(request, event)
+
+    assert result.state == RequestState.FAILED
+
+    assert result.active_workers == frozenset()
+
+    assert result.posted_revision is None
+
+
+@pytest.mark.parametrize("will_retry", [True, False])
+def test_one_half_of_a_hedged_pair_failing_leaves_the_request_running(will_retry: bool) -> None:
+    """While another worker is live the retry flag decides nothing, because it may still answer."""
+    request = build_hedged_request_in(RequestState.RUNNING)
+
+    event = build_worker_failed_from(request, request.revision, will_retry, HEDGE_WORKER_ID)
+
+    result = transition(request, event)
+
+    assert result.state == RequestState.RUNNING
+
+    assert result.active_workers == frozenset({WORKER_ID})
+
+
 @pytest.mark.parametrize("revision", [1, 2, 4])
-def test_running_worker_failed_ignores_the_revision_it_names(revision: int) -> None:
-    """The rule table puts no revision guard on WorkerFailed, so any revision still retries."""
-    request = build_request_in(RequestState.RUNNING)
+def test_a_tracked_worker_failure_ignores_the_revision_it_names(revision: int) -> None:
+    """A failure is about one worker giving up, so it carries no revision guard at all."""
+    request = build_busy_request_in(RequestState.RUNNING)
 
     event = build_worker_failed_at(request, revision, True)
 
@@ -1485,64 +1873,273 @@ def test_running_worker_failed_ignores_the_revision_it_names(revision: int) -> N
     assert result.state == RequestState.QUEUED
 
 
-def test_running_request_failed_fails_the_request() -> None:
-    """RUNNING plus RequestFailed ends the request without an answer."""
-    request = build_request_in(RequestState.RUNNING)
+def test_running_request_requeued_returns_to_the_queue() -> None:
+    """RUNNING plus RequestRequeued is how recovery reclaims a request nothing will report on."""
+    request = build_busy_request_in(RequestState.RUNNING)
 
-    event = build_request_failed(request)
-
-    result = transition(request, event)
-
-    assert result.state == RequestState.FAILED
-
-    assert result.posted_revision is None
-
-
-@pytest.mark.parametrize("state", [RequestState.WAITING, RequestState.QUEUED])
-def test_in_place_amendment_keeps_the_state_and_replaces_the_spec(state: RequestState) -> None:
-    """WAITING or QUEUED plus an in-place amendment keeps the state at the next revision."""
-    request = build_request_in(state)
-
-    event = build_request_amended_as(request, "in_place", 4)
-
-    result = transition(request, event)
-
-    assert result.state == state
-
-    assert result.revision == 4
-
-    assert result.spec == AMENDED_SPEC
-
-    assert result.posted_revision is None
-
-
-def test_steer_amendment_keeps_a_running_request_running() -> None:
-    """RUNNING plus a steer amendment stays running at the next revision."""
-    request = build_request_in(RequestState.RUNNING)
-
-    event = build_request_amended_as(request, "steer", 4)
-
-    result = transition(request, event)
-
-    assert result.state == RequestState.RUNNING
-
-    assert result.revision == 4
-
-    assert result.spec == AMENDED_SPEC
-
-
-@pytest.mark.parametrize("state", [RequestState.RUNNING, RequestState.READY])
-def test_restart_amendment_returns_the_request_to_the_queue(state: RequestState) -> None:
-    """RUNNING or READY plus a restart amendment requeues the request at the next revision."""
-    request = build_request_in(state)
-
-    event = build_request_amended_as(request, "restart", 4)
+    event = build_request_requeued(request)
 
     result = transition(request, event)
 
     assert result.state == RequestState.QUEUED
 
-    assert result.revision == 4
+    assert result.active_workers == frozenset()
+
+    assert result.revision == request.revision
+
+    assert result.spec == request.spec
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        RequestState.WAITING,
+        RequestState.QUEUED,
+        RequestState.READY,
+        RequestState.POSTED,
+        RequestState.CANCELLED,
+        RequestState.FAILED,
+    ],
+)
+def test_request_requeued_outside_running_is_illegal(state: RequestState) -> None:
+    """Only a running request has a worker to lose, so only RUNNING may be re-queued."""
+    request = build_request_in(state)
+
+    event = build_request_requeued(request)
+
+    with pytest.raises(IllegalTransition):
+        transition(request, event)
+
+
+@pytest.mark.parametrize("event_type", EXPECTED_WORKER_REPORT_EVENT_NAMES)
+@pytest.mark.parametrize("state", ALL_STATES)
+def test_a_report_from_an_untracked_worker_changes_nothing_in_any_state(
+    state: RequestState, event_type: str
+) -> None:
+    """A worker that lost a race or was left behind is not an error, in any state at all.
+
+    This replaces part 1.4's rule that the three reports were absorbed only once the request was
+    terminal. A terminal request has no tracked worker, so that case is now one instance of this
+    one rather than a separate clause.
+    """
+    request = build_request_in(state)
+
+    event = build_canonical_event(event_type, request)
+
+    result = transition(request, event)
+
+    assert result == request
+
+
+@pytest.mark.parametrize("event_type", EXPECTED_WORKER_REPORT_EVENT_NAMES)
+@pytest.mark.parametrize("state", TERMINAL_STATES)
+def test_a_report_from_a_tracked_worker_on_a_finished_request_is_illegal(
+    state: RequestState, event_type: str
+) -> None:
+    """A finished request tracking a worker is a corrupt state, so the report is refused.
+
+    No fold can build one: every route into POSTED, CANCELLED and FAILED empties the worker set.
+    This request is built directly. The reading tested here is that the rule table decides, and
+    the table has no row for a report on a terminal state, so the answer is IllegalTransition
+    rather than silence. The alternative reading keeps part 1.4's terminal clause ahead of the
+    membership check and returns the request unchanged. Both agree on every reachable state, so
+    this is the single test that separates them, deliberately kept apart from the matrices.
+    """
+    request = build_busy_request_in(state)
+
+    event = build_canonical_event(event_type, request)
+
+    with pytest.raises(IllegalTransition):
+        transition(request, event)
+
+
+def test_a_steer_that_races_a_result_leaves_the_answer_standing() -> None:
+    """A steer and a result cross on the wire, and whichever lands second must not undo the first.
+
+    The worker is steered, answers, and the steer for the *same* revision arrives again from the
+    worker that has since been dropped. The late steer must change nothing: the answer is already
+    held and the request is READY, not RUNNING.
+    """
+    running_request = build_busy_request_in(RequestState.RUNNING)
+
+    steer_event = build_worker_steered_at(running_request, running_request.revision)
+
+    still_running = transition(running_request, steer_event)
+
+    assert still_running == running_request
+
+    result_event = build_result_ready(still_running)
+
+    ready_request = transition(still_running, result_event)
+
+    assert ready_request.state == RequestState.READY
+
+    assert ready_request.active_workers == frozenset()
+
+    late_steer = transition(ready_request, steer_event)
+
+    assert late_steer == ready_request
+
+
+def test_a_result_that_races_a_steer_the_other_way_round_also_stands() -> None:
+    """The same race with the two events swapped: the result lands and the steer is then stale."""
+    hedged_request = build_hedged_request_in(RequestState.RUNNING)
+
+    result_event = build_result_ready_from(hedged_request, hedged_request.revision, WORKER_ID)
+
+    ready_request = transition(hedged_request, result_event)
+
+    assert ready_request.state == RequestState.READY
+
+    sibling_steer = build_worker_steered_from(
+        ready_request, ready_request.revision, HEDGE_WORKER_ID
+    )
+
+    after_steer = transition(ready_request, sibling_steer)
+
+    assert after_steer == ready_request
+
+
+MISROUTED_EVENT_TYPES: list[str] = [
+    "RequestAmended",
+    "AmendRejected",
+    "RequestCancelled",
+    "RequestUnblocked",
+    "RequestRequeued",
+    "WorkerStarted",
+    "WorkerSteered",
+    "WorkerFailed",
+    "ToolCalled",
+    "ResultReady",
+    "ResultDiscarded",
+    "PostIntended",
+]
+
+
+@pytest.mark.parametrize("event_type", MISROUTED_EVENT_TYPES)
+@pytest.mark.parametrize("state", ALL_STATES)
+def test_an_event_that_names_another_request_raises_value_error(
+    state: RequestState, event_type: str
+) -> None:
+    """Handing one request another request's event is a caller bug, not a rejected move.
+
+    It cannot be reached through ``ChatState.apply``, which looks a request up by the event's own
+    id before calling here, so this is the only place the rule is observable at all.
+    """
+    request = build_request_in(state)
+
+    other_request = evolve(request, request_id=OTHER_REQUEST_ID)
+
+    event = build_canonical_event(event_type, other_request)
+
+    assert_raises_plain_value_error(request, event)
+
+
+@pytest.mark.parametrize("event_type", EXPECTED_WORKER_REPORT_EVENT_NAMES)
+def test_a_misrouted_worker_report_raises_before_the_membership_check(event_type: str) -> None:
+    """A report for another request names a worker this request has never heard of.
+
+    So the two clauses overlap, and the mis-route must be answered first: otherwise the report
+    would be silently absorbed as an untracked worker's, which is exactly the three event types
+    where losing the rule costs most.
+    """
+    request = build_busy_request_in(RequestState.RUNNING)
+
+    other_request = evolve(request, request_id=OTHER_REQUEST_ID)
+
+    event = build_canonical_event(event_type, other_request)
+
+    assert_raises_plain_value_error(request, event)
+
+
+def test_a_misrouted_telemetry_event_raises_rather_than_being_recorded() -> None:
+    """Telemetry changes nothing, but it still has to be about the request it was handed with.
+
+    The rule as written carries no exception for telemetry, so the mis-route check is ahead of
+    the telemetry short-circuit. That ordering is observable only here.
+    """
+    request = build_request_in(RequestState.RUNNING)
+
+    other_request = evolve(request, request_id=OTHER_REQUEST_ID)
+
+    event = build_tool_called(other_request)
+
+    assert_raises_plain_value_error(request, event)
+
+
+@pytest.mark.parametrize("state", ALL_STATES)
+def test_a_post_that_names_no_request_is_not_a_misroute(state: RequestState) -> None:
+    """A chat-wide post carries no request id at all, so it is not addressed to another one."""
+    request = build_request_in(state)
+
+    event = build_unlinked_post_intended(request, "ack")
+
+    result = transition(request, event)
+
+    assert result == request
+
+
+@pytest.mark.parametrize("state", [RequestState.WAITING, RequestState.QUEUED])
+def test_in_place_amendment_keeps_the_state_and_replaces_the_spec(state: RequestState) -> None:
+    """An amendment before a worker starts replaces the question in place."""
+    request = build_request_in(state)
+
+    event = build_request_amended(request)
+
+    result = transition(request, event)
+
+    assert result.state == state
+
+    assert result.revision == request.revision + 1
+
+    assert result.spec == AMENDED_SPEC
+
+    assert result.active_workers == frozenset()
+
+
+def test_steer_amendment_keeps_a_running_request_running_and_its_workers_live() -> None:
+    """A steered amendment reaches the workers already running, so none of them is dropped."""
+    request = build_hedged_request_in(RequestState.RUNNING)
+
+    event = build_request_amended_as(request, "steer", request.revision + 1)
+
+    result = transition(request, event)
+
+    assert result.state == RequestState.RUNNING
+
+    assert result.revision == request.revision + 1
+
+    assert result.spec == AMENDED_SPEC
+
+    assert result.active_workers == request.active_workers
+
+
+def test_restart_amendment_throws_the_running_workers_away() -> None:
+    """A restart runs the request again from the queue, so nothing it was running survives."""
+    request = build_hedged_request_in(RequestState.RUNNING)
+
+    event = build_request_amended_as(request, "restart", request.revision + 1)
+
+    result = transition(request, event)
+
+    assert result.state == RequestState.QUEUED
+
+    assert result.revision == request.revision + 1
+
+    assert result.active_workers == frozenset()
+
+
+def test_restart_amendment_returns_a_ready_request_to_the_queue() -> None:
+    """An amendment to an answer that has not been posted throws the answer away."""
+    request = build_request_in(RequestState.READY)
+
+    event = build_request_amended_as(request, "restart", request.revision + 1)
+
+    result = transition(request, event)
+
+    assert result.state == RequestState.QUEUED
+
+    assert result.revision == request.revision + 1
 
     assert result.spec == AMENDED_SPEC
 
@@ -1551,26 +2148,30 @@ def test_restart_amendment_returns_the_request_to_the_queue(state: RequestState)
 def test_every_allowed_amendment_lands_in_its_table_state(
     state: RequestState, mode: str, target_state: RequestState
 ) -> None:
-    """Each allowed state and mode pair lands where the hand-written table says it does."""
-    request = build_request_in(state)
+    """Every allowed amendment mode lands in the state and worker set the table names."""
+    request = build_busy_request_in(state)
 
-    event = build_request_amended_as(request, mode, 4)
+    event = build_request_amended_as(request, mode, request.revision + 1)
 
     result = transition(request, event)
 
-    expected_request = evolve(request, state=target_state, revision=4, spec=AMENDED_SPEC)
+    assert result.state == target_state
 
-    assert result == expected_request
+    assert result.revision == request.revision + 1
+
+    expected_workers = AMEND_TARGET_WORKERS[(state, mode)]
+
+    assert result.active_workers == expected_workers
 
 
 @pytest.mark.parametrize(("state", "mode"), ILLEGAL_AMEND_CASES)
 def test_an_amendment_mode_the_state_does_not_allow_is_illegal(
     state: RequestState, mode: str
 ) -> None:
-    """Every state and mode pair outside the rule table raises, at the right next revision."""
-    request = build_request_in(state)
+    """Every ``(state, mode)`` pair outside the rule table is refused."""
+    request = build_busy_request_in(state)
 
-    event = build_request_amended_as(request, mode, 4)
+    event = build_request_amended_as(request, mode, request.revision + 1)
 
     with pytest.raises(IllegalTransition):
         transition(request, event)
@@ -1581,7 +2182,7 @@ def test_an_amendment_mode_the_state_does_not_allow_is_illegal(
 def test_an_amendment_that_skips_or_repeats_a_revision_is_illegal(
     state: RequestState, new_revision: int
 ) -> None:
-    """An amendment must claim exactly one revision more than the request already has."""
+    """An amendment names the very next revision, so a skip or a repeat is refused."""
     request = build_request_in(state)
 
     event = build_request_amended_as(request, "in_place", new_revision)
@@ -1591,7 +2192,7 @@ def test_an_amendment_that_skips_or_repeats_a_revision_is_illegal(
 
 
 def test_posted_amend_rejected_stays_posted() -> None:
-    """POSTED plus AmendRejected records the rejection and leaves the request posted."""
+    """A posted request absorbs an AmendRejected without changing at all."""
     request = build_request_in(RequestState.POSTED)
 
     event = build_amend_rejected(request)
@@ -1600,9 +2201,11 @@ def test_posted_amend_rejected_stays_posted() -> None:
 
     assert result == request
 
-    assert result.state == RequestState.POSTED
+
+AMEND_REJECTED_REASONS: list[str] = ["already_posted", "request_terminal"]
 
 
+@pytest.mark.parametrize("reason", AMEND_REJECTED_REASONS)
 @pytest.mark.parametrize(
     "state",
     [
@@ -1614,11 +2217,26 @@ def test_posted_amend_rejected_stays_posted() -> None:
         RequestState.FAILED,
     ],
 )
-def test_amend_rejected_outside_posted_is_illegal(state: RequestState) -> None:
-    """An amendment is only ever rejected because the answer was posted."""
+def test_amend_rejected_outside_posted_is_illegal(state: RequestState, reason: str) -> None:
+    """POSTED is the only state an AmendRejected is legal in, whichever cause it names.
+
+    ``request_terminal`` was added to the reason's closed set in this part, which names a cause -
+    the request was cancelled or failed - that the rule table still refuses. The table was not
+    widened, because the requirement says every other row stands and widening it would invent a
+    transition nobody specified. So the literal exists and no legal history can carry it today,
+    and that choice is pinned here rather than left to be rediscovered: a later part that decides
+    what an amend on a terminal request produces will have to change this test on purpose.
+    """
     request = build_request_in(state)
 
-    event = build_amend_rejected(request)
+    arguments = build_base_arguments(request)
+
+    event = make_amend_rejected(
+        **arguments,
+        request_id=request.request_id,
+        reason=reason,
+        follow_up_request_id=FOLLOW_UP_REQUEST_ID,
+    )
 
     with pytest.raises(IllegalTransition):
         transition(request, event)
@@ -1626,8 +2244,8 @@ def test_amend_rejected_outside_posted_is_illegal(state: RequestState) -> None:
 
 @pytest.mark.parametrize("state", NON_TERMINAL_STATES)
 def test_cancel_from_any_earlier_state_cancels(state: RequestState) -> None:
-    """A cancel is legal from every state before the answer is posted."""
-    request = build_request_in(state)
+    """Any request that has not finished can be cancelled, and loses its workers when it is."""
+    request = build_busy_request_in(state)
 
     event = build_request_cancelled(request)
 
@@ -1635,14 +2253,16 @@ def test_cancel_from_any_earlier_state_cancels(state: RequestState) -> None:
 
     assert result.state == RequestState.CANCELLED
 
-    assert result.revision == 3
+    assert result.active_workers == frozenset()
+
+    assert result.revision == request.revision
 
     assert result.posted_revision is None
 
 
 @pytest.mark.parametrize("state", TERMINAL_STATES)
 def test_cancel_on_a_terminal_request_is_illegal(state: RequestState) -> None:
-    """There is nothing left to cancel once a request has ended."""
+    """A finished request cannot be cancelled, whichever way it finished."""
     request = build_request_in(state)
 
     event = build_request_cancelled(request)
@@ -1652,23 +2272,25 @@ def test_cancel_on_a_terminal_request_is_illegal(state: RequestState) -> None:
 
 
 def test_ready_full_post_at_the_current_revision_posts() -> None:
-    """READY plus a full PostIntended at the current revision posts the answer."""
+    """READY plus a full post ends the request, recording the revision the chat was told."""
     request = build_request_in(RequestState.READY)
 
-    event = build_post_intended_as(request, "full", 3)
+    event = build_post_intended(request)
 
     result = transition(request, event)
 
     assert result.state == RequestState.POSTED
 
-    assert result.revision == 3
+    assert result.posted_revision == request.revision
 
-    assert result.posted_revision == 3
+    assert result.revision == request.revision
+
+    assert result.active_workers == frozenset()
 
 
 @pytest.mark.parametrize("revision", [1, 2, 4])
 def test_ready_full_post_at_another_revision_is_illegal(revision: int) -> None:
-    """A full post must name the revision the ready answer belongs to."""
+    """Only the revision that is current may be posted."""
     request = build_request_in(RequestState.READY)
 
     event = build_post_intended_as(request, "full", revision)
@@ -1716,27 +2338,12 @@ def test_telemetry_changes_nothing_in_any_state(state: RequestState, event_type:
     assert result == request
 
 
-@pytest.mark.parametrize("event_type", EXPECTED_LATE_WORKER_EVENT_NAMES)
-@pytest.mark.parametrize("state", TERMINAL_STATES)
-def test_a_late_worker_event_on_a_terminal_request_changes_nothing(
-    state: RequestState, event_type: str
-) -> None:
-    """A worker that lost the race is not an error, so its event is simply dropped."""
-    request = build_request_in(state)
-
-    event = build_canonical_event(event_type, request)
-
-    result = transition(request, event)
-
-    assert result == request
-
-
 @pytest.mark.parametrize(
     "event_type",
     [
         "RequestCreated",
         "RequestUnblocked",
-        "RequestFailed",
+        "RequestRequeued",
         "WorkerStarted",
         "PostIntended",
         "RequestCancelled",
@@ -1746,7 +2353,7 @@ def test_a_late_worker_event_on_a_terminal_request_changes_nothing(
 def test_any_other_event_on_a_terminal_request_is_illegal(
     state: RequestState, event_type: str
 ) -> None:
-    """Only the three late worker events survive a terminal request."""
+    """Only a report from a worker the request is not tracking survives a terminal request."""
     request = build_request_in(state)
 
     event = build_canonical_event(event_type, request)
@@ -1768,24 +2375,45 @@ def test_a_chat_level_event_raises_value_error_in_every_state(
     assert_raises_plain_value_error(request, event)
 
 
-@pytest.mark.parametrize("revision", [1, 2, 3, 4])
 @pytest.mark.parametrize("state", TERMINAL_STATES)
-def test_the_terminal_check_runs_before_the_stale_result_check(
-    state: RequestState, revision: int
-) -> None:
-    """A late ResultReady on a terminal request is dropped whatever revision it names."""
+def test_the_telemetry_check_runs_before_the_state_is_read(state: RequestState) -> None:
+    """A ToolCalled on a terminal request is dropped rather than rejected."""
     request = build_request_in(state)
 
-    event = build_result_ready_at(request, revision)
+    event = build_tool_called(request)
 
     result = transition(request, event)
 
     assert result == request
 
 
+@pytest.mark.parametrize("state", TERMINAL_STATES)
+def test_the_partial_post_check_runs_before_the_state_is_read(state: RequestState) -> None:
+    """An ack or status post on a terminal request is dropped rather than rejected."""
+    request = build_request_in(state)
+
+    event = build_post_intended_as(request, "status", request.revision)
+
+    result = transition(request, event)
+
+    assert result == request
+
+
+@pytest.mark.parametrize("state", TERMINAL_STATES)
+def test_the_chat_event_check_runs_before_the_state_is_read(state: RequestState) -> None:
+    """A chat-level event is a caller bug even when the request has already ended."""
+    request = build_request_in(state)
+
+    event = build_post_confirmed(request)
+
+    assert_raises_plain_value_error(request, event)
+
+
 @pytest.mark.parametrize("state", [RequestState.WAITING, RequestState.QUEUED, RequestState.READY])
-def test_the_stale_result_check_runs_before_the_transition_lookup(state: RequestState) -> None:
-    """A stale result is dropped even in states the transition table never mentions it in."""
+def test_an_untracked_report_is_dropped_in_states_the_table_never_mentions_it_in(
+    state: RequestState,
+) -> None:
+    """The membership check is answered before the table is consulted at all."""
     request = build_request_in(state)
 
     lookup_key = (state, "ResultReady")
@@ -1799,54 +2427,17 @@ def test_the_stale_result_check_runs_before_the_transition_lookup(state: Request
     assert result == request
 
 
-@pytest.mark.parametrize("state", TERMINAL_STATES)
-def test_the_telemetry_check_runs_before_the_terminal_check(state: RequestState) -> None:
-    """A ToolCalled on a terminal request is dropped rather than rejected."""
-    request = build_request_in(state)
-
-    event = build_tool_called(request)
-
-    result = transition(request, event)
-
-    assert result == request
-
-
-@pytest.mark.parametrize("state", TERMINAL_STATES)
-def test_the_partial_post_check_runs_before_the_terminal_check(state: RequestState) -> None:
-    """An ack or status post on a terminal request is dropped rather than rejected."""
-    request = build_request_in(state)
-
-    event = build_post_intended_as(request, "status", request.revision)
-
-    result = transition(request, event)
-
-    assert result == request
-
-
-@pytest.mark.parametrize("state", TERMINAL_STATES)
-def test_the_chat_event_check_runs_before_the_terminal_check(state: RequestState) -> None:
-    """A chat-level event is a caller bug even when the request has already ended."""
-    request = build_request_in(state)
-
-    event = build_post_confirmed(request)
-
-    assert_raises_plain_value_error(request, event)
-
-
 def test_create_accepts_a_queued_request_without_dependencies() -> None:
     """A request with nothing to wait for starts queued at its first revision."""
     request = build_created_request(CHAT_ID)
 
-    arguments: dict[str, Any] = {
-        "type": "RequestCreated",
-        "event_id": "event-1",
-        "chat_id": CHAT_ID,
-        "at": AT,
-        "causation_id": None,
-        "request": request,
-    }
-
-    event = RequestCreated(**arguments)
+    event = make_request_created(
+        event_id="event-1",
+        chat_id=CHAT_ID,
+        at=AT,
+        causation_id=None,
+        request=request,
+    )
 
     result = create(event)
 
@@ -1861,32 +2452,28 @@ def test_create_accepts_a_queued_request_without_dependencies() -> None:
 
 def test_create_accepts_a_waiting_request_with_dependencies() -> None:
     """A request that depends on another starts waiting at its first revision."""
-    arguments: dict[str, Any] = {
-        "request_id": REQUEST_ID,
-        "chat_id": CHAT_ID,
-        "requester": USER_ID,
-        "origin_message_id": ORIGIN_MESSAGE_ID,
-        "seq": 0,
-        "revision": 1,
-        "spec": BASE_SPEC,
-        "state": RequestState.WAITING,
-        "depends_on": frozenset({DEPENDENCY_REQUEST_ID}),
-        "replaces": None,
-        "posted_revision": None,
-    }
+    request = make_request(
+        request_id=REQUEST_ID,
+        chat_id=CHAT_ID,
+        requester=USER_ID,
+        origin_message_id=ORIGIN_MESSAGE_ID,
+        seq=0,
+        revision=1,
+        spec=BASE_SPEC,
+        state=RequestState.WAITING,
+        depends_on=frozenset({DEPENDENCY_REQUEST_ID}),
+        replaces=None,
+        posted_revision=None,
+        active_workers=NO_WORKERS,
+    )
 
-    request = Request(**arguments)
-
-    event_arguments: dict[str, Any] = {
-        "type": "RequestCreated",
-        "event_id": "event-1",
-        "chat_id": CHAT_ID,
-        "at": AT,
-        "causation_id": None,
-        "request": request,
-    }
-
-    event = RequestCreated(**event_arguments)
+    event = make_request_created(
+        event_id="event-1",
+        chat_id=CHAT_ID,
+        at=AT,
+        causation_id=None,
+        request=request,
+    )
 
     result = create(event)
 
@@ -1914,21 +2501,20 @@ def test_create_rejects_a_state_that_disagrees_with_the_dependencies(
     state: RequestState, dependencies: frozenset[str]
 ) -> None:
     """A created request is WAITING exactly when it has something to wait for."""
-    arguments: dict[str, Any] = {
-        "request_id": REQUEST_ID,
-        "chat_id": CHAT_ID,
-        "requester": USER_ID,
-        "origin_message_id": ORIGIN_MESSAGE_ID,
-        "seq": 0,
-        "revision": 1,
-        "spec": BASE_SPEC,
-        "state": state,
-        "depends_on": dependencies,
-        "replaces": None,
-        "posted_revision": None,
-    }
-
-    request = Request(**arguments)
+    request = make_request(
+        request_id=REQUEST_ID,
+        chat_id=CHAT_ID,
+        requester=USER_ID,
+        origin_message_id=ORIGIN_MESSAGE_ID,
+        seq=0,
+        revision=1,
+        spec=BASE_SPEC,
+        state=state,
+        depends_on=dependencies,
+        replaces=None,
+        posted_revision=None,
+        active_workers=frozenset(),
+    )
 
     event = build_inconsistent_request_created(request)
 
@@ -1943,26 +2529,71 @@ def test_create_rejects_a_state_that_disagrees_with_the_dependencies(
 @pytest.mark.parametrize("revision", [2, 3, 7])
 def test_create_rejects_a_request_past_its_first_revision(revision: int) -> None:
     """A created request has never been amended, so it is always at revision one."""
-    arguments: dict[str, Any] = {
-        "request_id": REQUEST_ID,
-        "chat_id": CHAT_ID,
-        "requester": USER_ID,
-        "origin_message_id": ORIGIN_MESSAGE_ID,
-        "seq": 0,
-        "revision": revision,
-        "spec": BASE_SPEC,
-        "state": RequestState.QUEUED,
-        "depends_on": frozenset(),
-        "replaces": None,
-        "posted_revision": None,
-    }
-
-    request = Request(**arguments)
+    request = make_request(
+        request_id=REQUEST_ID,
+        chat_id=CHAT_ID,
+        requester=USER_ID,
+        origin_message_id=ORIGIN_MESSAGE_ID,
+        seq=0,
+        revision=revision,
+        spec=BASE_SPEC,
+        state=RequestState.QUEUED,
+        depends_on=frozenset(),
+        replaces=None,
+        posted_revision=None,
+        active_workers=frozenset(),
+    )
 
     event = build_inconsistent_request_created(request)
 
     with pytest.raises(IllegalTransition):
         create(event)
+
+
+def test_create_rejects_a_request_that_already_has_a_worker() -> None:
+    """A created request has never run, so ``create`` refuses one that arrives with a worker.
+
+    ``RequestCreated`` refuses it first, so this guard is reachable only by bypassing the event's
+    own validation, which is what ``model_construct`` is for here. It is defence in depth rather
+    than a second statement of the rule: the rule's home is the event, so that an event carrying
+    a live worker can never be appended and then fail when it is folded.
+    """
+    busy_request = make_request(
+        request_id=REQUEST_ID,
+        chat_id=CHAT_ID,
+        requester=USER_ID,
+        origin_message_id=ORIGIN_MESSAGE_ID,
+        seq=0,
+        revision=1,
+        spec=BASE_SPEC,
+        state=RequestState.QUEUED,
+        depends_on=frozenset(),
+        replaces=None,
+        posted_revision=None,
+        active_workers=frozenset({WORKER_ID}),
+    )
+
+    event = build_inconsistent_request_created(busy_request)
+
+    with pytest.raises(IllegalTransition):
+        create(event)
+
+
+def test_create_accepts_a_request_tracking_no_workers() -> None:
+    """The positive half of the same rule, which is the shape every real creation has."""
+    request = build_created_request(CHAT_ID)
+
+    event = make_request_created(
+        event_id="event-1",
+        chat_id=CHAT_ID,
+        at=AT,
+        causation_id=None,
+        request=request,
+    )
+
+    created_request = create(event)
+
+    assert created_request.active_workers == frozenset()
 
 
 def test_illegal_transition_is_a_domain_error() -> None:
@@ -2024,109 +2655,106 @@ def test_illegal_transition_is_constructible_from_its_three_fields() -> None:
     assert "the worker already ran" in message
 
 
-EXPECTED_TOKENS_BY_STATE: dict[RequestState, list[str]] = {
-    RequestState.WAITING: [
-        "tool_called",
-        "result_discarded",
-        "post_partial",
-        "stale_result_ready",
-        "unblock",
-        "amend_in_place",
-        "cancel",
-    ],
-    RequestState.QUEUED: [
-        "tool_called",
-        "result_discarded",
-        "post_partial",
-        "stale_result_ready",
-        "worker_started",
-        "amend_in_place",
-        "cancel",
-    ],
-    RequestState.RUNNING: [
-        "tool_called",
-        "result_discarded",
-        "post_partial",
-        "stale_result_ready",
-        "worker_steered",
-        "result_ready",
-        "worker_failed_retry",
-        "worker_failed_final",
-        "request_failed",
-        "amend_steer",
-        "amend_restart",
-        "cancel",
-    ],
-    RequestState.READY: [
-        "tool_called",
-        "result_discarded",
-        "post_partial",
-        "stale_result_ready",
-        "amend_restart",
-        "cancel",
-        "post_full",
-    ],
-    RequestState.POSTED: [
-        "tool_called",
-        "result_discarded",
-        "post_partial",
-        "late_result_ready",
-        "late_worker_failed",
-        "late_worker_steered",
-        "amend_rejected",
-    ],
-    RequestState.CANCELLED: [
-        "tool_called",
-        "result_discarded",
-        "post_partial",
-        "late_result_ready",
-        "late_worker_failed",
-        "late_worker_steered",
-    ],
-    RequestState.FAILED: [
-        "tool_called",
-        "result_discarded",
-        "post_partial",
-        "late_result_ready",
-        "late_worker_failed",
-        "late_worker_steered",
-    ],
+BASE_TOKENS: list[str] = [
+    "tool_called",
+    "result_discarded",
+    "post_partial",
+    "untracked_result_ready",
+    "untracked_worker_failed",
+    "untracked_worker_steered",
+]
+
+
+def tokens_with(extra_tokens: list[str]) -> list[str]:
+    """Return the steps every state allows, plus the ones one state adds to them."""
+    collected_tokens: list[str] = []
+
+    for one_token in BASE_TOKENS:
+        collected_tokens.append(one_token)
+
+    for one_token in extra_tokens:
+        collected_tokens.append(one_token)
+
+    return collected_tokens
+
+
+IDLE_TOKENS_BY_STATE: dict[RequestState, list[str]] = {
+    RequestState.WAITING: tokens_with(["unblock", "amend_in_place", "cancel"]),
+    RequestState.QUEUED: tokens_with(["worker_started", "amend_in_place", "cancel"]),
+    RequestState.RUNNING: tokens_with(["requeue", "amend_steer", "amend_restart", "cancel"]),
+    RequestState.READY: tokens_with(["amend_restart", "cancel", "post_full"]),
+    RequestState.POSTED: tokens_with(["amend_rejected"]),
+    RequestState.CANCELLED: tokens_with([]),
+    RequestState.FAILED: tokens_with([]),
 }
 
-UNCHANGED_TOKEN_CASES: list[tuple[str, RequestState]] = [
-    ("tool_called", RequestState.RUNNING),
-    ("tool_called", RequestState.POSTED),
-    ("result_discarded", RequestState.RUNNING),
-    ("result_discarded", RequestState.CANCELLED),
-    ("post_partial", RequestState.READY),
-    ("post_partial", RequestState.FAILED),
-    ("stale_result_ready", RequestState.QUEUED),
-    ("stale_result_ready", RequestState.RUNNING),
-    ("late_result_ready", RequestState.POSTED),
-    ("late_result_ready", RequestState.CANCELLED),
-    ("late_result_ready", RequestState.FAILED),
-    ("late_worker_failed", RequestState.POSTED),
-    ("late_worker_failed", RequestState.FAILED),
-    ("late_worker_steered", RequestState.CANCELLED),
-    ("amend_rejected", RequestState.POSTED),
+BUSY_TOKENS_BY_STATE: dict[RequestState, list[str]] = {
+    RequestState.WAITING: tokens_with(["unblock", "amend_in_place", "cancel"]),
+    RequestState.QUEUED: tokens_with(["amend_in_place", "cancel"]),
+    RequestState.RUNNING: tokens_with(
+        [
+            "hedge_started",
+            "worker_steered",
+            "result_ready",
+            "worker_failed_retry",
+            "worker_failed_final",
+            "old_result_ready",
+            "requeue",
+            "amend_steer",
+            "amend_restart",
+            "cancel",
+        ]
+    ),
+    RequestState.READY: tokens_with(["amend_restart", "cancel", "post_full"]),
+    RequestState.POSTED: tokens_with(["amend_rejected"]),
+    RequestState.CANCELLED: tokens_with([]),
+    RequestState.FAILED: tokens_with([]),
+}
+
+UNCHANGED_TOKEN_CASES: list[tuple[str, RequestState, int]] = [
+    ("tool_called", RequestState.RUNNING, 1),
+    ("tool_called", RequestState.POSTED, 0),
+    ("result_discarded", RequestState.RUNNING, 1),
+    ("result_discarded", RequestState.CANCELLED, 0),
+    ("post_partial", RequestState.READY, 0),
+    ("post_partial", RequestState.FAILED, 0),
+    ("untracked_result_ready", RequestState.QUEUED, 0),
+    ("untracked_result_ready", RequestState.RUNNING, 1),
+    ("untracked_result_ready", RequestState.CANCELLED, 0),
+    ("untracked_worker_failed", RequestState.RUNNING, 1),
+    ("untracked_worker_failed", RequestState.POSTED, 0),
+    ("untracked_worker_failed", RequestState.FAILED, 0),
+    ("untracked_worker_steered", RequestState.RUNNING, 1),
+    ("untracked_worker_steered", RequestState.WAITING, 0),
+    ("untracked_worker_steered", RequestState.CANCELLED, 0),
+    ("amend_rejected", RequestState.POSTED, 0),
 ]
 
-PROGRESS_TOKEN_CASES: list[tuple[str, RequestState]] = [
-    ("unblock", RequestState.WAITING),
-    ("worker_started", RequestState.QUEUED),
-    ("worker_steered", RequestState.RUNNING),
-    ("result_ready", RequestState.RUNNING),
-    ("worker_failed_retry", RequestState.RUNNING),
-    ("worker_failed_final", RequestState.RUNNING),
-    ("request_failed", RequestState.RUNNING),
-    ("amend_in_place", RequestState.WAITING),
-    ("amend_in_place", RequestState.QUEUED),
-    ("amend_steer", RequestState.RUNNING),
-    ("amend_restart", RequestState.RUNNING),
-    ("amend_restart", RequestState.READY),
-    ("cancel", RequestState.RUNNING),
-    ("post_full", RequestState.READY),
+PROGRESS_TOKEN_CASES: list[tuple[str, RequestState, int]] = [
+    ("unblock", RequestState.WAITING, 0),
+    ("worker_started", RequestState.QUEUED, 0),
+    ("hedge_started", RequestState.RUNNING, 1),
+    ("hedge_started", RequestState.RUNNING, 2),
+    ("worker_steered", RequestState.RUNNING, 1),
+    ("result_ready", RequestState.RUNNING, 1),
+    ("result_ready", RequestState.RUNNING, 2),
+    ("old_result_ready", RequestState.RUNNING, 1),
+    ("old_result_ready", RequestState.RUNNING, 2),
+    ("worker_failed_retry", RequestState.RUNNING, 1),
+    ("worker_failed_retry", RequestState.RUNNING, 2),
+    ("worker_failed_final", RequestState.RUNNING, 1),
+    ("worker_failed_final", RequestState.RUNNING, 2),
+    ("requeue", RequestState.RUNNING, 1),
+    ("amend_in_place", RequestState.WAITING, 0),
+    ("amend_in_place", RequestState.QUEUED, 0),
+    ("amend_steer", RequestState.RUNNING, 1),
+    ("amend_restart", RequestState.RUNNING, 1),
+    ("amend_restart", RequestState.READY, 0),
+    ("cancel", RequestState.RUNNING, 1),
+    ("post_full", RequestState.READY, 0),
 ]
+
+WALK_WORKER_IDS: list[str] = [WORKER_ID, HEDGE_WORKER_ID, "worker-3"]
 
 
 def build_history_context_for(request: Request) -> HistoryContext:
@@ -2146,66 +2774,172 @@ def build_history_context_for(request: Request) -> HistoryContext:
 
 def build_walk_for(request: Request) -> WalkState:
     """Return the walker's view of where one of this file's requests stands."""
+    tracked_ids: list[str] = []
+
+    for one_worker in WALK_WORKER_IDS:
+        if one_worker in request.active_workers:
+            tracked_ids.append(one_worker)
+
+    tracked_workers = tuple(make_worker_id(one_id) for one_id in tracked_ids)
+
     walk = WalkState(
         state=request.state,
         revision=request.revision,
         posted_revision=request.posted_revision,
+        active_workers=tracked_workers,
     )
 
     return walk
 
 
+def build_request_with_workers(state: RequestState, worker_count: int) -> Request:
+    """Return a request in one state tracking the first ``worker_count`` of the walk's workers."""
+    chosen_ids: list[str] = []
+
+    for index in range(worker_count):
+        chosen_ids.append(WALK_WORKER_IDS[index])
+
+    tracked_workers = frozenset(chosen_ids)
+
+    request = build_request_tracking(state, tracked_workers)
+
+    return request
+
+
 @pytest.mark.parametrize("state", ALL_STATES)
-def test_the_history_walker_offers_exactly_the_legal_steps(state: RequestState) -> None:
-    """The random walk's own idea of what is legal matches the hand-written rule table."""
-    offered_tokens = legal_step_tokens(state, 3)
+def test_the_history_walker_offers_exactly_the_legal_steps_with_no_worker(
+    state: RequestState,
+) -> None:
+    """The walk's own idea of what is legal matches the hand-written rule table."""
+    request = build_request_with_workers(state, 0)
+
+    walk = build_walk_for(request)
+
+    offered_tokens = legal_step_tokens(walk)
 
     sorted_offered = sorted(offered_tokens)
 
-    expected_tokens = EXPECTED_TOKENS_BY_STATE[state]
+    expected_tokens = IDLE_TOKENS_BY_STATE[state]
 
     sorted_expected = sorted(expected_tokens)
 
     assert sorted_offered == sorted_expected
 
 
-@pytest.mark.parametrize("state", NON_TERMINAL_STATES)
-def test_the_history_walker_offers_no_stale_result_at_the_first_revision(
+@pytest.mark.parametrize("state", ALL_STATES)
+def test_the_history_walker_offers_exactly_the_legal_steps_with_a_worker(
     state: RequestState,
 ) -> None:
-    """There is no older revision to be stale against while the request is at revision one."""
-    offered_tokens = legal_step_tokens(state, 1)
+    """Tracking a worker changes which steps are legal, and changes exactly these."""
+    request = build_request_with_workers(state, 1)
 
-    assert "stale_result_ready" not in offered_tokens
+    walk = build_walk_for(request)
+
+    offered_tokens = legal_step_tokens(walk)
+
+    sorted_offered = sorted(offered_tokens)
+
+    expected_tokens = BUSY_TOKENS_BY_STATE[state]
+
+    sorted_expected = sorted(expected_tokens)
+
+    assert sorted_offered == sorted_expected
+
+
+def test_the_history_walker_withholds_a_first_start_from_a_request_that_has_one() -> None:
+    """Which is the guard that keeps the walk from ever drawing an unhedged second worker."""
+    idle_tokens = IDLE_TOKENS_BY_STATE[RequestState.QUEUED]
+
+    busy_tokens = BUSY_TOKENS_BY_STATE[RequestState.QUEUED]
+
+    assert "worker_started" in idle_tokens
+
+    assert "worker_started" not in busy_tokens
+
+
+def test_the_history_walker_withholds_a_hedge_from_a_request_with_nothing_to_hedge() -> None:
+    """A hedge needs a worker already running, which the idle table therefore cannot offer."""
+    idle_tokens = IDLE_TOKENS_BY_STATE[RequestState.RUNNING]
+
+    busy_tokens = BUSY_TOKENS_BY_STATE[RequestState.RUNNING]
+
+    assert "hedge_started" not in idle_tokens
+
+    assert "hedge_started" in busy_tokens
+
+
+@pytest.mark.parametrize("state", NON_TERMINAL_STATES)
+def test_the_history_walker_offers_no_out_of_date_result_at_the_first_revision(
+    state: RequestState,
+) -> None:
+    """There is no older revision to be out of date against while the request is at revision one."""
+    request = build_request_with_workers(state, 1)
+
+    first_revision_walk = evolve_walk_to_first_revision(request)
+
+    offered_tokens = legal_step_tokens(first_revision_walk)
+
+    assert "old_result_ready" not in offered_tokens
+
+
+def evolve_walk_to_first_revision(request: Request) -> WalkState:
+    """Return the walker's view of a request pulled back to its very first revision."""
+    walk = build_walk_for(request)
+
+    first_revision_walk = WalkState(
+        state=walk.state,
+        revision=1,
+        posted_revision=None,
+        active_workers=walk.active_workers,
+    )
+
+    return first_revision_walk
 
 
 @pytest.mark.parametrize("state", TERMINAL_STATES)
-def test_the_history_walker_offers_late_worker_events_on_terminal_requests(
+def test_the_history_walker_offers_untracked_reports_on_terminal_requests(
     state: RequestState,
 ) -> None:
-    """Legal histories deliberately include the worker events that lost the race."""
-    offered_tokens = legal_step_tokens(state, 3)
+    """Legal histories deliberately include the worker reports that lost the race."""
+    request = build_request_with_workers(state, 0)
 
-    assert "late_result_ready" in offered_tokens
+    walk = build_walk_for(request)
 
-    assert "late_worker_failed" in offered_tokens
+    offered_tokens = legal_step_tokens(walk)
 
-    assert "late_worker_steered" in offered_tokens
+    assert "untracked_result_ready" in offered_tokens
+
+    assert "untracked_worker_failed" in offered_tokens
+
+    assert "untracked_worker_steered" in offered_tokens
 
 
-@pytest.mark.parametrize(("token", "state"), UNCHANGED_TOKEN_CASES)
+@pytest.mark.parametrize("state", ALL_STATES)
+def test_the_history_walker_offers_an_untracked_report_in_every_state(state: RequestState) -> None:
+    """The rule is that an untracked report is legal everywhere, so the table says so everywhere."""
+    idle_tokens = IDLE_TOKENS_BY_STATE[state]
+
+    busy_tokens = BUSY_TOKENS_BY_STATE[state]
+
+    for one_token in BASE_TOKENS:
+        assert one_token in idle_tokens
+
+        assert one_token in busy_tokens
+
+
+@pytest.mark.parametrize(("token", "state", "worker_count"), UNCHANGED_TOKEN_CASES)
 @given(drawn=st.data())
 def test_every_unchanged_history_step_is_accepted_and_changes_nothing(
-    token: str, state: RequestState, drawn: DataObject
+    token: str, state: RequestState, worker_count: int, drawn: DataObject
 ) -> None:
     """Each step the walker calls harmless really is accepted and really changes nothing."""
-    request = build_request_in(state)
+    request = build_request_with_workers(state, worker_count)
 
     context = build_history_context_for(request)
 
     walk = build_walk_for(request)
 
-    offered_tokens = legal_step_tokens(state, walk.revision)
+    offered_tokens = legal_step_tokens(walk)
 
     assert token in offered_tokens
 
@@ -2218,19 +2952,24 @@ def test_every_unchanged_history_step_is_accepted_and_changes_nothing(
     assert result == request
 
 
-@pytest.mark.parametrize(("token", "state"), PROGRESS_TOKEN_CASES)
+@pytest.mark.parametrize(("token", "state", "worker_count"), PROGRESS_TOKEN_CASES)
 @given(drawn=st.data())
 def test_every_progress_history_step_lands_where_the_walker_says(
-    token: str, state: RequestState, drawn: DataObject
+    token: str, state: RequestState, worker_count: int, drawn: DataObject
 ) -> None:
-    """Each step the walker calls a move is accepted and lands exactly where it claims."""
-    request = build_request_in(state)
+    """Each step the walker calls a move is accepted and lands exactly where it claims.
+
+    The worker set is part of "where": a step that got the state right and the worker set wrong
+    would leave the walk and the fold disagreeing about what is still running, which is what every
+    hedge and requeue rule reads.
+    """
+    request = build_request_with_workers(state, worker_count)
 
     context = build_history_context_for(request)
 
     walk = build_walk_for(request)
 
-    offered_tokens = legal_step_tokens(state, walk.revision)
+    offered_tokens = legal_step_tokens(walk)
 
     assert token in offered_tokens
 
@@ -2245,6 +2984,8 @@ def test_every_progress_history_step_lands_where_the_walker_says(
     assert result.revision == next_walk.revision
 
     assert result.posted_revision == next_walk.posted_revision
+
+    assert result.active_workers == frozenset(next_walk.active_workers)
 
 
 @given(LEGAL_HISTORIES)
@@ -2268,8 +3009,11 @@ def test_a_legal_history_never_raises_and_keeps_every_invariant(history: LegalHi
 
         state_is_terminal = next_request.state in TERMINAL_STATES
 
-        if state_is_terminal and terminal_state is None:
-            terminal_state = next_request.state
+        if state_is_terminal:
+            assert next_request.active_workers == frozenset()
+
+            if terminal_state is None:
+                terminal_state = next_request.state
 
         posted_revision_is_set = next_request.posted_revision is not None
 
@@ -2285,6 +3029,30 @@ def test_a_legal_history_never_raises_and_keeps_every_invariant(history: LegalHi
 
     assert current_request.revision == history.final_revision
 
+    assert current_request.active_workers == frozenset(history.final_active_workers)
+
+
+@given(LEGAL_HISTORIES)
+def test_only_a_running_request_ever_has_a_worker_live_on_it(history: LegalHistory) -> None:
+    """Every state but RUNNING is reached with the worker set cleared, which is what RUNNING means.
+
+    The implication is one-way on purpose: RUNNING with no worker is unreachable through a fold
+    but is deliberately representable, because the hedge rule has to be able to refuse it.
+    """
+    current_request = create(history.created)
+
+    assert current_request.active_workers == frozenset()
+
+    for one_event in history.events:
+        current_request = transition(current_request, one_event)
+
+        worker_count = len(current_request.active_workers)
+
+        request_has_a_worker = worker_count > 0
+
+        if request_has_a_worker:
+            assert current_request.state == RequestState.RUNNING
+
 
 @given(POSTING_HISTORIES)
 def test_a_history_that_reaches_posted_keeps_every_invariant(history: LegalHistory) -> None:
@@ -2297,12 +3065,19 @@ def test_a_history_that_reaches_posted_keeps_every_invariant(history: LegalHisto
 
     posted_was_seen = False
 
+    hedge_was_seen = False
+
     previous_revision = current_request.revision
 
     for one_event in history.events:
         next_request = transition(current_request, one_event)
 
         assert next_request.revision >= previous_revision
+
+        worker_count = len(next_request.active_workers)
+
+        if worker_count > 1:
+            hedge_was_seen = True
 
         state_is_posted = next_request.state == RequestState.POSTED
 
@@ -2321,9 +3096,13 @@ def test_a_history_that_reaches_posted_keeps_every_invariant(history: LegalHisto
 
     assert posted_was_seen
 
+    assert hedge_was_seen
+
     assert current_request.state == RequestState.POSTED
 
     assert current_request.posted_revision is not None
+
+    assert current_request.active_workers == frozenset()
 
 
 @given(REQUESTS, st.lists(EVENTS, max_size=6))

@@ -3,20 +3,59 @@
 Current state is a fold over the log and nothing else, so this module decides nothing of its own.
 ``apply`` answers one question per event: which fields of the state does this event change? It is
 pure, it never changes the state it was given, and it raises ``StateError`` when an event
-contradicts what the log already says. Almost every such event is one an actor could not have
-written, so one in the log means the log is corrupted or was written for another chat. The
-exception is a ``ClarificationAsked`` whose window runs backwards: ``events.py`` does not yet
-validate ``expires_at`` against ``at``, so that one an actor can write and this module is where it
-is refused.
+contradicts what the log already says. Every such event is one an actor could not have written, so
+one in the log means the log is corrupted or was written for another chat. ``ClarificationAsked``
+used to be the exception, because its window was checked here; ``events.py`` now refuses a window
+that does not run forwards, so the rule has one enforcement home and this module no longer repeats
+it as a check. ``OpenQuestion`` still states it as a validator at the boundary of the state, which
+is the same rule said once more rather than a second rule.
 
 Two layers of rules meet here and stay apart. Whether one request may take an event belongs to the
 state machine, so an event that names a request is looked up by its id and handed to ``create`` or
 ``transition``, and an ``IllegalTransition`` from there travels out untouched. Three event types
 that carry a ``request_id`` are deliberately not looked up: the two telemetry types, which only
 raise the version, and ``ClarificationAsked``, which is chat-level. Whether the chat as a whole may
-take an event belongs here: a message out of its stamped order, an id used twice, a
-post key posted twice, a second clarifying question to a user who is still owed an answer. Those
-raise ``StateError``.
+take an event belongs here: a message out of its stamped order, an id used twice, a post key posted
+twice, a second clarifying question to a user who is still owed an answer, and a request created
+from a message this chat never received or waiting on a dependency that cannot arrive. Those raise
+``StateError``.
+
+``results`` holds the answer of every request that is currently READY. ``ResultReady`` carries the
+only copy of the answer text, and spec section 9 makes the release decision pure, so a request that
+was READY when the process died has to be postable from rebuilt state; section 5's recovery list
+names RUNNING requests and unconfirmed posts but not READY ones. An entry is written when a request
+enters READY and dropped when it leaves, which is the restart amend, the cancel and the post that
+the field's rule names and nothing else, because those three are the only ways out of READY. Both
+moments are read from the state the machine returns rather than from the event, so a steer amend,
+which never reaches a READY request and leaves a RUNNING one holding no answer, cannot clear one,
+and a late result from a worker that is no longer active leaves the request in READY, so it never
+overwrites the answer that was accepted. The two indexes therefore hold exactly the same request
+ids, and every fold starting from ``empty`` keeps them in step. A ``ChatState`` built by hand with
+the two out of step is a known limit rather than a defended path, of the same class as
+``model_construct``: leaving READY with nothing held raises ``KeyError`` rather than a domain
+error.
+
+``RequestCreated`` is the one event that can see spec section 4's dependency clauses, because the
+state machine sees one request and ``events.py`` sees one event, so this is where they are
+enforced: the origin message must have been received and must carry the request's own ``seq``, and
+every dependency must exist, be unfinished and come earlier. Intake drops a finished or unknown
+dependency before the request is created, which is part 5.1's rule, so such a request reaching here
+means a corrupted log rather than a race. The ``seq`` clause also makes a dependency cycle
+unrepresentable. ``unblockable`` is the other side of the same rule and deliberately not its
+mirror: creation refuses a dependency that has already finished, while a waiting request is
+unblocked only once every dependency has.
+
+Two pure helpers read the state and change nothing. ``unblockable`` names the waiting requests the
+actor may queue, which it does in part 4.2, and ``requeue_on_recovery`` names the running requests
+part 9.1 starts again. Both walk ``request_order``, so the ids come back in ``seq`` order and
+cannot disagree with it.
+
+Nothing here de-duplicates by ``event_id``. Spec section 5 puts ``event_id UNIQUE`` in the store,
+so ids are unique by construction in part 2.3 and a log that replays one event twice is a broken
+store rather than something the projection absorbs; ``version`` therefore counts events applied.
+Nothing here parses a ``post_key`` to find the request a post answers either: ``PostIntended``
+carries ``request_id`` outright, and the whole event stays in ``pending_posts`` until its post is
+confirmed.
 
 ``ChatState`` holds real dictionaries, so ``frozen=True`` stops a field being rebound and stops
 nothing else: the dictionaries inside a frozen state stay mutable. Nothing here mutates one, every
@@ -32,7 +71,7 @@ in it checks that a resumed state's ``version`` agrees with the first event it i
 """
 
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -53,7 +92,7 @@ from chatagent.domain.events import (
     RequestAmended,
     RequestCancelled,
     RequestCreated,
-    RequestFailed,
+    RequestRequeued,
     RequestUnblocked,
     ResultDiscarded,
     ResultReady,
@@ -83,7 +122,7 @@ from chatagent.domain.ids import (
     next_seq,
 )
 from chatagent.domain.messages import ChatMessage, OutgoingPost
-from chatagent.domain.requests import Request
+from chatagent.domain.requests import Request, RequestState, is_terminal
 from chatagent.domain.state_machine import create, transition
 
 __all__ = [
@@ -91,16 +130,17 @@ __all__ = [
     "OpenQuestion",
     "empty",
     "fold",
+    "requeue_on_recovery",
+    "unblockable",
 ]
 
-type _StateChanges = dict[str, Any]
 
 type _RequestEvent = (
     RequestAmended
     | AmendRejected
     | RequestCancelled
     | RequestUnblocked
-    | RequestFailed
+    | RequestRequeued
     | WorkerStarted
     | WorkerSteered
     | WorkerFailed
@@ -160,7 +200,9 @@ def _mapping_without[K, V](base: Mapping[K, V], key: K) -> dict[K, V]:
         A new dict, leaving the given mapping untouched.
 
     Raises:
-        KeyError: If the key is not in the mapping, which every caller checks first.
+        KeyError: If the key is not in the mapping. Every caller either checks first or drops a
+            key an invariant of the state puts there: a request that is leaving READY has an entry
+            in ``results``, because entering READY is what wrote it.
     """
     remaining_entries = _mapping_copy(base)
 
@@ -209,23 +251,24 @@ class OpenQuestion(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def check_expiry_is_not_before_the_question(self) -> "OpenQuestion":
-        """Reject a question that expired before it was asked.
+    def check_expiry_is_after_the_question(self) -> "OpenQuestion":
+        """Reject a question whose window is empty or backwards.
 
-        The same comparison is made earlier, on the ``ClarificationAsked`` event itself, where it
-        raises ``StateError``, so this validator is unreachable through ``apply`` and is reached
-        only by building an ``OpenQuestion`` directly. Both exist on purpose, but they are two
-        statements of one rule: a change to either belongs in both.
+        ``ClarificationAsked`` makes the same comparison on the event, and strictly, so this
+        validator is unreachable through ``apply`` and is reached only by building an
+        ``OpenQuestion`` directly. It is the same rule stated once more at the boundary of the
+        state, not a second rule: a question that expires at or before the moment it was asked was
+        never answerable, and the two layers have to agree on where the boundary is.
 
         Returns:
             The validated question.
 
         Raises:
-            ValueError: If expires_at is earlier than asked_at.
+            ValueError: If expires_at is not strictly later than asked_at.
         """
-        if self.expires_at < self.asked_at:
+        if self.expires_at <= self.asked_at:
             backwards_message = (
-                f"expires_at must not be before asked_at, got expires_at {self.expires_at} and "
+                f"expires_at must be later than asked_at, got expires_at {self.expires_at} and "
                 f"asked_at {self.asked_at}"
             )
 
@@ -235,7 +278,13 @@ class OpenQuestion(BaseModel):
 
 
 class ChatState(BaseModel):
-    """What one chat's events add up to: its messages, its requests and its outstanding posts."""
+    """What one chat's events add up to: its messages, its requests, its answers and its posts.
+
+    ``results`` holds one ``ResultReady`` per request that is currently READY, so the answer a
+    worker produced survives a rebuild and the release decision can stay pure. Every other index
+    is keyed the way its events name it, and no field carries a default, so a new one fails loudly
+    at every construction site rather than defaulting into silence.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -252,6 +301,8 @@ class ChatState(BaseModel):
     request_order: tuple[RequestIdField, ...]
 
     attempts: dict[RequestIdField, int]
+
+    results: dict[RequestIdField, ResultReady]
 
     open_questions: dict[UserIdField, OpenQuestion]
 
@@ -342,12 +393,83 @@ def _request_order_with(state: ChatState, created: Request) -> tuple[RequestId, 
     return new_order
 
 
-def _requests_after_transition(
+class _StateChanges(TypedDict, total=False):
+    """The fields one event changes, named so a handler cannot write a field that does not exist.
+
+    Every key is one of ``ChatState``'s own fields and every value carries that field's type, so
+    putting the wrong type in the right field, or inventing a field, is a type error rather than
+    something only ``extra="forbid"`` and a re-validation would catch at runtime. ``total=False``
+    because each handler returns only what its event changes.
+    """
+
+    version: int
+    next_seq: Seq
+    messages: dict[MessageId, ChatMessage]
+    requests: dict[RequestId, Request]
+    request_order: tuple[RequestId, ...]
+    attempts: dict[RequestId, int]
+    results: dict[RequestId, ResultReady]
+    open_questions: dict[UserId, OpenQuestion]
+    pending_posts: dict[PostKey, PostIntended]
+    confirmed_posts: dict[PostKey, MessageId]
+    bot_messages: dict[MessageId, PostKey]
+
+
+def _results_after_transition(
+    state: ChatState,
+    request_id: RequestId,
+    state_before: RequestState,
+    state_after: RequestState,
+    event: Event,
+) -> dict[RequestId, ResultReady]:
+    """Return the held answers after one request moved between two states.
+
+    The four moments the field's rule names are read off the pair of states rather than off the
+    event, because the state machine decides what an event does and this projection only learns the
+    answer. Entering READY is the one moment an answer is written, and the only event that can do
+    it is a ``ResultReady`` the machine accepted, which is also the only event that carries the
+    answer text. Leaving READY is the one moment an answer is dropped, and the three ways out are
+    exactly the restart amend, the cancel and the post. A steer amend leaves a running request
+    running and never reaches a ready one, so it drops nothing; a late or stale result from a
+    worker that is no longer active leaves the request where it was, so a request already in READY
+    keeps the answer that was accepted.
+
+    Args:
+        state: The state before the event.
+        request_id: The request the event names.
+        state_before: The state that request was in before the event.
+        state_after: The state the state machine leaves it in.
+        event: The event being applied, whose answer is kept when it is the one that was accepted.
+
+    Returns:
+        The held answers after the move, which is the index unchanged for any move that neither
+        enters nor leaves READY.
+    """
+    was_ready = state_before == RequestState.READY
+
+    is_ready = state_after == RequestState.READY
+
+    if isinstance(event, ResultReady) and is_ready and not was_ready:
+        answered_results = _mapping_with(state.results, request_id, event)
+
+        return answered_results
+
+    if was_ready and not is_ready:
+        released_results = _mapping_without(state.results, request_id)
+
+        return released_results
+
+    unchanged_results = state.results
+
+    return unchanged_results
+
+
+def _transition_changes(
     state: ChatState,
     request_id: RequestId,
     event: Event,
-) -> dict[RequestId, Request]:
-    """Return the requests index with the one this event names moved by the state machine.
+) -> _StateChanges:
+    """Return the changes made by moving the one request this event names.
 
     Args:
         state: The state before the event.
@@ -355,7 +477,8 @@ def _requests_after_transition(
         event: The event to hand to the state machine.
 
     Returns:
-        A new requests index, with that one request replaced by what the event leaves behind.
+        The new requests index, with that one request replaced by what the event leaves behind,
+        and the held answers that the move leaves behind.
 
     Raises:
         StateError: If this chat has never created that request.
@@ -374,7 +497,17 @@ def _requests_after_transition(
 
     new_requests = _mapping_with(state.requests, request_id, moved_request)
 
-    return new_requests
+    new_results = _results_after_transition(
+        state,
+        request_id,
+        existing_request.state,
+        moved_request.state,
+        event,
+    )
+
+    changes: _StateChanges = {"requests": new_requests, "results": new_results}
+
+    return changes
 
 
 def _message_received_changes(state: ChatState, event: MessageReceived) -> _StateChanges:
@@ -420,11 +553,126 @@ def _message_received_changes(state: ChatState, event: MessageReceived) -> _Stat
     return changes
 
 
+def _sorted_request_ids(ids: frozenset[RequestId]) -> list[RequestId]:
+    """Return the given request ids in one fixed order.
+
+    ``depends_on`` is a frozenset, so iterating it walks the ids in hash order, which differs
+    between processes. Sorting first means two runs that refuse the same request name the same
+    dependency in the message they raise.
+
+    Args:
+        ids: The request ids to order.
+
+    Returns:
+        The same ids as a list, in ascending order.
+    """
+    ordered_ids: list[RequestId] = []
+
+    for one_id in ids:
+        ordered_ids.append(one_id)
+
+    ordered_ids.sort()
+
+    return ordered_ids
+
+
+def _check_request_comes_from_a_received_message(state: ChatState, created: Request) -> None:
+    """Raise unless the message a request came from is one this chat received at that position.
+
+    The request's ``seq`` is its place in the chat's arrival order and the outbox releases answers
+    by it, so a request stamped with a position its own message does not carry would be ordered
+    against every other request by a number that means nothing.
+
+    Args:
+        state: The state before the creation.
+        created: The request the creation event carries.
+
+    Raises:
+        StateError: If this chat has never received the origin message, or the request's seq is
+            not the one that message was stamped with.
+    """
+    origin_message_id = created.origin_message_id
+
+    origin_message = state.messages.get(origin_message_id)
+
+    if origin_message is None:
+        unknown_message = (
+            f"request {created.request_id} comes from message {origin_message_id}, which this "
+            f"chat has never received"
+        )
+
+        raise StateError(unknown_message)
+
+    if created.seq != origin_message.seq:
+        mismatched_message = (
+            f"request {created.request_id} is stamped seq {created.seq} while its origin message "
+            f"{origin_message_id} is stamped seq {origin_message.seq}"
+        )
+
+        raise StateError(mismatched_message)
+
+
+def _check_dependencies_can_still_finish(state: ChatState, created: Request) -> None:
+    """Raise unless every request this one waits for exists, is unfinished and came earlier.
+
+    A request with dependencies is created WAITING and leaves that state only when every
+    dependency has finished, so a dependency this chat never created, or one that finished before
+    the request existed, is a request that waits for an event which can never legitimately arrive.
+    Intake drops both kinds before creating the request, which is part 5.1's rule, so one that
+    reaches here means a corrupted log. Requiring an earlier ``seq`` also makes a cycle
+    unrepresentable, because two requests cannot each come before the other.
+
+    Args:
+        state: The state before the creation.
+        created: The request the creation event carries.
+
+    Raises:
+        StateError: If a dependency is unknown to this chat, has already finished, or is stamped
+            at the same position as the request or a later one.
+    """
+    dependency_ids = _sorted_request_ids(created.depends_on)
+
+    for one_dependency_id in dependency_ids:
+        dependency = state.requests.get(one_dependency_id)
+
+        if dependency is None:
+            unknown_message = (
+                f"request {created.request_id} depends on request {one_dependency_id}, which this "
+                f"chat has never created"
+            )
+
+            raise StateError(unknown_message)
+
+        dependency_has_finished = is_terminal(dependency.state)
+
+        if dependency_has_finished:
+            finished_message = (
+                f"request {created.request_id} depends on request {one_dependency_id}, which has "
+                f"already finished in state {dependency.state}"
+            )
+
+            raise StateError(finished_message)
+
+        if dependency.seq >= created.seq:
+            later_message = (
+                f"request {created.request_id} at seq {created.seq} depends on request "
+                f"{one_dependency_id} at seq {dependency.seq}, which is not earlier"
+            )
+
+            raise StateError(later_message)
+
+
 def _request_created_changes(state: ChatState, event: RequestCreated) -> _StateChanges:
     """Return the changes a created request makes: the request index and the arrival order.
 
     ``attempts`` is left alone, so a request that has never run has no entry at all rather than an
-    entry of zero, and the first ``WorkerStarted`` makes it attempt one.
+    entry of zero, and the first ``WorkerStarted`` makes it attempt one. ``results`` is left alone
+    too: a created request has no answer in any state it can be created in.
+
+    The two checks that read the rest of the chat run before ``create``, which reads nothing but
+    the event: an id this chat does not know is a fact about the chat and belongs to this layer,
+    so it is reported as such even when the request would also have failed the state machine's own
+    consistency rules.
 
     Args:
         state: The state before the event.
@@ -434,7 +682,9 @@ def _request_created_changes(state: ChatState, event: RequestCreated) -> _StateC
         The new request index and the new arrival order.
 
     Raises:
-        StateError: If this chat has already created a request with that id.
+        StateError: If this chat has already created a request with that id, the origin message is
+            unknown or stamped with another position, or a dependency is unknown, finished or not
+            earlier than the request.
         IllegalTransition: If the request is not a consistent new request.
     """
     created_id = event.request.request_id
@@ -445,6 +695,10 @@ def _request_created_changes(state: ChatState, event: RequestCreated) -> _StateC
         duplicate_message = f"request {created_id} has already been created"
 
         raise StateError(duplicate_message)
+
+    _check_request_comes_from_a_received_message(state, event.request)
+
+    _check_dependencies_can_still_finish(state, event.request)
 
     created_request = create(event)
 
@@ -468,7 +722,9 @@ def _post_intended_changes(state: ChatState, event: PostIntended) -> _StateChang
         event: The PostIntended event.
 
     Returns:
-        The new pending posts, plus the new request index when the post names a request.
+        The new pending posts, plus the new request index and held answers when the post names a
+        request. A full answer moves its request to POSTED, which is one of the three moments an
+        answer stops being held.
 
     Raises:
         StateError: If the post key is already pending or already confirmed, or the post names a
@@ -498,9 +754,9 @@ def _post_intended_changes(state: ChatState, event: PostIntended) -> _StateChang
     answered_request_id = event.request_id
 
     if answered_request_id is not None:
-        new_requests = _requests_after_transition(state, answered_request_id, event)
+        posted_changes = _transition_changes(state, answered_request_id, event)
 
-        changes["requests"] = new_requests
+        changes.update(posted_changes)
 
     return changes
 
@@ -565,6 +821,10 @@ def _clarification_asked_changes(state: ChatState, event: ClarificationAsked) ->
     The question is chat level even when it names a request, so it is never handed to the state
     machine, which refuses a chat-level event by design.
 
+    The window is not checked here. ``ClarificationAsked`` requires ``expires_at`` to be strictly
+    later than ``at``, so a window that does not run forwards is refused before any fold sees it,
+    and a copy of that rule in this handler would be a branch no valid event could reach.
+
     Args:
         state: The state before the event.
         event: The ClarificationAsked event.
@@ -573,8 +833,7 @@ def _clarification_asked_changes(state: ChatState, event: ClarificationAsked) ->
         The new open questions, one per user.
 
     Raises:
-        StateError: If that user already has an open question, or the question expires before the
-            moment it was asked.
+        StateError: If that user already has an open question.
     """
     user_id = event.user_id
 
@@ -586,14 +845,6 @@ def _clarification_asked_changes(state: ChatState, event: ClarificationAsked) ->
         )
 
         raise StateError(second_question_message)
-
-    if event.expires_at < event.at:
-        backwards_message = (
-            f"the question for user {user_id} expires at {event.expires_at}, before it was asked "
-            f"at {event.at}"
-        )
-
-        raise StateError(backwards_message)
 
     new_question = OpenQuestion(
         request_id=event.request_id,
@@ -656,7 +907,7 @@ def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChan
         event: The event, which names the request it addresses.
 
     Returns:
-        The new request index, plus the new attempt counts when a worker started.
+        The new request index and held answers, plus the new attempt counts when a worker started.
 
     Raises:
         StateError: If this chat has never created the request the event names.
@@ -664,9 +915,7 @@ def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChan
     """
     request_id = event.request_id
 
-    new_requests = _requests_after_transition(state, request_id, event)
-
-    changes: _StateChanges = {"requests": new_requests}
+    changes = _transition_changes(state, request_id, event)
 
     if isinstance(event, WorkerStarted):
         previous_attempts = state.attempts.get(request_id, 0)
@@ -678,6 +927,54 @@ def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChan
         changes["attempts"] = new_attempts
 
     return changes
+
+
+def _request_unblocked_changes(state: ChatState, event: RequestUnblocked) -> _StateChanges:
+    """Return the changes queueing a waiting request whose dependencies have all finished.
+
+    ``state_machine`` sees one request and cannot tell whether that request's dependencies have
+    finished, so it queues whatever it is handed. This layer holds every request, so it is the only
+    one that can check the condition ``SPEC.md`` section 4 writes for the move, and it refuses the
+    event when the condition does not hold. ``unblockable`` computes the same condition for the
+    actor to read, so the actor and the fold cannot disagree about it.
+
+    Args:
+        state: The state before the event.
+        event: The RequestUnblocked event, which names the request to queue.
+
+    Returns:
+        The new request index.
+
+    The dependency condition is checked only for a request that is actually waiting. Whether the
+    move is legal at all from some other state belongs to the state machine, so an unblock aimed at
+    a queued or finished request falls through and raises ``IllegalTransition`` as it always did,
+    rather than being reported as a dependency problem it is not.
+
+    Raises:
+        StateError: If the request is waiting and is not one ``unblockable`` reports, or if this
+            chat never created it.
+        IllegalTransition: If the request is not waiting.
+    """
+    request_id = event.request_id
+
+    known_request = state.requests.get(request_id)
+
+    if known_request is not None and known_request.state == RequestState.WAITING:
+        ready_to_queue = unblockable(state)
+
+        request_is_ready = request_id in ready_to_queue
+
+        if not request_is_ready:
+            blocked_message = (
+                f"request {request_id} cannot be unblocked yet, because its dependencies have not "
+                f"all finished"
+            )
+
+            raise StateError(blocked_message)
+
+    unblocked_changes = _transition_changes(state, request_id, event)
+
+    return unblocked_changes
 
 
 def _changes_for_event(state: ChatState, event: Event) -> _StateChanges:
@@ -737,6 +1034,11 @@ def _changes_for_event(state: ChatState, event: Event) -> _StateChanges:
 
         return telemetry_changes
 
+    if isinstance(event, RequestUnblocked):
+        unblocked_changes = _request_unblocked_changes(state, event)
+
+        return unblocked_changes
+
     request_changes = _request_event_changes(state, event)
 
     return request_changes
@@ -761,6 +1063,8 @@ def empty(chat_id: ChatId) -> ChatState:
 
     no_attempts: dict[RequestId, int] = {}
 
+    no_results: dict[RequestId, ResultReady] = {}
+
     no_open_questions: dict[UserId, OpenQuestion] = {}
 
     no_pending_posts: dict[PostKey, PostIntended] = {}
@@ -777,6 +1081,7 @@ def empty(chat_id: ChatId) -> ChatState:
         requests=no_requests,
         request_order=no_request_order,
         attempts=no_attempts,
+        results=no_results,
         open_questions=no_open_questions,
         pending_posts=no_pending_posts,
         confirmed_posts=no_confirmed_posts,
@@ -809,3 +1114,123 @@ def fold(chat_id: ChatId, events: Iterable[Event]) -> ChatState:
         current_state = next_state
 
     return current_state
+
+
+def _finished_request_ids(state: ChatState) -> set[RequestId]:
+    """Return the ids of every request in this chat that has finished.
+
+    Collecting them once keeps the dependency question one membership test per dependency, and it
+    answers a dependency this chat never created without a lookup that could fail: an id that is
+    in no request's place is not finished, so a request waiting on it stays waiting.
+
+    Args:
+        state: The state to read.
+
+    Returns:
+        The ids of the requests in POSTED, CANCELLED or FAILED.
+    """
+    finished_ids: set[RequestId] = set()
+
+    for one_request_id in state.requests:
+        one_request = state.requests[one_request_id]
+
+        request_has_finished = is_terminal(one_request.state)
+
+        if request_has_finished:
+            finished_ids.add(one_request_id)
+
+    return finished_ids
+
+
+def _every_dependency_has_finished(request: Request, finished_ids: set[RequestId]) -> bool:
+    """Report whether every request this one waits for has finished.
+
+    Args:
+        request: The waiting request.
+        finished_ids: The ids of the requests that have finished.
+
+    Returns:
+        True when each id in depends_on names a finished request, False as soon as one does not.
+    """
+    for one_dependency_id in request.depends_on:
+        dependency_has_finished = one_dependency_id in finished_ids
+
+        if not dependency_has_finished:
+            some_dependency_is_live = False
+
+            return some_dependency_is_live
+
+    all_dependencies_have_finished = True
+
+    return all_dependencies_have_finished
+
+
+def unblockable(state: ChatState) -> tuple[RequestId, ...]:
+    """Return the waiting requests whose dependencies have all finished, in seq order.
+
+    This names what the actor may queue; it emits one ``RequestUnblocked`` per id in part 4.2, and
+    this function appends no event and changes nothing. A dependency counts as finished in POSTED,
+    CANCELLED or FAILED, which is the asymmetry with creation: a request may not be created waiting
+    on a dependency that has already finished, and it is unblocked only once every one of them
+    has. Spec section 4 says "last dependency posted" and section 9's release rule holds an answer
+    while a dependency is "not POSTED", so a dependent of a cancelled or failed request is
+    unblocked here and would still be held there; that contradiction belongs to the outbox part and
+    is recorded rather than decided here.
+
+    The walk is over ``request_order``, which is kept in seq order, so the ids come back in seq
+    order with the same tie-break between two requests at one seq.
+
+    Args:
+        state: The state to read.
+
+    Returns:
+        The ids of the WAITING requests that may now be queued, in seq order, which is empty when
+        none may.
+    """
+    finished_ids = _finished_request_ids(state)
+
+    unblocked_ids: list[RequestId] = []
+
+    for one_request_id in state.request_order:
+        one_request = state.requests[one_request_id]
+
+        request_is_waiting = one_request.state == RequestState.WAITING
+
+        if request_is_waiting:
+            dependencies_have_finished = _every_dependency_has_finished(one_request, finished_ids)
+
+            if dependencies_have_finished:
+                unblocked_ids.append(one_request_id)
+
+    ready_to_queue = tuple(unblocked_ids)
+
+    return ready_to_queue
+
+
+def requeue_on_recovery(state: ChatState) -> tuple[RequestId, ...]:
+    """Return the requests that were running when the process stopped, in seq order.
+
+    Spec section 5's crash recovery re-queues every RUNNING request at its current revision, which
+    part 9.1 does by appending one ``RequestRequeued`` per id; no worker from the dead process will
+    ever report on them, and ``RequestRequeued`` is the only way out of RUNNING that does not need
+    one. This function names them and changes nothing.
+
+    Args:
+        state: The state rebuilt from the log.
+
+    Returns:
+        The ids of the RUNNING requests, in seq order, which is empty when none was running.
+    """
+    running_ids: list[RequestId] = []
+
+    for one_request_id in state.request_order:
+        one_request = state.requests[one_request_id]
+
+        request_is_running = one_request.state == RequestState.RUNNING
+
+        if request_is_running:
+            running_ids.append(one_request_id)
+
+    to_requeue = tuple(running_ids)
+
+    return to_requeue

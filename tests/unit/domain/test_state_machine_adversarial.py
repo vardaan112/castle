@@ -24,7 +24,7 @@ one dispatch clause from another, and narrowing either one would leave every tes
 """
 
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import cast
 
 import pytest
 from hypothesis import find, given
@@ -33,8 +33,9 @@ from hypothesis.strategies import DataObject, SearchStrategy
 
 from chatagent.domain.events import PostIntended, RequestAmended, RequestCreated, ResultReady
 from chatagent.domain.ids import ChatId, MessageId, RequestId, UserId, WorkerId
-from chatagent.domain.requests import Request, RequestSpec, RequestState
+from chatagent.domain.requests import Request, RequestState
 from chatagent.domain.state_machine import create, transition
+from tests.builders import make_request, make_request_created, make_request_spec
 from tests.histories import (
     UNCHANGED_STEP_TOKENS,
     HistoryContext,
@@ -57,7 +58,7 @@ ADVERSARIAL_WORKER_ID = WorkerId("worker-adv")
 
 HISTORY_START_TIME = datetime(2026, 1, 1, tzinfo=UTC)
 
-BASE_SPEC = RequestSpec(
+BASE_SPEC = make_request_spec(
     question="what happened to the stock",
     tickers=("AAPL",),
     as_of=HISTORY_START_TIME,
@@ -95,21 +96,25 @@ LOADED_DEPENDENCY_ID = RequestId("dep-earlier")
 
 REPLACED_REQUEST_ID = RequestId("req-older")
 
-STALE_RESULT_TOKEN = "stale_result_ready"
+OLD_RESULT_TOKEN = "old_result_ready"
 
-LATE_RESULT_TOKEN = "late_result_ready"
+UNTRACKED_RESULT_TOKEN = "untracked_result_ready"
 
-POSTED_WALK = WalkState(state=RequestState.POSTED, revision=3, posted_revision=3)
+ADVERSARIAL_TRACKED_WORKER = WorkerId(f"{ADVERSARIAL_WORKER_ID}-3")
+
+POSTED_WALK = WalkState(state=RequestState.POSTED, revision=3, posted_revision=3, active_workers=())
 
 AMENDED_WALK_THROUGH_TO_POSTED: list[str] = [
     "amend_in_place",
     "unblock",
     "worker_started",
+    "hedge_started",
     "amend_steer",
-    "stale_result_ready",
+    "old_result_ready",
+    "untracked_worker_failed",
     "result_ready",
     "post_full",
-    "late_worker_failed",
+    "untracked_worker_failed",
     "amend_rejected",
 ]
 
@@ -117,12 +122,14 @@ RETRIED_WALK_THROUGH_TO_POSTED: list[str] = [
     "worker_started",
     "worker_failed_retry",
     "worker_started",
+    "requeue",
+    "worker_started",
     "result_ready",
     "amend_restart",
     "worker_started",
     "result_ready",
     "post_full",
-    "late_result_ready",
+    "untracked_result_ready",
 ]
 
 POSTED_WALK_CHAINS: list[tuple[int, list[str]]] = [
@@ -155,32 +162,28 @@ def build_history_start(dependency_count: int) -> tuple[Request, RequestCreated]
     if dependency_count > 0:
         initial_state = RequestState.WAITING
 
-    request_arguments: dict[str, Any] = {
-        "request_id": ADVERSARIAL_REQUEST_ID,
-        "chat_id": ADVERSARIAL_CHAT_ID,
-        "requester": ADVERSARIAL_USER_ID,
-        "origin_message_id": ADVERSARIAL_MESSAGE_ID,
-        "seq": 0,
-        "revision": 1,
-        "spec": BASE_SPEC,
-        "state": initial_state,
-        "depends_on": depends_on,
-        "replaces": None,
-        "posted_revision": None,
-    }
+    initial_request = make_request(
+        request_id=ADVERSARIAL_REQUEST_ID,
+        chat_id=ADVERSARIAL_CHAT_ID,
+        requester=ADVERSARIAL_USER_ID,
+        origin_message_id=ADVERSARIAL_MESSAGE_ID,
+        seq=0,
+        revision=1,
+        spec=BASE_SPEC,
+        state=initial_state,
+        depends_on=depends_on,
+        replaces=None,
+        posted_revision=None,
+        active_workers=frozenset(),
+    )
 
-    initial_request = Request(**request_arguments)
-
-    created_arguments: dict[str, Any] = {
-        "type": "RequestCreated",
-        "event_id": "ev-0",
-        "chat_id": ADVERSARIAL_CHAT_ID,
-        "at": HISTORY_START_TIME,
-        "causation_id": None,
-        "request": initial_request,
-    }
-
-    created_event = RequestCreated(**created_arguments)
+    created_event = make_request_created(
+        event_id="ev-0",
+        chat_id=ADVERSARIAL_CHAT_ID,
+        at=HISTORY_START_TIME,
+        causation_id=None,
+        request=initial_request,
+    )
 
     start = (initial_request, created_event)
 
@@ -199,24 +202,25 @@ def build_loaded_request_in(state: RequestState) -> Request:
     Returns:
         The request, at the third revision so a stale and a future revision both exist.
     """
-    arguments: dict[str, Any] = {
-        "request_id": ADVERSARIAL_REQUEST_ID,
-        "chat_id": ADVERSARIAL_CHAT_ID,
-        "requester": ADVERSARIAL_USER_ID,
-        "origin_message_id": ADVERSARIAL_MESSAGE_ID,
-        "seq": LOADED_REQUEST_SEQ,
-        "revision": LOADED_REQUEST_REVISION,
-        "spec": BASE_SPEC,
-        "state": state,
-        "depends_on": frozenset({LOADED_DEPENDENCY_ID}),
-        "replaces": REPLACED_REQUEST_ID,
-        "posted_revision": None,
-    }
+    posted_revision = None
 
     if state == RequestState.POSTED:
-        arguments["posted_revision"] = LOADED_REQUEST_REVISION
+        posted_revision = LOADED_REQUEST_REVISION
 
-    loaded_request = Request(**arguments)
+    loaded_request = make_request(
+        request_id=ADVERSARIAL_REQUEST_ID,
+        chat_id=ADVERSARIAL_CHAT_ID,
+        requester=ADVERSARIAL_USER_ID,
+        origin_message_id=ADVERSARIAL_MESSAGE_ID,
+        seq=LOADED_REQUEST_SEQ,
+        revision=LOADED_REQUEST_REVISION,
+        spec=BASE_SPEC,
+        state=state,
+        depends_on=frozenset({LOADED_DEPENDENCY_ID}),
+        replaces=REPLACED_REQUEST_ID,
+        posted_revision=posted_revision,
+        active_workers=frozenset({ADVERSARIAL_TRACKED_WORKER}),
+    )
 
     return loaded_request
 
@@ -224,7 +228,7 @@ def build_loaded_request_in(state: RequestState) -> Request:
 @st.composite
 def draw_late_result_on_a_posted_request(draw: st.DrawFn) -> ResultReady:
     """Draw the walker's late result for a request that has already posted."""
-    event = draw_unchanged_step(draw, ADVERSARIAL_CONTEXT, POSTED_WALK, 1, LATE_RESULT_TOKEN)
+    event = draw_unchanged_step(draw, ADVERSARIAL_CONTEXT, POSTED_WALK, 1, UNTRACKED_RESULT_TOKEN)
 
     late_result = cast(ResultReady, event)
 
@@ -248,11 +252,11 @@ PARTIAL_POSTS_ON_A_POSTED_REQUEST: SearchStrategy[PostIntended] = (
 )
 
 
-def result_names_a_revision_above_the_current_one(event: ResultReady) -> bool:
-    """Report whether a late result names a revision the request has not reached."""
-    revision_is_ahead = event.revision > POSTED_WALK.revision
+def result_comes_from_a_worker_the_request_is_not_tracking(event: ResultReady) -> bool:
+    """Report whether an untracked result names a worker that no step of the walk ever started."""
+    worker_is_a_stray = event.worker_id.startswith(f"{ADVERSARIAL_WORKER_ID}-x")
 
-    return revision_is_ahead
+    return worker_is_a_stray
 
 
 def post_names_its_request(event: PostIntended) -> bool:
@@ -278,6 +282,7 @@ def test_a_walk_driven_to_posted_keeps_every_invariant(
         state=current_request.state,
         revision=current_request.revision,
         posted_revision=current_request.posted_revision,
+        active_workers=(),
     )
 
     draw_function = cast(st.DrawFn, drawn.draw)
@@ -293,7 +298,7 @@ def test_a_walk_driven_to_posted_keeps_every_invariant(
     for one_token in tokens:
         step_index = step_index + 1
 
-        offered_tokens = legal_step_tokens(walk.state, walk.revision)
+        offered_tokens = legal_step_tokens(walk)
 
         assert one_token in offered_tokens
 
@@ -317,6 +322,8 @@ def test_a_walk_driven_to_posted_keeps_every_invariant(
         assert next_request.revision == next_walk.revision
 
         assert next_request.posted_revision == next_walk.posted_revision
+
+        assert next_request.active_workers == frozenset(next_walk.active_workers)
 
         assert next_request.revision >= previous_revision
 
@@ -350,29 +357,45 @@ def test_a_walk_driven_to_posted_keeps_every_invariant(
     assert current_request.posted_revision == current_request.revision
 
 
-@pytest.mark.parametrize("state", UNFINISHED_STATES)
-def test_the_walker_offers_a_stale_result_from_the_second_revision_onwards(
-    state: RequestState,
-) -> None:
-    """The second revision is the first one with an older revision to be stale against."""
-    second_revision_tokens = legal_step_tokens(state, 2)
+def test_the_walker_offers_an_out_of_date_result_from_the_second_revision_onwards() -> None:
+    """The second revision is the first with an older revision for a tracked worker to answer."""
+    second_revision_walk = WalkState(
+        state=RequestState.RUNNING,
+        revision=2,
+        posted_revision=None,
+        active_workers=(ADVERSARIAL_TRACKED_WORKER,),
+    )
 
-    assert STALE_RESULT_TOKEN in second_revision_tokens
+    second_revision_tokens = legal_step_tokens(second_revision_walk)
 
-    later_revision_tokens = legal_step_tokens(state, 7)
+    assert OLD_RESULT_TOKEN in second_revision_tokens
+
+    later_revision_walk = WalkState(
+        state=RequestState.RUNNING,
+        revision=7,
+        posted_revision=None,
+        active_workers=(ADVERSARIAL_TRACKED_WORKER,),
+    )
+
+    later_revision_tokens = legal_step_tokens(later_revision_walk)
 
     assert sorted(second_revision_tokens) == sorted(later_revision_tokens)
 
 
-def test_the_walker_can_name_a_revision_the_request_has_not_reached() -> None:
-    """A worker that lost the race may report a revision ahead of the one the actor holds."""
-    late_result = find(
-        LATE_RESULTS_ON_A_POSTED_REQUEST, result_names_a_revision_above_the_current_one
+def test_the_walker_names_a_worker_no_request_is_tracking() -> None:
+    """The untracked reports must really come from a worker the request never started.
+
+    If the walker reused the request's own worker id, every one of those steps would take the
+    tracked branch instead and the untracked rule would never be exercised at all. The id scheme
+    is what guarantees it, so the guarantee is checked rather than assumed.
+    """
+    stray_result = find(
+        LATE_RESULTS_ON_A_POSTED_REQUEST, result_comes_from_a_worker_the_request_is_not_tracking
     )
 
-    expected_revision = POSTED_WALK.revision + 1
+    assert stray_result.worker_id not in POSTED_WALK.active_workers
 
-    assert late_result.revision == expected_revision
+    assert stray_result.revision <= POSTED_WALK.revision
 
 
 def test_the_walker_can_link_a_partial_post_to_its_request() -> None:
@@ -397,11 +420,12 @@ def test_every_legal_step_leaves_a_loaded_request_valid_and_its_other_fields_alo
         state=state,
         revision=request.revision,
         posted_revision=request.posted_revision,
+        active_workers=(ADVERSARIAL_TRACKED_WORKER,),
     )
 
     draw_function = cast(st.DrawFn, drawn.draw)
 
-    offered_tokens = legal_step_tokens(state, walk.revision)
+    offered_tokens = legal_step_tokens(walk)
 
     step_index = 0
 

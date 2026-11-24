@@ -7,11 +7,18 @@ from wherever it currently stands. Folding ``transition`` over such a history mu
 
 The walk deliberately visits the paths that look like errors but are not:
 
-* a stale ``ResultReady``, naming a revision older than the current one, which the outbox fences
-  rather than the state machine rejecting;
-* late ``ResultReady``, ``WorkerFailed`` and ``WorkerSteered`` events on a request that has already
-  posted, cancelled or failed, where the worker simply lost the race;
+* a report from a worker the request is not tracking, which is a worker that lost a race or was
+  left behind by an amendment, and which changes nothing in **any** state, terminal ones included;
+* an older-revision ``ResultReady`` from a worker that *is* still tracked, which drops that worker
+  and re-queues the request only when it was the last one;
+* a hedged second worker started alongside one already running the same revision;
+* ``RequestRequeued``, which is the only way out of RUNNING when the process that owned the
+  worker is gone;
 * telemetry and partial posts, which are legal in every state and change nothing.
+
+Because several rules now turn on which workers a request is tracking, ``WalkState`` carries
+``active_workers`` and the walker's own table is a function of the whole walk rather than of the
+state and revision alone.
 
 ``legal_step_tokens`` is the walker's own statement of what each state allows, written out as data
 rather than read back from ``TRANSITIONS``. A test can therefore check the walker against the spec
@@ -46,35 +53,18 @@ what the real actor would create next and which the fold ignores either way.
 
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 from hypothesis import strategies as st
 from hypothesis.strategies import SearchStrategy
 
-from chatagent.domain.decisions import IntakeDecision
+from chatagent.domain.decisions import KINDS_REQUIRING_A_QUESTION, IntakeDecision
 from chatagent.domain.events import (
-    AmendRejected,
-    BurstCollected,
-    ChatterIgnored,
-    ClarificationAnswered,
-    ClarificationAsked,
-    ClarificationExpired,
     Event,
-    IntakeDecided,
-    MessageReceived,
-    PostConfirmed,
     PostIntended,
-    RequestAmended,
-    RequestCancelled,
     RequestCreated,
-    RequestFailed,
-    RequestUnblocked,
-    ResultDiscarded,
     ResultReady,
-    ToolCalled,
     WorkerFailed,
-    WorkerStarted,
-    WorkerSteered,
 )
 from chatagent.domain.ids import (
     ChatId,
@@ -85,8 +75,35 @@ from chatagent.domain.ids import (
     UserId,
     WorkerId,
 )
-from chatagent.domain.messages import ChatMessage, OutgoingPost
 from chatagent.domain.requests import Request, RequestState
+from tests.builders import (
+    make_amend_rejected,
+    make_burst_collected,
+    make_chat_message,
+    make_chatter_ignored,
+    make_clarification_answered,
+    make_clarification_asked,
+    make_clarification_expired,
+    make_intake_decided,
+    make_intake_decision,
+    make_message_received,
+    make_outgoing_post,
+    make_post_confirmed,
+    make_post_intended,
+    make_request,
+    make_request_amended,
+    make_request_cancelled,
+    make_request_created,
+    make_request_requeued,
+    make_request_spec,
+    make_request_unblocked,
+    make_result_discarded,
+    make_result_ready,
+    make_tool_called,
+    make_worker_failed,
+    make_worker_started,
+    make_worker_steered,
+)
 from tests.strategies import (
     ANSWER_TEXTS,
     CONFIDENCES,
@@ -96,6 +113,8 @@ from tests.strategies import (
     INTAKE_KINDS,
     INTAKE_SOURCES,
     REQUEST_SPECS,
+    REQUEUE_REASONS,
+    REQUIRED_STANDALONE_QUESTIONS,
     STANDALONE_QUESTIONS,
     TICKER_TUPLES,
 )
@@ -107,8 +126,6 @@ STEP_INTERVAL = timedelta(seconds=1)
 MIN_HISTORY_STEPS = 1
 
 MAX_HISTORY_STEPS = 12
-
-MAX_DEPENDENCIES = 2
 
 FIRST_WALK_REVISION = 1
 
@@ -128,13 +145,11 @@ RESULT_DISCARDED = "result_discarded"
 
 POST_PARTIAL = "post_partial"
 
-STALE_RESULT_READY = "stale_result_ready"
+UNTRACKED_RESULT_READY = "untracked_result_ready"
 
-LATE_RESULT_READY = "late_result_ready"
+UNTRACKED_WORKER_FAILED = "untracked_worker_failed"
 
-LATE_WORKER_FAILED = "late_worker_failed"
-
-LATE_WORKER_STEERED = "late_worker_steered"
+UNTRACKED_WORKER_STEERED = "untracked_worker_steered"
 
 AMEND_REJECTED = "amend_rejected"
 
@@ -142,15 +157,19 @@ UNBLOCK = "unblock"
 
 WORKER_STARTED = "worker_started"
 
+HEDGE_STARTED = "hedge_started"
+
 WORKER_STEERED = "worker_steered"
 
 RESULT_READY = "result_ready"
+
+OLD_RESULT_READY = "old_result_ready"
 
 WORKER_FAILED_RETRY = "worker_failed_retry"
 
 WORKER_FAILED_FINAL = "worker_failed_final"
 
-REQUEST_FAILED = "request_failed"
+REQUEUE = "requeue"
 
 AMEND_IN_PLACE = "amend_in_place"
 
@@ -166,12 +185,13 @@ UNCHANGED_STEP_TOKENS = [
     TOOL_CALLED,
     RESULT_DISCARDED,
     POST_PARTIAL,
-    STALE_RESULT_READY,
-    LATE_RESULT_READY,
-    LATE_WORKER_FAILED,
-    LATE_WORKER_STEERED,
+    UNTRACKED_RESULT_READY,
+    UNTRACKED_WORKER_FAILED,
+    UNTRACKED_WORKER_STEERED,
     AMEND_REJECTED,
 ]
+
+NO_WALK_WORKERS: tuple[WorkerId, ...] = ()
 
 SIMPLE_IDS: SearchStrategy[str] = st.text(
     alphabet=SIMPLE_ID_ALPHABET, min_size=1, max_size=MAX_SIMPLE_ID_LENGTH
@@ -185,9 +205,15 @@ PARTIAL_POST_PARTS: SearchStrategy[str] = st.sampled_from(PARTIAL_POST_PART_VALU
 
 FLAGS: SearchStrategy[bool] = st.booleans()
 
-DEPENDENCY_SETS: SearchStrategy[frozenset[str]] = st.frozensets(
-    SIMPLE_IDS, max_size=MAX_DEPENDENCIES
-)
+DEPENDENCY_MESSAGE_ID = MessageId("m-0")
+
+SUBJECT_MESSAGE_ID = MessageId("m-1")
+
+DEPENDENCY_SEQ = 0
+
+SUBJECT_SEQ = 1
+
+DEPENDENCY_ID_SUFFIX = "-dep"
 
 
 @dataclass(frozen=True)
@@ -207,7 +233,13 @@ class HistoryContext:
 
 @dataclass(frozen=True)
 class WalkState:
-    """Where the random walk currently stands, as the state machine sees the request."""
+    """Where the random walk currently stands, as the state machine sees the request.
+
+    ``active_workers`` is the walk's own copy of the workers the request is tracking, held as a
+    tuple so that two walks in the same state compare equal only when they are tracking the same
+    workers in the same order. Several 1.6 rules turn on it, so the walker cannot decide what is
+    legal without it.
+    """
 
     state: RequestState
 
@@ -215,14 +247,32 @@ class WalkState:
 
     posted_revision: int | None
 
+    active_workers: tuple[WorkerId, ...] = ()
+
 
 @dataclass(frozen=True)
 class LegalHistory:
-    """One request's legal history, with the state the walk expects it to end in."""
+    """One request's legal history, with the state the walk expects it to end in.
+
+    ``dependency_finish`` is what a whole chat needs to have happened **after** ``created`` before
+    the walk's own steps are acceptable: the fold refuses a request created on a dependency that has
+    already finished, and equally refuses an unblock while one has not, so the only order that
+    satisfies both is to create the subject and finish its dependency afterwards. It addresses a
+    different request than the subject, so a test driving ``transition`` over one request leaves it
+    out, while a test of the fold folds it between ``created`` and ``events``.
+
+    ``prelude`` is what a whole chat needs to have happened before ``created`` is acceptable to
+    ``ChatState``: the message the request comes from must already have arrived at the request's
+    own ``seq``, and a dependency must name a request the chat really created and has not
+    finished. The state machine needs none of it, so a test of ``transition`` alone folds
+    ``created`` and ``events``; a test of the fold folds ``prelude`` first.
+    """
 
     chat_id: ChatId
 
     request_id: RequestId
+
+    prelude: tuple[Event, ...]
 
     created: RequestCreated
 
@@ -236,35 +286,47 @@ class LegalHistory:
 
     final_posted_revision: Revision | None = None
 
+    final_active_workers: tuple[WorkerId, ...] = ()
 
-def legal_step_tokens(state: RequestState, revision: int) -> list[str]:
-    """Return the step names the rule table allows from one state at one revision.
+    dependency_finish: tuple[Event, ...] = ()
+
+
+def legal_step_tokens(walk: WalkState) -> list[str]:
+    """Return the step names the rule table allows from where the walk currently stands.
+
+    Every guard is a row of this table, never a filter inside a draw function, so a test can diff
+    the walker's own statement of the rules against the rules the state machine enforces. Three of
+    the guards are new in 1.6 and all three are about the workers the request is tracking: an
+    untracked report is legal everywhere, a first worker may only start a request nothing is
+    running, and a hedge, a steer, a result or a failure needs a tracked worker to come from.
 
     Args:
-        state: Where the request currently stands.
-        revision: The revision the request is currently at, counted from one.
+        walk: Where the request currently stands, including the workers it is tracking.
 
     Returns:
         Every step the walk may take next, as the token names this module defines.
     """
     tokens = [TOOL_CALLED, RESULT_DISCARDED, POST_PARTIAL]
 
+    tokens.append(UNTRACKED_RESULT_READY)
+
+    tokens.append(UNTRACKED_WORKER_FAILED)
+
+    tokens.append(UNTRACKED_WORKER_STEERED)
+
+    state = walk.state
+
     state_is_terminal = state in TERMINAL_WALK_STATES
 
     if state_is_terminal:
-        tokens.append(LATE_RESULT_READY)
-
-        tokens.append(LATE_WORKER_FAILED)
-
-        tokens.append(LATE_WORKER_STEERED)
-
         if state == RequestState.POSTED:
             tokens.append(AMEND_REJECTED)
 
         return tokens
 
-    if revision > FIRST_WALK_REVISION:
-        tokens.append(STALE_RESULT_READY)
+    worker_count = len(walk.active_workers)
+
+    request_has_a_worker = worker_count > 0
 
     if state == RequestState.WAITING:
         tokens.append(UNBLOCK)
@@ -276,7 +338,8 @@ def legal_step_tokens(state: RequestState, revision: int) -> list[str]:
         return tokens
 
     if state == RequestState.QUEUED:
-        tokens.append(WORKER_STARTED)
+        if not request_has_a_worker:
+            tokens.append(WORKER_STARTED)
 
         tokens.append(AMEND_IN_PLACE)
 
@@ -285,15 +348,21 @@ def legal_step_tokens(state: RequestState, revision: int) -> list[str]:
         return tokens
 
     if state == RequestState.RUNNING:
-        tokens.append(WORKER_STEERED)
+        if request_has_a_worker:
+            tokens.append(HEDGE_STARTED)
 
-        tokens.append(RESULT_READY)
+            tokens.append(WORKER_STEERED)
 
-        tokens.append(WORKER_FAILED_RETRY)
+            tokens.append(RESULT_READY)
 
-        tokens.append(WORKER_FAILED_FINAL)
+            tokens.append(WORKER_FAILED_RETRY)
 
-        tokens.append(REQUEST_FAILED)
+            tokens.append(WORKER_FAILED_FINAL)
+
+            if walk.revision > FIRST_WALK_REVISION:
+                tokens.append(OLD_RESULT_READY)
+
+        tokens.append(REQUEUE)
 
         tokens.append(AMEND_STEER)
 
@@ -310,6 +379,39 @@ def legal_step_tokens(state: RequestState, revision: int) -> list[str]:
     tokens.append(POST_FULL)
 
     return tokens
+
+
+def started_worker_id(context: HistoryContext, index: int) -> WorkerId:
+    """Return the id of the worker one step starts, unique to that step of the walk."""
+    worker_text = f"{context.worker_id}-{index}"
+
+    worker_id = WorkerId(worker_text)
+
+    return worker_id
+
+
+def untracked_worker_id(context: HistoryContext, index: int) -> WorkerId:
+    """Return a worker id no step of any walk ever starts, so no request is tracking it."""
+    worker_text = f"{context.worker_id}-x{index}"
+
+    worker_id = WorkerId(worker_text)
+
+    return worker_id
+
+
+def workers_without(walk: WalkState, worker_id: WorkerId) -> tuple[WorkerId, ...]:
+    """Return the walk's tracked workers with one of them removed, keeping the order."""
+    kept_workers: list[WorkerId] = []
+
+    for one_worker in walk.active_workers:
+        if one_worker == worker_id:
+            continue
+
+        kept_workers.append(one_worker)
+
+    remaining_workers = tuple(kept_workers)
+
+    return remaining_workers
 
 
 def build_step_base(context: HistoryContext, index: int) -> dict[str, Any]:
@@ -346,32 +448,32 @@ def draw_unchanged_step(
     arguments = build_step_base(context, index)
 
     if token == TOOL_CALLED:
-        arguments["type"] = "ToolCalled"
+        tool_name = draw(HISTORY_TOOL_NAMES)
 
-        arguments["request_id"] = context.request_id
+        args_hash = draw(SIMPLE_IDS)
 
-        arguments["worker_id"] = context.worker_id
+        cache_hit = draw(FLAGS)
 
-        arguments["tool"] = draw(HISTORY_TOOL_NAMES)
-
-        arguments["args_hash"] = draw(SIMPLE_IDS)
-
-        arguments["cache_hit"] = draw(FLAGS)
-
-        tool_event = ToolCalled(**arguments)
+        tool_event = make_tool_called(
+            **arguments,
+            request_id=context.request_id,
+            worker_id=context.worker_id,
+            tool=tool_name,
+            args_hash=args_hash,
+            cache_hit=cache_hit,
+        )
 
         return tool_event
 
     if token == RESULT_DISCARDED:
-        arguments["type"] = "ResultDiscarded"
+        discard_reason = draw(DISCARD_REASONS)
 
-        arguments["request_id"] = context.request_id
-
-        arguments["revision"] = walk.revision
-
-        arguments["reason"] = draw(DISCARD_REASONS)
-
-        discarded_event = ResultDiscarded(**arguments)
+        discarded_event = make_result_discarded(
+            **arguments,
+            request_id=context.request_id,
+            revision=walk.revision,
+            reason=discard_reason,
+        )
 
         return discarded_event
 
@@ -381,76 +483,67 @@ def draw_unchanged_step(
         return partial_event
 
     if token == AMEND_REJECTED:
-        arguments["type"] = "AmendRejected"
+        follow_up_request_id = f"{context.request_id}-follow-up"
 
-        arguments["request_id"] = context.request_id
-
-        arguments["reason"] = "the answer was already posted"
-
-        arguments["follow_up_request_id"] = f"{context.request_id}-follow-up"
-
-        rejected_event = AmendRejected(**arguments)
+        rejected_event = make_amend_rejected(
+            **arguments,
+            request_id=context.request_id,
+            reason="already_posted",
+            follow_up_request_id=follow_up_request_id,
+        )
 
         return rejected_event
 
-    if token == STALE_RESULT_READY:
-        highest_stale_revision = walk.revision - 1
+    stray_worker_id = untracked_worker_id(context, index)
 
-        stale_revisions = st.integers(min_value=1, max_value=highest_stale_revision)
+    stray_revisions = st.integers(min_value=1, max_value=walk.revision)
 
-        stale_revision = draw(stale_revisions)
+    stray_revision = draw(stray_revisions)
 
-        stale_event = build_result_ready(context, arguments, stale_revision, draw(ANSWER_TEXTS), 1)
+    if token == UNTRACKED_RESULT_READY:
+        stray_attempt = draw(ATTEMPT_NUMBERS)
 
-        return stale_event
+        stray_answer = draw(ANSWER_TEXTS)
 
-    highest_late_revision = walk.revision + 1
-
-    late_revisions = st.integers(min_value=1, max_value=highest_late_revision)
-
-    late_revision = draw(late_revisions)
-
-    if token == LATE_RESULT_READY:
-        late_attempt = draw(ATTEMPT_NUMBERS)
-
-        late_answer = draw(ANSWER_TEXTS)
-
-        late_result_event = build_result_ready(
-            context, arguments, late_revision, late_answer, late_attempt
+        stray_result_event = make_result_ready(
+            **arguments,
+            request_id=context.request_id,
+            revision=stray_revision,
+            worker_id=stray_worker_id,
+            attempt=stray_attempt,
+            answer=stray_answer,
+            model_call_id=None,
         )
 
-        return late_result_event
+        return stray_result_event
 
-    if token == LATE_WORKER_FAILED:
-        arguments["type"] = "WorkerFailed"
+    if token == UNTRACKED_WORKER_FAILED:
+        stray_attempt = draw(ATTEMPT_NUMBERS)
 
-        arguments["request_id"] = context.request_id
+        stray_reason = draw(FAILURE_REASONS)
 
-        arguments["revision"] = late_revision
+        stray_will_retry = draw(FLAGS)
 
-        arguments["attempt"] = draw(ATTEMPT_NUMBERS)
+        stray_failed_event = make_worker_failed(
+            **arguments,
+            request_id=context.request_id,
+            revision=stray_revision,
+            attempt=stray_attempt,
+            worker_id=stray_worker_id,
+            reason=stray_reason,
+            will_retry=stray_will_retry,
+        )
 
-        arguments["worker_id"] = context.worker_id
+        return stray_failed_event
 
-        arguments["reason"] = draw(FAILURE_REASONS)
+    stray_steered_event = make_worker_steered(
+        **arguments,
+        request_id=context.request_id,
+        revision=stray_revision,
+        worker_id=stray_worker_id,
+    )
 
-        arguments["will_retry"] = draw(FLAGS)
-
-        late_failed_event = WorkerFailed(**arguments)
-
-        return late_failed_event
-
-    arguments["type"] = "WorkerSteered"
-
-    arguments["request_id"] = context.request_id
-
-    arguments["revision"] = late_revision
-
-    arguments["worker_id"] = context.worker_id
-
-    late_steered_event = WorkerSteered(**arguments)
-
-    return late_steered_event
+    return stray_steered_event
 
 
 def build_result_ready(
@@ -459,25 +552,29 @@ def build_result_ready(
     revision: int,
     answer: str,
     attempt: int,
+    worker_id: WorkerId,
 ) -> ResultReady:
-    """Return a ResultReady for one revision, filling the base fields already drawn."""
-    arguments["type"] = "ResultReady"
-
-    arguments["request_id"] = context.request_id
-
-    arguments["revision"] = revision
-
-    arguments["worker_id"] = context.worker_id
-
-    arguments["attempt"] = attempt
-
-    arguments["answer"] = answer
-
-    arguments["model_call_id"] = None
-
-    event = ResultReady(**arguments)
+    """Return a ResultReady for one revision from one worker, filling the base fields drawn."""
+    event = make_result_ready(
+        **arguments,
+        request_id=context.request_id,
+        revision=revision,
+        worker_id=worker_id,
+        attempt=attempt,
+        answer=answer,
+        model_call_id=None,
+    )
 
     return event
+
+
+def draw_tracked_worker(draw: st.DrawFn, walk: WalkState) -> WorkerId:
+    """Draw one of the workers the request is currently tracking."""
+    worker_choices = st.sampled_from(list(walk.active_workers))
+
+    worker_id = draw(worker_choices)
+
+    return worker_id
 
 
 def draw_partial_post(
@@ -490,35 +587,34 @@ def draw_partial_post(
 
     post_key = f"{context.request_id}:{index}:{part}"
 
-    payload_arguments: dict[str, Any] = {
-        "post_key": post_key,
-        "chat_id": context.chat_id,
-        "text": draw(ANSWER_TEXTS),
-        "reply_to": context.origin_message_id,
-    }
+    text = draw(ANSWER_TEXTS)
 
-    payload = OutgoingPost(**payload_arguments)
+    payload = make_outgoing_post(
+        post_key=post_key,
+        chat_id=context.chat_id,
+        text=text,
+        reply_to=context.origin_message_id,
+    )
 
     arguments = build_step_base(context, index)
 
-    arguments["type"] = "PostIntended"
+    linked_request_id: str | None = None
 
-    arguments["post_key"] = post_key
-
-    arguments["part"] = part
-
-    arguments["payload"] = payload
-
-    arguments["request_id"] = None
-
-    arguments["revision"] = None
+    linked_revision: int | None = None
 
     if post_is_linked:
-        arguments["request_id"] = context.request_id
+        linked_request_id = context.request_id
 
-        arguments["revision"] = walk.revision
+        linked_revision = walk.revision
 
-    event = PostIntended(**arguments)
+    event = make_post_intended(
+        **arguments,
+        post_key=post_key,
+        request_id=linked_request_id,
+        revision=linked_revision,
+        part=part,
+        payload=payload,
+    )
 
     return event
 
@@ -541,14 +637,13 @@ def draw_progress_step(
     arguments = build_step_base(context, index)
 
     if token == UNBLOCK:
-        arguments["type"] = "RequestUnblocked"
-
-        arguments["request_id"] = context.request_id
-
-        unblock_event = RequestUnblocked(**arguments)
+        unblock_event = make_request_unblocked(**arguments, request_id=context.request_id)
 
         unblock_walk = WalkState(
-            state=RequestState.QUEUED, revision=walk.revision, posted_revision=None
+            state=RequestState.QUEUED,
+            revision=walk.revision,
+            posted_revision=None,
+            active_workers=walk.active_workers,
         )
 
         unblock_step = (unblock_event, unblock_walk)
@@ -556,100 +651,174 @@ def draw_progress_step(
         return unblock_step
 
     if token == WORKER_STARTED:
-        arguments["type"] = "WorkerStarted"
+        started_attempt = draw(ATTEMPT_NUMBERS)
 
-        arguments["request_id"] = context.request_id
+        first_worker_id = started_worker_id(context, index)
 
-        arguments["revision"] = walk.revision
-
-        arguments["attempt"] = draw(ATTEMPT_NUMBERS)
-
-        arguments["worker_id"] = context.worker_id
-
-        started_event = WorkerStarted(**arguments)
+        started_event = make_worker_started(
+            **arguments,
+            request_id=context.request_id,
+            revision=walk.revision,
+            attempt=started_attempt,
+            worker_id=first_worker_id,
+            hedge=False,
+        )
 
         started_walk = WalkState(
-            state=RequestState.RUNNING, revision=walk.revision, posted_revision=None
+            state=RequestState.RUNNING,
+            revision=walk.revision,
+            posted_revision=None,
+            active_workers=(first_worker_id,),
         )
 
         started_step = (started_event, started_walk)
 
         return started_step
 
+    if token == HEDGE_STARTED:
+        hedge_attempt = draw(ATTEMPT_NUMBERS)
+
+        hedge_worker_id = started_worker_id(context, index)
+
+        hedge_event = make_worker_started(
+            **arguments,
+            request_id=context.request_id,
+            revision=walk.revision,
+            attempt=hedge_attempt,
+            worker_id=hedge_worker_id,
+            hedge=True,
+        )
+
+        hedged_workers = (*walk.active_workers, hedge_worker_id)
+
+        hedge_walk = WalkState(
+            state=RequestState.RUNNING,
+            revision=walk.revision,
+            posted_revision=None,
+            active_workers=hedged_workers,
+        )
+
+        hedge_step = (hedge_event, hedge_walk)
+
+        return hedge_step
+
     if token == WORKER_STEERED:
-        arguments["type"] = "WorkerSteered"
+        steering_worker_id = draw_tracked_worker(draw, walk)
 
-        arguments["request_id"] = context.request_id
-
-        arguments["revision"] = walk.revision
-
-        arguments["worker_id"] = context.worker_id
-
-        steered_event = WorkerSteered(**arguments)
+        steered_event = make_worker_steered(
+            **arguments,
+            request_id=context.request_id,
+            revision=walk.revision,
+            worker_id=steering_worker_id,
+        )
 
         steered_step = (steered_event, walk)
 
         return steered_step
 
     if token == RESULT_READY:
+        answering_worker_id = draw_tracked_worker(draw, walk)
+
         ready_event = build_result_ready(
-            context, arguments, walk.revision, draw(ANSWER_TEXTS), draw(ATTEMPT_NUMBERS)
+            context,
+            arguments,
+            walk.revision,
+            draw(ANSWER_TEXTS),
+            draw(ATTEMPT_NUMBERS),
+            answering_worker_id,
         )
 
         ready_walk = WalkState(
-            state=RequestState.READY, revision=walk.revision, posted_revision=None
+            state=RequestState.READY,
+            revision=walk.revision,
+            posted_revision=None,
+            active_workers=NO_WALK_WORKERS,
         )
 
         ready_step = (ready_event, ready_walk)
 
         return ready_step
 
-    if token == WORKER_FAILED_RETRY:
-        failed_event = build_worker_failed(draw, context, arguments, walk, True)
+    if token == OLD_RESULT_READY:
+        old_worker_id = draw_tracked_worker(draw, walk)
 
-        retry_walk = WalkState(
-            state=RequestState.QUEUED, revision=walk.revision, posted_revision=None
+        highest_old_revision = walk.revision - 1
+
+        old_revisions = st.integers(min_value=1, max_value=highest_old_revision)
+
+        old_revision = draw(old_revisions)
+
+        old_event = build_result_ready(
+            context,
+            arguments,
+            old_revision,
+            draw(ANSWER_TEXTS),
+            draw(ATTEMPT_NUMBERS),
+            old_worker_id,
         )
+
+        old_walk = walk_after_one_worker_leaves(walk, old_worker_id, True)
+
+        old_step = (old_event, old_walk)
+
+        return old_step
+
+    if token == WORKER_FAILED_RETRY:
+        retrying_worker_id = draw_tracked_worker(draw, walk)
+
+        failed_event = build_worker_failed(draw, context, arguments, walk, True, retrying_worker_id)
+
+        retry_walk = walk_after_one_worker_leaves(walk, retrying_worker_id, True)
 
         retry_step = (failed_event, retry_walk)
 
         return retry_step
 
     if token == WORKER_FAILED_FINAL:
-        final_event = build_worker_failed(draw, context, arguments, walk, False)
+        giving_up_worker_id = draw_tracked_worker(draw, walk)
 
-        final_step = (final_event, walk)
+        final_event = build_worker_failed(
+            draw, context, arguments, walk, False, giving_up_worker_id
+        )
+
+        final_walk = walk_after_one_worker_leaves(walk, giving_up_worker_id, False)
+
+        final_step = (final_event, final_walk)
 
         return final_step
 
-    if token == REQUEST_FAILED:
-        arguments["type"] = "RequestFailed"
+    if token == REQUEUE:
+        requeue_reason = draw(REQUEUE_REASONS)
 
-        arguments["request_id"] = context.request_id
-
-        arguments["last_reason"] = draw(FAILURE_REASONS)
-
-        request_failed_event = RequestFailed(**arguments)
-
-        failed_walk = WalkState(
-            state=RequestState.FAILED, revision=walk.revision, posted_revision=None
+        requeued_event = make_request_requeued(
+            **arguments,
+            request_id=context.request_id,
+            reason=requeue_reason,
         )
 
-        request_failed_step = (request_failed_event, failed_walk)
+        requeued_walk = WalkState(
+            state=RequestState.QUEUED,
+            revision=walk.revision,
+            posted_revision=None,
+            active_workers=NO_WALK_WORKERS,
+        )
 
-        return request_failed_step
+        requeued_step = (requeued_event, requeued_walk)
+
+        return requeued_step
 
     if token == CANCEL:
-        arguments["type"] = "RequestCancelled"
-
-        arguments["request_id"] = context.request_id
-
-        arguments["cancel_message_id"] = context.origin_message_id
-
-        cancelled_event = RequestCancelled(**arguments)
+        cancelled_event = make_request_cancelled(
+            **arguments,
+            request_id=context.request_id,
+            cancel_message_id=context.origin_message_id,
+        )
 
         cancelled_walk = WalkState(
-            state=RequestState.CANCELLED, revision=walk.revision, posted_revision=None
+            state=RequestState.CANCELLED,
+            revision=walk.revision,
+            posted_revision=None,
+            active_workers=NO_WALK_WORKERS,
         )
 
         cancelled_step = (cancelled_event, cancelled_walk)
@@ -659,31 +828,29 @@ def draw_progress_step(
     if token == POST_FULL:
         post_key = f"{context.request_id}:{walk.revision}:full"
 
-        payload_arguments: dict[str, Any] = {
-            "post_key": post_key,
-            "chat_id": context.chat_id,
-            "text": draw(ANSWER_TEXTS),
-            "reply_to": context.origin_message_id,
-        }
+        post_text = draw(ANSWER_TEXTS)
 
-        payload = OutgoingPost(**payload_arguments)
+        payload = make_outgoing_post(
+            post_key=post_key,
+            chat_id=context.chat_id,
+            text=post_text,
+            reply_to=context.origin_message_id,
+        )
 
-        arguments["type"] = "PostIntended"
-
-        arguments["post_key"] = post_key
-
-        arguments["request_id"] = context.request_id
-
-        arguments["revision"] = walk.revision
-
-        arguments["part"] = "full"
-
-        arguments["payload"] = payload
-
-        post_event = PostIntended(**arguments)
+        post_event = make_post_intended(
+            **arguments,
+            post_key=post_key,
+            request_id=context.request_id,
+            revision=walk.revision,
+            part="full",
+            payload=payload,
+        )
 
         posted_walk = WalkState(
-            state=RequestState.POSTED, revision=walk.revision, posted_revision=walk.revision
+            state=RequestState.POSTED,
+            revision=walk.revision,
+            posted_revision=walk.revision,
+            active_workers=NO_WALK_WORKERS,
         )
 
         post_step = (post_event, posted_walk)
@@ -695,29 +862,80 @@ def draw_progress_step(
     return amend_step
 
 
+def walk_after_one_worker_leaves(
+    walk: WalkState, worker_id: WorkerId, retry_follows: bool
+) -> WalkState:
+    """Return the walk after one tracked worker stops working on the request.
+
+    While another worker is still live the request keeps running, because that worker may still
+    answer. When the one that left was the last, a retry sends the request back to the queue and
+    no retry ends it in FAILED. An out-of-date answer is always followed by another attempt, which
+    is why it passes ``retry_follows`` as true.
+
+    Args:
+        walk: Where the request stood before the worker left.
+        worker_id: The worker that has just reported and is no longer live.
+        retry_follows: Whether another attempt follows when this was the last worker.
+
+    Returns:
+        The walk state the departure leaves behind.
+    """
+    remaining_workers = workers_without(walk, worker_id)
+
+    remaining_count = len(remaining_workers)
+
+    if remaining_count > 0:
+        still_running = WalkState(
+            state=RequestState.RUNNING,
+            revision=walk.revision,
+            posted_revision=None,
+            active_workers=remaining_workers,
+        )
+
+        return still_running
+
+    if retry_follows:
+        requeued = WalkState(
+            state=RequestState.QUEUED,
+            revision=walk.revision,
+            posted_revision=None,
+            active_workers=remaining_workers,
+        )
+
+        return requeued
+
+    failed = WalkState(
+        state=RequestState.FAILED,
+        revision=walk.revision,
+        posted_revision=None,
+        active_workers=remaining_workers,
+    )
+
+    return failed
+
+
 def build_worker_failed(
     draw: st.DrawFn,
     context: HistoryContext,
     arguments: dict[str, Any],
     walk: WalkState,
     will_retry: bool,
+    worker_id: WorkerId,
 ) -> WorkerFailed:
-    """Return a WorkerFailed at the current revision, with the retry decision given."""
-    arguments["type"] = "WorkerFailed"
+    """Return a WorkerFailed at the current revision, from one worker, with the retry decision."""
+    attempt = draw(ATTEMPT_NUMBERS)
 
-    arguments["request_id"] = context.request_id
+    reason = draw(FAILURE_REASONS)
 
-    arguments["revision"] = walk.revision
-
-    arguments["attempt"] = draw(ATTEMPT_NUMBERS)
-
-    arguments["worker_id"] = context.worker_id
-
-    arguments["reason"] = draw(FAILURE_REASONS)
-
-    arguments["will_retry"] = will_retry
-
-    event = WorkerFailed(**arguments)
+    event = make_worker_failed(
+        **arguments,
+        request_id=context.request_id,
+        revision=walk.revision,
+        attempt=attempt,
+        worker_id=worker_id,
+        reason=reason,
+        will_retry=will_retry,
+    )
 
     return event
 
@@ -738,6 +956,8 @@ def draw_amendment_step(
 
     target_state = walk.state
 
+    target_workers = walk.active_workers
+
     if token == AMEND_STEER:
         mode = "steer"
 
@@ -748,21 +968,23 @@ def draw_amendment_step(
 
         target_state = RequestState.QUEUED
 
-    arguments["type"] = "RequestAmended"
+        target_workers = NO_WALK_WORKERS
 
-    arguments["request_id"] = context.request_id
+    event = make_request_amended(
+        **arguments,
+        request_id=context.request_id,
+        new_revision=next_revision,
+        new_spec=new_spec,
+        amend_message_id=context.origin_message_id,
+        mode=mode,
+    )
 
-    arguments["new_revision"] = next_revision
-
-    arguments["new_spec"] = new_spec
-
-    arguments["amend_message_id"] = context.origin_message_id
-
-    arguments["mode"] = mode
-
-    event = RequestAmended(**arguments)
-
-    amended_walk = WalkState(state=target_state, revision=next_revision, posted_revision=None)
+    amended_walk = WalkState(
+        state=target_state,
+        revision=next_revision,
+        posted_revision=None,
+        active_workers=target_workers,
+    )
 
     step = (event, amended_walk)
 
@@ -773,7 +995,7 @@ def draw_step(
     draw: st.DrawFn, context: HistoryContext, walk: WalkState, index: int
 ) -> tuple[Event, WalkState]:
     """Draw one legal step of the walk, and say where the request lands afterwards."""
-    available_tokens = legal_step_tokens(walk.state, walk.revision)
+    available_tokens = legal_step_tokens(walk)
 
     token_choices = st.sampled_from(available_tokens)
 
@@ -793,14 +1015,16 @@ def draw_step(
 
 @st.composite
 def draw_history_context(draw: st.DrawFn) -> HistoryContext:
-    """Draw the identifiers one history shares, short enough to key a post with."""
+    """Draw the identifiers one history shares, short enough to key a post with.
+
+    The origin message is not drawn: a request must come from a message its own chat delivered at
+    the request's ``seq``, so the walk names the message its prelude really delivers.
+    """
     chat_id = draw(SIMPLE_IDS)
 
     request_id = draw(SIMPLE_IDS)
 
-    requester = draw(SIMPLE_IDS)
-
-    origin_message_id = draw(SIMPLE_IDS)
+    requester = draw(CHAT_USER_IDS)
 
     worker_id = draw(SIMPLE_IDS)
 
@@ -808,11 +1032,106 @@ def draw_history_context(draw: st.DrawFn) -> HistoryContext:
         chat_id=ChatId(chat_id),
         request_id=RequestId(request_id),
         requester=UserId(requester),
-        origin_message_id=MessageId(origin_message_id),
+        origin_message_id=SUBJECT_MESSAGE_ID,
         worker_id=WorkerId(worker_id),
     )
 
     return context
+
+
+def build_history_prelude(
+    context: HistoryContext, dependency_id: RequestId | None
+) -> tuple[Event, ...]:
+    """Return the chat-level events one request's history must be folded on top of.
+
+    Two messages always arrive, so the request's own origin message is one the chat really
+    delivered, at the ``seq`` the request carries. When the walk gives the request a dependency,
+    the first of those two messages also originates the request it waits for. That dependency is
+    created and then cancelled, which is what makes the subject both legal to create and legal to
+    unblock: the fold refuses a request created on a dependency that has already finished, and it
+    equally refuses an unblock while one has not, so the only order that satisfies both is to
+    create the subject first and finish the dependency afterwards.
+
+    Args:
+        context: The identifiers the subject request's events share.
+        dependency_id: The request the subject waits for, or None when it waits for nothing.
+
+    Returns:
+        The prelude, in the order it must be folded.
+    """
+    first_message = make_chat_message(
+        message_id=DEPENDENCY_MESSAGE_ID,
+        chat_id=context.chat_id,
+        sender=context.requester,
+        text="the first question",
+        reply_to=None,
+        received_at=HISTORY_START,
+        seq=DEPENDENCY_SEQ,
+    )
+
+    second_message = make_chat_message(
+        message_id=SUBJECT_MESSAGE_ID,
+        chat_id=context.chat_id,
+        sender=context.requester,
+        text="the second question",
+        reply_to=DEPENDENCY_MESSAGE_ID,
+        received_at=HISTORY_START,
+        seq=SUBJECT_SEQ,
+    )
+
+    collected_events: list[Event] = [
+        make_message_received(
+            event_id="pre-0",
+            chat_id=context.chat_id,
+            at=HISTORY_START,
+            causation_id=None,
+            message=first_message,
+        ),
+        make_message_received(
+            event_id="pre-1",
+            chat_id=context.chat_id,
+            at=HISTORY_START,
+            causation_id=None,
+            message=second_message,
+        ),
+    ]
+
+    if dependency_id is not None:
+        dependency_spec = make_request_spec(
+            question="the question this one waits for",
+            tickers=(),
+            as_of=HISTORY_START,
+            cost_class="quick",
+        )
+
+        dependency_request = make_request(
+            request_id=dependency_id,
+            chat_id=context.chat_id,
+            requester=context.requester,
+            origin_message_id=DEPENDENCY_MESSAGE_ID,
+            seq=DEPENDENCY_SEQ,
+            revision=FIRST_WALK_REVISION,
+            spec=dependency_spec,
+            state=RequestState.QUEUED,
+            depends_on=frozenset(),
+            replaces=None,
+            posted_revision=None,
+            active_workers=frozenset(),
+        )
+
+        collected_events.append(
+            make_request_created(
+                event_id="pre-2",
+                chat_id=context.chat_id,
+                at=HISTORY_START,
+                causation_id=None,
+                request=dependency_request,
+            )
+        )
+
+    prelude = tuple(collected_events)
+
+    return prelude
 
 
 HISTORY_CONTEXTS: SearchStrategy[HistoryContext] = draw_history_context()
@@ -832,51 +1151,72 @@ def draw_legal_history(draw: st.DrawFn) -> LegalHistory:
 
     spec = draw(REQUEST_SPECS)
 
-    drawn_dependencies = draw(DEPENDENCY_SETS)
+    request_waits_for_another = draw(FLAGS)
 
-    own_id_set = {context.request_id}
+    dependency_id: RequestId | None = None
 
-    depends_on = drawn_dependencies - own_id_set
-
-    dependency_count = len(depends_on)
+    depends_on: frozenset[RequestId] = frozenset()
 
     initial_state = RequestState.QUEUED
 
-    if dependency_count > 0:
+    if request_waits_for_another:
+        dependency_id = RequestId(f"{context.request_id}{DEPENDENCY_ID_SUFFIX}")
+
+        depends_on = frozenset([dependency_id])
+
         initial_state = RequestState.WAITING
 
-    request_arguments: dict[str, Any] = {
-        "request_id": context.request_id,
-        "chat_id": context.chat_id,
-        "requester": context.requester,
-        "origin_message_id": context.origin_message_id,
-        "seq": 0,
-        "revision": FIRST_WALK_REVISION,
-        "spec": spec,
-        "state": initial_state,
-        "depends_on": depends_on,
-        "replaces": None,
-        "posted_revision": None,
-    }
+    initial_request = make_request(
+        request_id=context.request_id,
+        chat_id=context.chat_id,
+        requester=context.requester,
+        origin_message_id=context.origin_message_id,
+        seq=SUBJECT_SEQ,
+        revision=FIRST_WALK_REVISION,
+        spec=spec,
+        state=initial_state,
+        depends_on=depends_on,
+        replaces=None,
+        posted_revision=None,
+        active_workers=frozenset(),
+    )
 
-    initial_request = Request(**request_arguments)
+    prelude = build_history_prelude(context, dependency_id)
 
-    created_arguments: dict[str, Any] = {
-        "type": "RequestCreated",
-        "event_id": "ev-0",
-        "chat_id": context.chat_id,
-        "at": HISTORY_START,
-        "causation_id": None,
-        "request": initial_request,
-    }
+    created = make_request_created(
+        event_id="ev-0",
+        chat_id=context.chat_id,
+        at=HISTORY_START,
+        causation_id=None,
+        request=initial_request,
+    )
 
-    created = RequestCreated(**created_arguments)
-
-    walk = WalkState(state=initial_state, revision=FIRST_WALK_REVISION, posted_revision=None)
+    walk = WalkState(
+        state=initial_state,
+        revision=FIRST_WALK_REVISION,
+        posted_revision=None,
+        active_workers=NO_WALK_WORKERS,
+    )
 
     step_counts = st.integers(min_value=MIN_HISTORY_STEPS, max_value=MAX_HISTORY_STEPS)
 
     step_count = draw(step_counts)
+
+    collected_finishes: list[Event] = []
+
+    if dependency_id is not None:
+        finished_dependency = make_request_cancelled(
+            event_id="ev-dep-cancel",
+            chat_id=context.chat_id,
+            at=HISTORY_START,
+            causation_id=None,
+            request_id=dependency_id,
+            cancel_message_id=None,
+        )
+
+        collected_finishes.append(finished_dependency)
+
+    dependency_finish = tuple(collected_finishes)
 
     collected_events: list[Event] = []
 
@@ -897,12 +1237,15 @@ def draw_legal_history(draw: st.DrawFn) -> LegalHistory:
     history = LegalHistory(
         chat_id=context.chat_id,
         request_id=context.request_id,
+        prelude=prelude,
+        dependency_finish=dependency_finish,
         created=created,
         initial_request=initial_request,
         events=events,
         final_state=walk.state,
         final_revision=Revision(walk.revision),
         final_posted_revision=final_posted_revision,
+        final_active_workers=walk.active_workers,
     )
 
     return history
@@ -933,36 +1276,39 @@ def draw_posting_history(draw: st.DrawFn) -> LegalHistory:
 
     spec = draw(REQUEST_SPECS)
 
-    request_arguments: dict[str, Any] = {
-        "request_id": context.request_id,
-        "chat_id": context.chat_id,
-        "requester": context.requester,
-        "origin_message_id": context.origin_message_id,
-        "seq": 0,
-        "revision": FIRST_WALK_REVISION,
-        "spec": spec,
-        "state": RequestState.QUEUED,
-        "depends_on": frozenset(),
-        "replaces": None,
-        "posted_revision": None,
-    }
+    initial_request = make_request(
+        request_id=context.request_id,
+        chat_id=context.chat_id,
+        requester=context.requester,
+        origin_message_id=context.origin_message_id,
+        seq=SUBJECT_SEQ,
+        revision=FIRST_WALK_REVISION,
+        spec=spec,
+        state=RequestState.QUEUED,
+        depends_on=frozenset(),
+        replaces=None,
+        posted_revision=None,
+        active_workers=frozenset(),
+    )
 
-    initial_request = Request(**request_arguments)
+    prelude = build_history_prelude(context, None)
 
-    created_arguments: dict[str, Any] = {
-        "type": "RequestCreated",
-        "event_id": "ev-0",
-        "chat_id": context.chat_id,
-        "at": HISTORY_START,
-        "causation_id": None,
-        "request": initial_request,
-    }
+    created = make_request_created(
+        event_id="ev-0",
+        chat_id=context.chat_id,
+        at=HISTORY_START,
+        causation_id=None,
+        request=initial_request,
+    )
 
-    created = RequestCreated(**created_arguments)
+    walk = WalkState(
+        state=RequestState.QUEUED,
+        revision=FIRST_WALK_REVISION,
+        posted_revision=None,
+        active_workers=NO_WALK_WORKERS,
+    )
 
-    walk = WalkState(state=RequestState.QUEUED, revision=FIRST_WALK_REVISION, posted_revision=None)
-
-    forced_tokens = [WORKER_STARTED, RESULT_READY, POST_FULL]
+    forced_tokens = [WORKER_STARTED, HEDGE_STARTED, RESULT_READY, POST_FULL, AMEND_REJECTED]
 
     collected_events: list[Event] = []
 
@@ -971,7 +1317,12 @@ def draw_posting_history(draw: st.DrawFn) -> LegalHistory:
     for one_token in forced_tokens:
         step_index = step_index + 1
 
-        one_event, walk = draw_progress_step(draw, context, walk, step_index, one_token)
+        token_is_unchanged = one_token in UNCHANGED_STEP_TOKENS
+
+        if token_is_unchanged:
+            one_event = draw_unchanged_step(draw, context, walk, step_index, one_token)
+        else:
+            one_event, walk = draw_progress_step(draw, context, walk, step_index, one_token)
 
         collected_events.append(one_event)
 
@@ -996,12 +1347,14 @@ def draw_posting_history(draw: st.DrawFn) -> LegalHistory:
     history = LegalHistory(
         chat_id=context.chat_id,
         request_id=context.request_id,
+        prelude=prelude,
         created=created,
         initial_request=initial_request,
         events=events,
         final_state=walk.state,
         final_revision=Revision(walk.revision),
         final_posted_revision=final_posted_revision,
+        final_active_workers=walk.active_workers,
     )
 
     return history
@@ -1079,26 +1432,27 @@ CHAT_STEP_WEIGHTS: dict[str, int] = {
 CHAT_REQUEST_STEP_WEIGHTS: dict[str, int] = {
     UNBLOCK: 6,
     WORKER_STARTED: 8,
+    HEDGE_STARTED: 3,
     RESULT_READY: 8,
     POST_FULL: 8,
-    WORKER_STEERED: 1,
+    OLD_RESULT_READY: 2,
+    WORKER_STEERED: 2,
     WORKER_FAILED_RETRY: 1,
     WORKER_FAILED_FINAL: 1,
     STALE_WORKER_FAILED_RETRY: 2,
     STALE_WORKER_FAILED_FINAL: 2,
-    REQUEST_FAILED: 1,
+    REQUEUE: 2,
     AMEND_IN_PLACE: 1,
-    AMEND_STEER: 1,
+    AMEND_STEER: 2,
     AMEND_RESTART: 1,
     CANCEL: 1,
     TOOL_CALLED: 1,
     RESULT_DISCARDED: 1,
     POST_PARTIAL: 2,
-    STALE_RESULT_READY: 1,
-    LATE_RESULT_READY: 1,
-    LATE_WORKER_FAILED: 1,
-    LATE_WORKER_STEERED: 1,
-    AMEND_REJECTED: 1,
+    UNTRACKED_RESULT_READY: 1,
+    UNTRACKED_WORKER_FAILED: 1,
+    UNTRACKED_WORKER_STEERED: 1,
+    AMEND_REJECTED: 2,
 }
 
 CHAT_USER_IDS: SearchStrategy[str] = st.sampled_from(CHAT_USER_ID_VALUES)
@@ -1118,12 +1472,43 @@ BUSY_CHAT_CHAT_TOKENS = [
 
 BUSY_CHAT_REQUEST_TOKENS = [
     WORKER_STARTED,
+    HEDGE_STARTED,
     AMEND_STEER,
+    OLD_RESULT_READY,
+    WORKER_STEERED,
     STALE_WORKER_FAILED_RETRY,
     WORKER_STARTED,
+    HEDGE_STARTED,
     STALE_WORKER_FAILED_FINAL,
+    UNTRACKED_RESULT_READY,
+    UNTRACKED_WORKER_STEERED,
+    UNTRACKED_WORKER_FAILED,
+    RESULT_READY,
+    AMEND_RESTART,
+    WORKER_STARTED,
+    REQUEUE,
+    WORKER_STARTED,
     RESULT_READY,
     POST_FULL,
+    AMEND_REJECTED,
+]
+
+DEPENDENCY_CHAIN_PARENT_TOKENS: dict[RequestState, list[str]] = {
+    RequestState.POSTED: [WORKER_STARTED, RESULT_READY, POST_FULL],
+    RequestState.CANCELLED: [CANCEL],
+    RequestState.FAILED: [WORKER_STARTED, WORKER_FAILED_FINAL],
+}
+
+RESULT_CLEARING_TOKENS = [AMEND_RESTART, CANCEL, POST_FULL]
+
+CANCELLED_ANSWER_TOKENS = [WORKER_STARTED, RESULT_READY, CANCEL]
+
+CANCELLED_ATTEMPT_TOKENS = [WORKER_STARTED, HEDGE_STARTED, CANCEL]
+
+DEPENDENCY_CHAIN_TERMINAL_STATES = [
+    RequestState.POSTED,
+    RequestState.CANCELLED,
+    RequestState.FAILED,
 ]
 
 
@@ -1140,13 +1525,27 @@ class IngestedMessage:
 
 @dataclass(frozen=True)
 class RequestWalk:
-    """One request inside a chat walk: whose it is, where it stands and which seq it took."""
+    """One request inside a chat walk: whose it is, where it stands and which seq it took.
+
+    ``held_result`` is the walk's own account of ``ChatState.results``: the answer a READY request
+    is holding until it is posted, thrown away by a restarting amendment, or dropped with a
+    cancel. It is set and cleared from the walk's own step tokens rather than by reading the event
+    back, so it is an independent statement of the rule rather than a copy of the fold's.
+
+    ``depends_on`` is kept because the fold refuses a ``RequestUnblocked`` whose dependencies have
+    not all finished, and a single request's own token list cannot tell: it sees one request. The
+    chat walk holds every request, so it is the layer that can withhold the step.
+    """
 
     context: HistoryContext
 
     walk: WalkState
 
     seq: int
+
+    held_result: ResultReady | None = None
+
+    depends_on: frozenset[RequestId] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -1162,6 +1561,10 @@ class RequestOutcome:
     revision: Revision
 
     posted_revision: Revision | None
+
+    active_workers: frozenset[WorkerId] = frozenset()
+
+    held_result: ResultReady | None = None
 
 
 @dataclass(frozen=True)
@@ -1295,12 +1698,16 @@ def chat_request_ids(walk: ChatWalk) -> list[RequestId]:
 def unused_origin_messages(walk: ChatWalk) -> list[IngestedMessage]:
     """Return the messages that may originate the chat's next request.
 
-    Two rules narrow this, and both are about ``seq``, which is the chat's own arrival order. A
-    message may originate at most one request, because a request takes its origin message's
-    ``seq`` and the outbox releases strictly by ``seq``, so two requests may not share one. And a
-    request may not take a ``seq`` earlier than one already created, because the arrival order the
-    fold keeps is sorted by ``seq`` and a real actor works through bursts in order. A message may
-    still be skipped forever, which is what chatter looks like.
+    One rule narrows this: a message may originate at most one request, because a request takes
+    its origin message's ``seq`` and the outbox releases strictly by ``seq``, so two requests may
+    not share one. A message may still be skipped forever, which is what chatter looks like.
+
+    Part 1.5 also refused any message whose ``seq`` was below the highest one already used, which
+    kept every chat walk creating requests in ``seq`` order. That made the sort in
+    ``_request_order_with`` unreachable: across 9,148 measured observations it never reordered
+    anything, and deleting it left the suite green. The rule was never the spec's: intake runs as
+    a separate task per burst, so two decisions can come back in the other order. It is gone, so a
+    request really can be created out of ``seq`` order and the sort really is exercised.
 
     Args:
         walk: Where the chat currently stands.
@@ -1308,12 +1715,6 @@ def unused_origin_messages(walk: ChatWalk) -> list[IngestedMessage]:
     Returns:
         Every ingested message that may be the next request's origin.
     """
-    highest_used_seq = -1
-
-    for one_request in walk.requests:
-        if one_request.seq > highest_used_seq:
-            highest_used_seq = one_request.seq
-
     unused_messages: list[IngestedMessage] = []
 
     for one_message in walk.messages:
@@ -1322,12 +1723,40 @@ def unused_origin_messages(walk: ChatWalk) -> list[IngestedMessage]:
         if message_is_used:
             continue
 
-        if one_message.seq <= highest_used_seq:
-            continue
-
         unused_messages.append(one_message)
 
     return unused_messages
+
+
+def dependency_candidates(walk: ChatWalk, origin_seq: int) -> list[RequestId]:
+    """Return the requests a new request at one arrival position may depend on.
+
+    ``ChatState`` refuses a created request whose dependency is unknown, has already finished, or
+    did not arrive before it, so the walk draws dependencies only from the requests that satisfy
+    all three. Intake drops the finished and unknown ones before creating a request, which is the
+    same rule stated where the real system states it.
+
+    Args:
+        walk: Where the chat currently stands.
+        origin_seq: The arrival position the new request will take from its origin message.
+
+    Returns:
+        The id of every live request that arrived strictly earlier.
+    """
+    candidate_ids: list[RequestId] = []
+
+    for one_request in walk.requests:
+        request_is_finished = one_request.walk.state in TERMINAL_WALK_STATES
+
+        if request_is_finished:
+            continue
+
+        if one_request.seq >= origin_seq:
+            continue
+
+        candidate_ids.append(one_request.context.request_id)
+
+    return candidate_ids
 
 
 def users_without_open_question(walk: ChatWalk) -> list[UserId]:
@@ -1347,31 +1776,33 @@ def users_without_open_question(walk: ChatWalk) -> list[UserId]:
     return free_users
 
 
-def chat_request_step_tokens(state: RequestState, revision: int) -> list[str]:
+def chat_request_step_tokens(walk: WalkState) -> list[str]:
     """Return the request-level steps a chat walk allows for one of its requests.
 
-    This is part 1.4's ``legal_step_tokens`` plus one step that walk can never produce. Part 1.4
-    deliberately left ``WorkerFailed`` with no revision guard, so a report from a worker that has
-    been left behind by an amendment still re-queues or keeps a live RUNNING request. The
-    single-request walk builds every ``WorkerFailed`` at the current revision and offers the late
-    variant only on a terminal request, so nothing downstream ever exercised that asymmetry.
-    ``legal_step_tokens`` itself is left alone because the committed part 1.4 suite holds a
-    hand-written table of exactly what it returns.
+    This is ``legal_step_tokens`` plus two steps that walk can never produce. ``WorkerFailed``
+    carries no revision guard, so a report from a *tracked* worker that an amendment has left
+    behind still drops that worker and decides a live RUNNING request's fate by its ``will_retry``
+    flag. The single-request walk builds every tracked ``WorkerFailed`` at the current revision,
+    so nothing downstream exercises that asymmetry. ``legal_step_tokens`` itself holds only the
+    rules a single request's own walk needs.
 
     Args:
-        state: Where the request currently stands.
-        revision: The revision the request is currently at, counted from one.
+        walk: Where the request currently stands, including the workers it is tracking.
 
     Returns:
         Every request-level step the chat walk may take for that request next.
     """
-    tokens = legal_step_tokens(state, revision)
+    tokens = legal_step_tokens(walk)
 
-    state_is_running = state == RequestState.RUNNING
+    state_is_running = walk.state == RequestState.RUNNING
 
-    revision_is_past_the_first = revision > FIRST_WALK_REVISION
+    revision_is_past_the_first = walk.revision > FIRST_WALK_REVISION
 
-    if state_is_running and revision_is_past_the_first:
+    worker_count = len(walk.active_workers)
+
+    request_has_a_worker = worker_count > 0
+
+    if state_is_running and revision_is_past_the_first and request_has_a_worker:
         tokens.append(STALE_WORKER_FAILED_RETRY)
 
         tokens.append(STALE_WORKER_FAILED_FINAL)
@@ -1528,25 +1959,19 @@ def draw_chat_ingest_message(draw: st.DrawFn, walk: ChatWalk, index: int) -> tup
 
     step_time = chat_step_time(index)
 
-    message_arguments: dict[str, Any] = {
-        "message_id": message_id,
-        "chat_id": walk.chat_id,
-        "sender": sender,
-        "text": text,
-        "reply_to": reply_to,
-        "received_at": step_time,
-        "seq": message_seq,
-    }
-
-    message = ChatMessage(**message_arguments)
+    message = make_chat_message(
+        message_id=message_id,
+        chat_id=walk.chat_id,
+        sender=sender,
+        text=text,
+        reply_to=reply_to,
+        received_at=step_time,
+        seq=message_seq,
+    )
 
     arguments = build_chat_step_base(walk.chat_id, index)
 
-    arguments["type"] = "MessageReceived"
-
-    arguments["message"] = message
-
-    event = MessageReceived(**arguments)
+    event = make_message_received(**arguments, message=message)
 
     ingested = IngestedMessage(message_id=message_id, sender=sender, seq=message_seq)
 
@@ -1575,13 +2000,7 @@ def draw_chat_collect_burst(draw: st.DrawFn, walk: ChatWalk, index: int) -> tupl
 
     arguments = build_chat_step_base(walk.chat_id, index)
 
-    arguments["type"] = "BurstCollected"
-
-    arguments["user_id"] = user_id
-
-    arguments["message_ids"] = burst_ids
-
-    event = BurstCollected(**arguments)
+    event = make_burst_collected(**arguments, user_id=user_id, message_ids=burst_ids)
 
     step = (event, walk)
 
@@ -1592,7 +2011,12 @@ def draw_chat_intake_decision(draw: st.DrawFn, walk: ChatWalk) -> IntakeDecision
     """Draw one intake decision whose request references name requests of this chat only."""
     kind = draw(INTAKE_KINDS)
 
-    standalone_question = draw(STANDALONE_QUESTIONS)
+    kind_needs_a_question = kind in KINDS_REQUIRING_A_QUESTION
+
+    if kind_needs_a_question:
+        standalone_question = draw(REQUIRED_STANDALONE_QUESTIONS)
+    else:
+        standalone_question = draw(STANDALONE_QUESTIONS)
 
     tickers = draw(TICKER_TUPLES)
 
@@ -1620,17 +2044,15 @@ def draw_chat_intake_decision(draw: st.DrawFn, walk: ChatWalk) -> IntakeDecision
 
         depends_on = draw(dependency_sets)
 
-    decision_arguments: dict[str, Any] = {
-        "kind": kind,
-        "target_request_id": target_request_id,
-        "standalone_question": standalone_question,
-        "tickers": tickers,
-        "depends_on": depends_on,
-        "cost_class": cost_class,
-        "confidence": confidence,
-    }
-
-    decision = IntakeDecision(**decision_arguments)
+    decision = make_intake_decision(
+        kind=kind,
+        target_request_id=target_request_id,
+        standalone_question=standalone_question,
+        tickers=tickers,
+        depends_on=depends_on,
+        cost_class=cost_class,
+        confidence=confidence,
+    )
 
     return decision
 
@@ -1652,17 +2074,13 @@ def draw_chat_decide_intake(draw: st.DrawFn, walk: ChatWalk, index: int) -> tupl
 
     arguments = build_chat_step_base(walk.chat_id, index)
 
-    arguments["type"] = "IntakeDecided"
-
-    arguments["message_ids"] = decided_ids
-
-    arguments["decision"] = decision
-
-    arguments["source"] = source
-
-    arguments["model_call_id"] = model_call_id
-
-    event = IntakeDecided(**arguments)
+    event = make_intake_decided(
+        **arguments,
+        message_ids=decided_ids,
+        decision=decision,
+        source=source,
+        model_call_id=model_call_id,
+    )
 
     step = (event, walk)
 
@@ -1679,11 +2097,7 @@ def draw_chat_ignore_chatter(draw: st.DrawFn, walk: ChatWalk, index: int) -> tup
 
     arguments = build_chat_step_base(walk.chat_id, index)
 
-    arguments["type"] = "ChatterIgnored"
-
-    arguments["message_id"] = message_id
-
-    event = ChatterIgnored(**arguments)
+    event = make_chatter_ignored(**arguments, message_id=message_id)
 
     step = (event, walk)
 
@@ -1711,13 +2125,49 @@ def draw_chat_create_request(draw: st.DrawFn, walk: ChatWalk, index: int) -> tup
 
     origin = draw(message_choices)
 
+    candidate_ids = dependency_candidates(walk, origin.seq)
+
+    candidate_count = len(candidate_ids)
+
+    depends_on: frozenset[RequestId] = frozenset()
+
+    if candidate_count > 0:
+        candidate_choices = st.sampled_from(candidate_ids)
+
+        dependency_sets = st.frozensets(candidate_choices, max_size=MAX_CHAT_DEPENDENCIES)
+
+        depends_on = draw(dependency_sets)
+
+    step = draw_chat_create_named_request(draw, walk, index, origin, depends_on)
+
+    return step
+
+
+def draw_chat_create_named_request(
+    draw: st.DrawFn,
+    walk: ChatWalk,
+    index: int,
+    origin: IngestedMessage,
+    depends_on: frozenset[RequestId],
+) -> tuple[Event, ChatWalk]:
+    """Draw the creation of one request from a named origin message and a named dependency set.
+
+    Args:
+        draw: Hypothesis' draw function, taken from the enclosing composite strategy.
+        walk: Where the chat currently stands.
+        index: Which step of the chat walk this is, counted from one.
+        origin: The ingested message this request comes from, whose seq it takes.
+        depends_on: The requests it waits for, which the caller has already narrowed to the live
+            ones that arrived earlier.
+
+    Returns:
+        The RequestCreated event, beside the walk it leaves behind.
+    """
     request_id = RequestId(f"r-{index}")
 
     worker_id = WorkerId(f"w-{index}")
 
     spec = draw(REQUEST_SPECS)
-
-    depends_on: frozenset[RequestId] = frozenset()
 
     replaces: RequestId | None = None
 
@@ -1727,10 +2177,6 @@ def draw_chat_create_request(draw: st.DrawFn, walk: ChatWalk, index: int) -> tup
 
     if known_count > 0:
         id_choices = st.sampled_from(known_ids)
-
-        dependency_sets = st.frozensets(id_choices, max_size=MAX_CHAT_DEPENDENCIES)
-
-        depends_on = draw(dependency_sets)
 
         replacement_is_named = draw(FLAGS)
 
@@ -1744,29 +2190,24 @@ def draw_chat_create_request(draw: st.DrawFn, walk: ChatWalk, index: int) -> tup
     if dependency_count > 0:
         initial_state = RequestState.WAITING
 
-    request_arguments: dict[str, Any] = {
-        "request_id": request_id,
-        "chat_id": walk.chat_id,
-        "requester": origin.sender,
-        "origin_message_id": origin.message_id,
-        "seq": origin.seq,
-        "revision": FIRST_WALK_REVISION,
-        "spec": spec,
-        "state": initial_state,
-        "depends_on": depends_on,
-        "replaces": replaces,
-        "posted_revision": None,
-    }
-
-    request = Request(**request_arguments)
+    request = make_request(
+        request_id=request_id,
+        chat_id=walk.chat_id,
+        requester=origin.sender,
+        origin_message_id=origin.message_id,
+        seq=origin.seq,
+        revision=FIRST_WALK_REVISION,
+        spec=spec,
+        state=initial_state,
+        depends_on=depends_on,
+        replaces=replaces,
+        posted_revision=None,
+        active_workers=frozenset(),
+    )
 
     arguments = build_chat_step_base(walk.chat_id, index)
 
-    arguments["type"] = "RequestCreated"
-
-    arguments["request"] = request
-
-    event = RequestCreated(**arguments)
+    event = make_request_created(**arguments, request=request)
 
     context = HistoryContext(
         chat_id=walk.chat_id,
@@ -1777,10 +2218,15 @@ def draw_chat_create_request(draw: st.DrawFn, walk: ChatWalk, index: int) -> tup
     )
 
     request_walk = WalkState(
-        state=initial_state, revision=FIRST_WALK_REVISION, posted_revision=None
+        state=initial_state,
+        revision=FIRST_WALK_REVISION,
+        posted_revision=None,
+        active_workers=NO_WALK_WORKERS,
     )
 
-    created_walk = RequestWalk(context=context, walk=request_walk, seq=origin.seq)
+    created_walk = RequestWalk(
+        context=context, walk=request_walk, seq=origin.seq, depends_on=depends_on
+    )
 
     next_walk = replace(
         walk,
@@ -1796,18 +2242,19 @@ def draw_chat_create_request(draw: st.DrawFn, walk: ChatWalk, index: int) -> tup
 def draw_stale_worker_failed(
     draw: st.DrawFn, context: HistoryContext, walk: WalkState, index: int, will_retry: bool
 ) -> tuple[Event, WalkState]:
-    """Draw a worker failure that names a revision an amendment has already left behind.
+    """Draw a tracked worker's failure that names a revision an amendment has left behind.
 
-    Part 1.4 gives ``WorkerFailed`` no revision guard, so this report from a worker that is one or
-    more revisions behind still decides a live RUNNING request's fate by its ``will_retry`` flag.
-    That is the asymmetry the single-request walk could not reach. The flag is a parameter rather
-    than a draw, exactly as ``build_worker_failed`` takes it, so each of the two tokens that reach
-    this function lands in one state rather than two.
+    ``WorkerFailed`` carries no revision guard, so this report from a worker the request is still
+    tracking, one or more revisions behind, still drops that worker and decides a live RUNNING
+    request's fate by its ``will_retry`` flag when it was the last one. That is the asymmetry the
+    single-request walk could not reach. The flag is a parameter rather than a draw, so each of
+    the two tokens that reach this function lands in one state rather than two.
 
     Args:
         draw: Hypothesis' draw function, taken from the enclosing composite strategy.
         context: The identifiers the request's events share.
-        walk: Where the request currently stands, at a revision past the first.
+        walk: Where the request currently stands, at a revision past the first, tracking at least
+            one worker.
         index: Which step of the chat walk this is, counted from one.
         will_retry: Whether this failure is followed by another attempt.
 
@@ -1816,34 +2263,29 @@ def draw_stale_worker_failed(
     """
     arguments = build_step_base(context, index)
 
+    reporting_worker_id = draw_tracked_worker(draw, walk)
+
     highest_stale_revision = walk.revision - 1
 
     stale_revisions = st.integers(min_value=1, max_value=highest_stale_revision)
 
     stale_revision = draw(stale_revisions)
 
-    arguments["type"] = "WorkerFailed"
+    stale_attempt = draw(ATTEMPT_NUMBERS)
 
-    arguments["request_id"] = context.request_id
+    stale_reason = draw(FAILURE_REASONS)
 
-    arguments["revision"] = stale_revision
+    event = make_worker_failed(
+        **arguments,
+        request_id=context.request_id,
+        revision=stale_revision,
+        attempt=stale_attempt,
+        worker_id=reporting_worker_id,
+        reason=stale_reason,
+        will_retry=will_retry,
+    )
 
-    arguments["attempt"] = draw(ATTEMPT_NUMBERS)
-
-    arguments["worker_id"] = context.worker_id
-
-    arguments["reason"] = draw(FAILURE_REASONS)
-
-    arguments["will_retry"] = will_retry
-
-    event = WorkerFailed(**arguments)
-
-    next_walk = walk
-
-    if will_retry:
-        next_walk = WalkState(
-            state=RequestState.QUEUED, revision=walk.revision, posted_revision=None
-        )
+    next_walk = walk_after_one_worker_leaves(walk, reporting_worker_id, will_retry)
 
     step = (event, next_walk)
 
@@ -1896,7 +2338,9 @@ def draw_chat_request_step(
             draw, chosen.context, chosen.walk, index, token
         )
 
-    advanced = replace(chosen, walk=next_request_walk)
+    next_held_result = held_result_after_step(chosen, token, event)
+
+    advanced = replace(chosen, walk=next_request_walk, held_result=next_held_result)
 
     next_requests = list(walk.requests)
 
@@ -1916,6 +2360,92 @@ def draw_chat_request_step(
     return step
 
 
+def held_result_after_step(chosen: RequestWalk, token: str, event: Event) -> ResultReady | None:
+    """Return the answer one request is holding after one request-level step.
+
+    Args:
+        chosen: The request as the walk stood before the step.
+        token: The step that was taken, as this module's tokens name it.
+        event: The event the step produced.
+
+    Returns:
+        The result the request now holds, which is None when it holds none.
+    """
+    if token == RESULT_READY:
+        accepted_result = cast(ResultReady, event)
+
+        return accepted_result
+
+    token_clears_the_result = token in RESULT_CLEARING_TOKENS
+
+    if token_clears_the_result:
+        return None
+
+    kept_result = chosen.held_result
+
+    return kept_result
+
+
+def every_dependency_has_finished(walk: ChatWalk, chosen: RequestWalk) -> bool:
+    """Report whether every request the chosen one waits on has reached a terminal state.
+
+    Args:
+        walk: The chat walk, which holds every request this chat has created.
+        chosen: The request whose dependencies are in question.
+
+    Returns:
+        True when the chosen request has no unfinished dependency left.
+    """
+    for one_request in walk.requests:
+        dependency_is_named = one_request.context.request_id in chosen.depends_on
+
+        if not dependency_is_named:
+            continue
+
+        dependency_has_finished = one_request.walk.state in TERMINAL_WALK_STATES
+
+        if not dependency_has_finished:
+            return False
+
+    return True
+
+
+def tokens_without_a_blocked_unblock(
+    walk: ChatWalk, chosen: RequestWalk, offered: list[str]
+) -> list[str]:
+    """Return the offered steps with ``unblock`` withheld while a dependency is still live.
+
+    The fold refuses a ``RequestUnblocked`` whose dependencies have not all finished, which is the
+    condition ``SPEC.md`` section 4 writes for the move. A request's own token list cannot apply it,
+    because it sees one request; this is the layer that holds them all.
+
+    Args:
+        walk: The chat walk.
+        chosen: The request the step is for.
+        offered: The steps its own state allows.
+
+    Returns:
+        The steps that are legal for this request in this chat.
+    """
+    unblock_is_offered = UNBLOCK in offered
+
+    if not unblock_is_offered:
+        return offered
+
+    dependencies_have_finished = every_dependency_has_finished(walk, chosen)
+
+    if dependencies_have_finished:
+        return offered
+
+    allowed_tokens: list[str] = []
+
+    for one_token in offered:
+        if one_token != UNBLOCK:
+            allowed_tokens.append(one_token)
+
+    return allowed_tokens
+
+
 def draw_chat_advance_request(
     draw: st.DrawFn, walk: ChatWalk, index: int
 ) -> tuple[Event, ChatWalk]:
@@ -1930,7 +2460,9 @@ def draw_chat_advance_request(
 
     chosen = walk.requests[request_index]
 
-    available_tokens = chat_request_step_tokens(chosen.walk.state, chosen.walk.revision)
+    offered_tokens = chat_request_step_tokens(chosen.walk)
+
+    available_tokens = tokens_without_a_blocked_unblock(walk, chosen, offered_tokens)
 
     weighted_choices = weighted_tokens(available_tokens, CHAT_REQUEST_STEP_WEIGHTS)
 
@@ -1955,13 +2487,11 @@ def draw_chat_confirm_post(draw: st.DrawFn, walk: ChatWalk, index: int) -> tuple
 
     arguments = build_chat_step_base(walk.chat_id, index)
 
-    arguments["type"] = "PostConfirmed"
-
-    arguments["post_key"] = post_key
-
-    arguments["platform_message_id"] = platform_message_id
-
-    event = PostConfirmed(**arguments)
+    event = make_post_confirmed(
+        **arguments,
+        post_key=post_key,
+        platform_message_id=platform_message_id,
+    )
 
     kept_keys: list[PostKey] = []
 
@@ -2027,19 +2557,14 @@ def draw_chat_ask_clarification(
 
     arguments = build_chat_step_base(walk.chat_id, index)
 
-    arguments["type"] = "ClarificationAsked"
-
-    arguments["user_id"] = user_id
-
-    arguments["request_id"] = request_id
-
-    arguments["message_ids"] = asked_ids
-
-    arguments["question"] = question
-
-    arguments["expires_at"] = expires_at
-
-    event = ClarificationAsked(**arguments)
+    event = make_clarification_asked(
+        **arguments,
+        user_id=user_id,
+        request_id=request_id,
+        message_ids=asked_ids,
+        question=question,
+        expires_at=expires_at,
+    )
 
     next_walk = replace(walk, open_question_users=(*walk.open_question_users, user_id))
 
@@ -2083,13 +2608,11 @@ def draw_chat_answer_clarification(
 
     arguments = build_chat_step_base(walk.chat_id, index)
 
-    arguments["type"] = "ClarificationAnswered"
-
-    arguments["user_id"] = user_id
-
-    arguments["answer_message_id"] = answer_message_id
-
-    event = ClarificationAnswered(**arguments)
+    event = make_clarification_answered(
+        **arguments,
+        user_id=user_id,
+        answer_message_id=answer_message_id,
+    )
 
     next_walk = closed_question_walk(walk, user_id)
 
@@ -2110,11 +2633,7 @@ def draw_chat_expire_clarification(
 
     arguments = build_chat_step_base(walk.chat_id, index)
 
-    arguments["type"] = "ClarificationExpired"
-
-    arguments["user_id"] = user_id
-
-    event = ClarificationExpired(**arguments)
+    event = make_clarification_expired(**arguments, user_id=user_id)
 
     next_walk = closed_question_walk(walk, user_id)
 
@@ -2232,6 +2751,8 @@ def build_chat_history(walk: ChatWalk, events: tuple[Event, ...]) -> ChatHistory
             state=one_request.walk.state,
             revision=Revision(one_request.walk.revision),
             posted_revision=posted_revision,
+            active_workers=frozenset(one_request.walk.active_workers),
+            held_result=one_request.held_result,
         )
 
         final_requests.append(one_outcome)
@@ -2373,3 +2894,220 @@ def draw_busy_chat_history(draw: st.DrawFn) -> ChatHistory:
 
 
 BUSY_CHAT_HISTORIES: SearchStrategy[ChatHistory] = draw_busy_chat_history()
+
+
+DEPENDENCY_CHAIN_PARENT_COUNT = 3
+
+DEPENDENCY_CHAIN_MESSAGE_COUNT = 6
+
+
+@st.composite
+def draw_dependency_chain_history(draw: st.DrawFn) -> ChatHistory:
+    """Draw a chat history in which a dependency is cleared by each of the three terminal states.
+
+        A request waits on another until that other one *finishes*, and a request finishes in three
+        different ways. The uniform walk reaches one of those three by luck and the other two
+        hardly ever, so a dependency cleared by a cancel or by an exhausted retry was never folded.
+        This spine builds three pairs: three parents, each driven to one of POSTED, CANCELLED and
+        FAILED, and three children that each wait on one parent and are then released.
+
+        The children are created from later messages than their parents, because a dependency must
+        have arrived first, and the parents are still live when the children are created, because a
+        dependency must not have finished yet. Those are the two rules ``ChatState`` enforces on a
+        created request, and the shape of this spine is what they allow.
+
+    The first child is then driven to READY and cancelled, and the second to a hedged pair and
+        cancelled. Those are the two cells of the rule table the weighted walk measurably reaches
+        least: a cancel needs to land on a request that has got as far as RUNNING or READY, and the
+        walk spends most of its cancels on requests that are still queued. The first of the two also
+        drops a held answer, which is how ``results`` loses an entry to a cancel rather than to a
+        post, and the second cancels two live workers at once.
+
+        Args:
+            draw: Hypothesis' draw function, supplied by the composite decorator.
+
+        Returns:
+            The history, in which every dependency has been cleared by a terminal parent.
+    """
+    chat_text = draw(SIMPLE_IDS)
+
+    chat_id = ChatId(chat_text)
+
+    walk = empty_chat_walk(chat_id)
+
+    collected_events: list[Event] = []
+
+    step_index = 0
+
+    for _ in range(DEPENDENCY_CHAIN_MESSAGE_COUNT):
+        step_index = step_index + 1
+
+        one_event, walk = draw_chat_ingest_message(draw, walk, step_index)
+
+        collected_events.append(one_event)
+
+    no_dependencies: frozenset[RequestId] = frozenset()
+
+    for parent_number in range(DEPENDENCY_CHAIN_PARENT_COUNT):
+        step_index = step_index + 1
+
+        parent_origin = walk.messages[parent_number]
+
+        one_event, walk = draw_chat_create_named_request(
+            draw, walk, step_index, parent_origin, no_dependencies
+        )
+
+        collected_events.append(one_event)
+
+    for child_number in range(DEPENDENCY_CHAIN_PARENT_COUNT):
+        step_index = step_index + 1
+
+        child_origin = walk.messages[DEPENDENCY_CHAIN_PARENT_COUNT + child_number]
+
+        parent_id = walk.requests[child_number].context.request_id
+
+        child_dependencies = frozenset([parent_id])
+
+        one_event, walk = draw_chat_create_named_request(
+            draw, walk, step_index, child_origin, child_dependencies
+        )
+
+        collected_events.append(one_event)
+
+    step_index = step_index + 1
+
+    one_event, walk = draw_chat_request_step(
+        draw, walk, step_index, DEPENDENCY_CHAIN_PARENT_COUNT, AMEND_IN_PLACE
+    )
+
+    collected_events.append(one_event)
+
+    for parent_number in range(DEPENDENCY_CHAIN_PARENT_COUNT):
+        terminal_state = DEPENDENCY_CHAIN_TERMINAL_STATES[parent_number]
+
+        parent_tokens = DEPENDENCY_CHAIN_PARENT_TOKENS[terminal_state]
+
+        for one_token in parent_tokens:
+            step_index = step_index + 1
+
+            one_event, walk = draw_chat_request_step(
+                draw, walk, step_index, parent_number, one_token
+            )
+
+            collected_events.append(one_event)
+
+    for child_number in range(DEPENDENCY_CHAIN_PARENT_COUNT):
+        step_index = step_index + 1
+
+        child_index = DEPENDENCY_CHAIN_PARENT_COUNT + child_number
+
+        one_event, walk = draw_chat_request_step(draw, walk, step_index, child_index, UNBLOCK)
+
+        collected_events.append(one_event)
+
+    first_child_index = DEPENDENCY_CHAIN_PARENT_COUNT
+
+    for one_token in CANCELLED_ANSWER_TOKENS:
+        step_index = step_index + 1
+
+        one_event, walk = draw_chat_request_step(
+            draw, walk, step_index, first_child_index, one_token
+        )
+
+        collected_events.append(one_event)
+
+    second_child_index = DEPENDENCY_CHAIN_PARENT_COUNT + 1
+
+    for one_token in CANCELLED_ATTEMPT_TOKENS:
+        step_index = step_index + 1
+
+        one_event, walk = draw_chat_request_step(
+            draw, walk, step_index, second_child_index, one_token
+        )
+
+        collected_events.append(one_event)
+
+    events = tuple(collected_events)
+
+    history = build_chat_history(walk, events)
+
+    return history
+
+
+DEPENDENCY_CHAIN_HISTORIES: SearchStrategy[ChatHistory] = draw_dependency_chain_history()
+
+
+OUT_OF_ORDER_MESSAGE_COUNT = 4
+
+
+@st.composite
+def draw_out_of_order_history(draw: st.DrawFn) -> ChatHistory:
+    """Draw a chat history whose requests are created in the reverse of their arrival order.
+
+    Intake runs as a separate task per burst, so two decisions can come back in the other order
+    and a request can be created carrying a lower ``seq`` than one already in the arrival order.
+    ``ChatState`` answers that by sorting rather than appending. Part 1.5's walk could not create
+    a request out of ``seq`` order at all, so across 9,148 observations the sort never reordered
+    anything and deleting it left the suite green. This spine creates every request from the last
+    message backwards, so every single creation but the first lands in front of what is already
+    there and the sort decides the whole order.
+
+    Args:
+        draw: Hypothesis' draw function, supplied by the composite decorator.
+
+    Returns:
+        The history, whose creation order is the exact reverse of its arrival order.
+    """
+    chat_text = draw(SIMPLE_IDS)
+
+    chat_id = ChatId(chat_text)
+
+    walk = empty_chat_walk(chat_id)
+
+    collected_events: list[Event] = []
+
+    step_index = 0
+
+    for _ in range(OUT_OF_ORDER_MESSAGE_COUNT):
+        step_index = step_index + 1
+
+        one_event, walk = draw_chat_ingest_message(draw, walk, step_index)
+
+        collected_events.append(one_event)
+
+    no_dependencies: frozenset[RequestId] = frozenset()
+
+    highest_message_index = OUT_OF_ORDER_MESSAGE_COUNT - 1
+
+    for backwards_offset in range(OUT_OF_ORDER_MESSAGE_COUNT):
+        step_index = step_index + 1
+
+        message_index = highest_message_index - backwards_offset
+
+        chosen_origin = walk.messages[message_index]
+
+        one_event, walk = draw_chat_create_named_request(
+            draw, walk, step_index, chosen_origin, no_dependencies
+        )
+
+        collected_events.append(one_event)
+
+    extra_counts = st.integers(min_value=0, max_value=MAX_CHAT_STEPS)
+
+    extra_count = draw(extra_counts)
+
+    for _ in range(extra_count):
+        step_index = step_index + 1
+
+        one_event, walk = draw_chat_step(draw, walk, step_index)
+
+        collected_events.append(one_event)
+
+    events = tuple(collected_events)
+
+    history = build_chat_history(walk, events)
+
+    return history
+
+
+OUT_OF_ORDER_HISTORIES: SearchStrategy[ChatHistory] = draw_out_of_order_history()
