@@ -429,6 +429,7 @@ HARNESS_HISTORIES: SearchStrategy[ChatHistory] = st.one_of(
 """What the nine properties run over: the uniform postless walk and the two forced spines."""
 
 
+@slow_property
 @given(POSTLESS_CHAT_HISTORIES)
 def test_a_postless_history_carries_no_post_intended_and_no_post_confirmed(
     history: ChatHistory,

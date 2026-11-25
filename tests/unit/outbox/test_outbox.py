@@ -47,7 +47,12 @@ from chatagent.outbox.outbox import (
 )
 from chatagent.ports.clock import TimerHandle
 from chatagent.ports.gateway import RejectedSendError, TransientSendError
-from tests.builders import make_outgoing_post, make_post_intended, make_reaction
+from tests.builders import (
+    make_outbox_config,
+    make_outgoing_post,
+    make_post_intended,
+    make_reaction,
+)
 
 CHAT_ID = make_chat_id("chat-demo")
 
@@ -66,6 +71,25 @@ ONE_CHUNK = 1
 EYES_EMOJI = "\N{EYES}"
 
 DEFAULT_GAP_SECONDS = 0.3
+
+GATE_CONFIG = make_outbox_config(
+    order_per_requester=False,
+    ack_wait_s=3.0,
+    status_after_s=3.0,
+    min_post_gap_ms=300,
+    ack_emoji="\N{EYES}",
+    max_post_chars=4000,
+)
+"""The config these tests pace against, with every field named rather than defaulted.
+
+``DEFAULT_GAP_SECONDS`` above is pinned as a literal on purpose — a test that compares a constant
+to itself catches nothing — but pinning the expectation while leaving the *config* implicit made
+the pairing invisible. Measured: moving ``min_post_gap_ms``'s default from 300 to 500 left this
+module's clock advance short, so a delivery never returned and the run died at the pytest timeout
+with a stack dump naming neither the default that moved nor the file holding it. Naming the six
+fields here turns that into an ordinary failing assertion, and matches what the property module
+beside this one already does.
+"""
 
 SLOW_GAP_MS = 750
 
@@ -237,7 +261,7 @@ async def test_an_empty_outbox_delivers_nothing() -> None:
 
     chat_state = pending_state([])
 
-    outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert outcome == DeliveryOutcome(confirmations=(), halted_by=None)
 
@@ -264,7 +288,7 @@ async def test_pending_posts_are_delivered_oldest_first() -> None:
 
     chat_state = pending_state(posts)
 
-    outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert posted_texts(gateway) == ["first", "second", "third"]
 
@@ -296,7 +320,7 @@ async def test_the_gap_is_slept_once_between_each_pair_of_sends() -> None:
 
     chat_state = pending_state(posts)
 
-    await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert recorder.recorded_sleeps == [DEFAULT_GAP_SECONDS, DEFAULT_GAP_SECONDS]
 
@@ -313,7 +337,7 @@ async def test_one_post_is_not_paced_at_all() -> None:
 
     chat_state = pending_state([status_post(number=1, text="only", reply_to=None)])
 
-    await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert recorder.recorded_sleeps == []
 
@@ -398,7 +422,7 @@ async def test_a_delivery_really_waits_on_the_injected_clock() -> None:
 
     chat_state = pending_state(posts)
 
-    delivery = asyncio.ensure_future(deliver(chat_state, gateway, clock, ids, OutboxConfig()))
+    delivery = asyncio.ensure_future(deliver(chat_state, gateway, clock, ids, GATE_CONFIG))
 
     await clock.run_until_idle()
 
@@ -429,7 +453,7 @@ async def test_a_reaction_is_confirmed_with_the_message_it_reacted_to() -> None:
 
     chat_state = pending_state([ack_post(number=1, message_id=injected.message_id)])
 
-    outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert len(outcome.confirmations) == 1
 
@@ -454,7 +478,7 @@ async def test_a_confirmation_names_the_intent_that_caused_it() -> None:
 
     chat_state = pending_state([one_post])
 
-    outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     confirmation = outcome.confirmations[0]
 
@@ -485,7 +509,7 @@ async def test_a_transient_failure_stops_and_returns_the_platform_s_own_retry_hi
 
     gateway.fail_next(ONE_FAILURE, TransientSendError(PLATFORM_RETRY_SECONDS))
 
-    outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert outcome.confirmations == ()
 
@@ -508,7 +532,7 @@ async def test_a_transient_failure_with_no_guidance_falls_back_to_one_second() -
 
     gateway.fail_next(ONE_FAILURE, TransientSendError())
 
-    outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert outcome.halted_by == RetryAfter(seconds=1.0)
 
@@ -539,7 +563,7 @@ async def test_a_transient_failure_stops_after_the_posts_that_did_get_through() 
 
     gateway.fail_next(ONE_FAILURE, TransientSendError(PLATFORM_RETRY_SECONDS))
 
-    outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert len(outcome.confirmations) == 1
 
@@ -570,7 +594,7 @@ async def test_a_transient_failure_resumes_on_a_later_call_with_no_duplicates() 
 
     gateway.fail_next(ONE_FAILURE, TransientSendError(PLATFORM_RETRY_SECONDS))
 
-    first_outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    first_outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert first_outcome.confirmations == ()
 
@@ -578,7 +602,7 @@ async def test_a_transient_failure_resumes_on_a_later_call_with_no_duplicates() 
 
     state_after_first = apply_confirmations(chat_state, first_outcome.confirmations)
 
-    second_outcome = await deliver(state_after_first, gateway, recorder, ids, OutboxConfig())
+    second_outcome = await deliver(state_after_first, gateway, recorder, ids, GATE_CONFIG)
 
     assert second_outcome.halted_by is None
 
@@ -619,13 +643,13 @@ async def test_a_delivery_that_got_part_way_resumes_from_where_it_stopped() -> N
 
     gateway.fail_next(ONE_FAILURE, TransientSendError(PLATFORM_RETRY_SECONDS))
 
-    first_outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    first_outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     state_after_first = apply_confirmations(chat_state, first_outcome.confirmations)
 
     assert len(state_after_first.pending_posts) == 2
 
-    second_outcome = await deliver(state_after_first, gateway, recorder, ids, OutboxConfig())
+    second_outcome = await deliver(state_after_first, gateway, recorder, ids, GATE_CONFIG)
 
     assert second_outcome.halted_by is None
 
@@ -658,7 +682,7 @@ async def test_a_permanent_rejection_stops_and_names_the_key_and_the_reason() ->
 
     gateway.fail_next(ONE_FAILURE, RejectedSendError(REJECTION_REASON))
 
-    outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert outcome.confirmations == ()
 
@@ -685,7 +709,7 @@ async def test_a_post_quoting_a_message_the_platform_does_not_know_is_a_permanen
 
     chat_state = pending_state([one_post])
 
-    outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert outcome.confirmations == ()
 
@@ -739,7 +763,7 @@ async def test_a_key_a_reaction_has_taken_is_a_permanent_failure_for_a_post() ->
 
     chat_state = pending_state([clashing_post])
 
-    outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert isinstance(outcome.halted_by, PermanentFailure)
 
@@ -767,9 +791,9 @@ async def test_delivering_the_same_pending_list_twice_posts_nothing_twice() -> N
 
     chat_state = pending_state(posts)
 
-    first_outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    first_outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
-    second_outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    second_outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert posted_texts(gateway) == [EYES_EMOJI, "second"]
 
@@ -810,7 +834,7 @@ async def test_cancelling_a_delivery_part_way_through_posts_nothing_twice() -> N
 
     chat_state = pending_state(posts)
 
-    delivery = asyncio.ensure_future(deliver(chat_state, gateway, clock, ids, OutboxConfig()))
+    delivery = asyncio.ensure_future(deliver(chat_state, gateway, clock, ids, GATE_CONFIG))
 
     await clock.run_until_idle()
 
@@ -823,7 +847,7 @@ async def test_cancelling_a_delivery_part_way_through_posts_nothing_twice() -> N
 
     recorder = RecordingClock(clock)
 
-    outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert posted_texts(gateway) == ["first", "second", "third"]
 
@@ -866,7 +890,7 @@ async def test_a_permanent_rejection_mid_batch_names_that_post_and_keeps_the_ear
 
     gateway.fail_next(ONE_FAILURE, RejectedSendError(REJECTION_REASON))
 
-    outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+    outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
 
     assert len(outcome.confirmations) == 1
 

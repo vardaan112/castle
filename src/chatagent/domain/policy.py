@@ -1233,21 +1233,21 @@ def classify_result(state: ChatState, result: ResultReady) -> Classification:
 
 
 def _intend_ack(
-    plan: AckPlan,
+    one_plan: AckPlan,
     state: ChatState,
     ids: EventIdSource,
     now: datetime,
     causation_id: EventId | None,
     config: OutboxConfig,
 ) -> PostIntended:
-    """Turn one ack plan into the reaction event that records it.
+    """Turn one ack one_plan into the reaction event that records it.
 
     The event names ``ACK_REVISION`` rather than the request's current revision, so that the event
     and the key it carries say the same thing. ``AckPlan`` carries no revision on purpose, and
     reading one out of the state here would put back exactly the field it removed.
 
     Args:
-        plan: The ack to record.
+        one_plan: The ack to record.
         state: The chat the ack belongs to, which supplies the chat id.
         ids: Where the event id comes from.
         now: The time to stamp the event with.
@@ -1257,12 +1257,12 @@ def _intend_ack(
     Returns:
         The one ``PostIntended`` event the ack posts under.
     """
-    post_key = post_key_for(plan.request_id, ACK_REVISION, "ack")
+    post_key = post_key_for(one_plan.request_id, ACK_REVISION, "ack")
 
     reaction = Reaction(
         post_key=post_key,
         chat_id=state.chat_id,
-        message_id=plan.origin_message_id,
+        message_id=one_plan.origin_message_id,
         emoji=config.ack_emoji,
     )
 
@@ -1274,7 +1274,7 @@ def _intend_ack(
         at=now,
         causation_id=causation_id,
         post_key=post_key,
-        request_id=plan.request_id,
+        request_id=one_plan.request_id,
         revision=ACK_REVISION,
         part="ack",
         payload=reaction,
@@ -1286,23 +1286,23 @@ def _intend_ack(
 
 
 def _intend_answer(
-    plan: AnswerPlan,
+    one_plan: AnswerPlan,
     state: ChatState,
     ids: EventIdSource,
     now: datetime,
     causation_id: EventId | None,
 ) -> tuple[PostIntended, ...]:
-    """Turn one answer plan into the whole batch of chunk events it posts as.
+    """Turn one answer one_plan into the whole batch of chunk events it posts as.
 
     Every chunk of one answer is intended together and in order, chunk zero first, because the
     state machine only lets a later chunk land on a request the first chunk has already moved to
     POSTED. A batch split across two calls would be a batch that can arrive out of order.
 
-    The chunk text is copied exactly as the plan holds it. Any ``(i/n)`` marker is display the
+    The chunk text is copied exactly as the one_plan holds it. Any ``(i/n)`` marker is display the
     planner has already added, not data this function derives.
 
     Args:
-        plan: The answer to record, already split into the chunks it will be sent as.
+        one_plan: The answer to record, already split into the chunks it will be sent as.
         state: The chat the answer belongs to, which supplies the chat id.
         ids: Where each event id comes from.
         now: The time to stamp every event in the batch with.
@@ -1311,22 +1311,22 @@ def _intend_answer(
     Returns:
         One ``PostIntended`` per chunk, in chunk order.
     """
-    chunk_count = len(plan.chunks)
+    chunk_count = len(one_plan.chunks)
 
     chunk_events: list[PostIntended] = []
 
     chunk_index = FIRST_CHUNK_INDEX
 
     while chunk_index < chunk_count:
-        one_chunk = plan.chunks[chunk_index]
+        one_chunk = one_plan.chunks[chunk_index]
 
-        post_key = post_key_for(plan.request_id, plan.revision, "full", chunk_index)
+        post_key = post_key_for(one_plan.request_id, one_plan.revision, "full", chunk_index)
 
         outgoing_post = OutgoingPost(
             post_key=post_key,
             chat_id=state.chat_id,
             text=one_chunk,
-            reply_to=plan.reply_to,
+            reply_to=one_plan.reply_to,
         )
 
         event_id = ids.new_event_id()
@@ -1337,8 +1337,8 @@ def _intend_answer(
             at=now,
             causation_id=causation_id,
             post_key=post_key,
-            request_id=plan.request_id,
-            revision=plan.revision,
+            request_id=one_plan.request_id,
+            revision=one_plan.revision,
             part="full",
             payload=outgoing_post,
             chunk_index=chunk_index,
@@ -1355,20 +1355,20 @@ def _intend_answer(
 
 
 def _intend_one_message(
-    plan: StatusPlan | ApologyPlan,
+    one_plan: StatusPlan | ApologyPlan,
     part: PostPart,
     state: ChatState,
     ids: EventIdSource,
     now: datetime,
     causation_id: EventId | None,
 ) -> PostIntended:
-    """Turn one status or apology plan into the single message event that records it.
+    """Turn one status or apology one_plan into the single message event that records it.
 
     The two plans have the same shape and differ only in the part they post under, so they share
     one builder rather than two that would drift apart.
 
     Args:
-        plan: The status line or apology to record.
+        one_plan: The status line or apology to record.
         part: Which part of the request's output this is.
         state: The chat the message belongs to, which supplies the chat id.
         ids: Where the event id comes from.
@@ -1378,13 +1378,13 @@ def _intend_one_message(
     Returns:
         The one ``PostIntended`` event the message posts under.
     """
-    post_key = post_key_for(plan.request_id, plan.revision, part)
+    post_key = post_key_for(one_plan.request_id, one_plan.revision, part)
 
     outgoing_post = OutgoingPost(
         post_key=post_key,
         chat_id=state.chat_id,
-        text=plan.text,
-        reply_to=plan.reply_to,
+        text=one_plan.text,
+        reply_to=one_plan.reply_to,
     )
 
     event_id = ids.new_event_id()
@@ -1395,8 +1395,8 @@ def _intend_one_message(
         at=now,
         causation_id=causation_id,
         post_key=post_key,
-        request_id=plan.request_id,
-        revision=plan.revision,
+        request_id=one_plan.request_id,
+        revision=one_plan.revision,
         part=part,
         payload=outgoing_post,
         chunk_index=FIRST_CHUNK_INDEX,

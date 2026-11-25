@@ -1036,6 +1036,29 @@ def _attempts_after_worker_started(state: ChatState, event: WorkerStarted) -> di
     return new_attempts
 
 
+def _failure_reasons_after_worker_failed(
+    state: ChatState, event: WorkerFailed
+) -> dict[RequestId, FailureReason]:
+    """Return the failure reasons after one worker gave up, with this request's reason the newest.
+
+    Every ``WorkerFailed`` is recorded, not only the one that ends the request, because what the
+    apology wants is the *last* thing that went wrong and a worker that failed while another was
+    still live is still the most recent. Overwriting rather than appending is what makes it "last".
+
+    Args:
+        state: The state before the event.
+        event: The failure, which names the request and the reason the worker gave.
+
+    Returns:
+        The new reason index, holding every earlier entry plus this one.
+    """
+    updated_reasons: dict[RequestId, FailureReason] = _mapping_copy(state.failure_reasons)
+
+    updated_reasons[event.request_id] = event.reason
+
+    return updated_reasons
+
+
 def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChanges:
     """Return the changes an event that names one request makes to the request index.
 
@@ -1071,14 +1094,7 @@ def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChan
         changes["attempts"] = new_attempts
 
     if isinstance(event, WorkerFailed):
-        new_failure_reasons: dict[RequestId, FailureReason] = {}
-
-        for one_failed_request_id in state.failure_reasons:
-            new_failure_reasons[one_failed_request_id] = state.failure_reasons[
-                one_failed_request_id
-            ]
-
-        new_failure_reasons[request_id] = event.reason
+        new_failure_reasons = _failure_reasons_after_worker_failed(state, event)
 
         changes["failure_reasons"] = new_failure_reasons
 

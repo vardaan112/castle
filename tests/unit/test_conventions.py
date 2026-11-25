@@ -1565,7 +1565,7 @@ def test_every_pydantic_model_in_the_package_is_frozen() -> None:
 
 SCANNED_TEST_DIRECTORY_NAMES = ["sim", "scenarios", "golden"]
 
-SCANNED_TEST_FILE_NAMES = ["builders.py", "histories.py", "strategies.py"]
+SCANNED_TEST_FILE_NAMES = ["builders.py", "histories.py", "strategies.py", "outbox_harness.py"]
 
 
 def find_scanned_test_roots() -> list[pathlib.Path]:
