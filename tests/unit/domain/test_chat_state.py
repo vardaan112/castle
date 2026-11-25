@@ -1533,27 +1533,36 @@ def test_a_refused_post_leaves_the_pending_posts_with_its_reason_recorded() -> N
 def test_a_refused_post_does_not_move_the_request_it_was_for() -> None:
     """A post that will never go out is not an answer that was never produced.
 
-    The refused post here is the request's own full answer, which is the case where moving the
-    request would be tempting: it is POSTED because the intention was appended, and the platform
-    refusing the send does not unsay that the answer was produced and decided on.
+    The refused post here is the request's ack, taken while the request is READY and still holding
+    its answer. That is the case worth pinning: the chat has an answer to lose, so a fold that
+    moved the request or dropped what it holds would be visible.
+
+    The held-answer check asserts the chat holds one first. Without that, it compared an empty
+    mapping to an empty mapping and a fold that wiped every held answer passed it.
     """
-    events = driven_to_posted()
+    events = driven_to_ready()
+
+    events.append(build_post_intended(5, "p-ack", "ack", FIRST_REQUEST_ID, 1))
 
     state = folded(events)
 
     request_before = state.requests[make_request_id(FIRST_REQUEST_ID)]
 
-    assert request_before.state == RequestState.POSTED
+    assert request_before.state == RequestState.READY
 
-    failed = build_post_failed(6, "p-full")
+    failed = build_post_failed(6, "p-ack")
 
     after = state.apply(failed)
 
     assert after.requests[make_request_id(FIRST_REQUEST_ID)] == request_before
 
-    assert after.results == state.results
-
     assert after.post_requests == state.post_requests
+
+    held_before = state.results
+
+    assert held_before != {}, "this chat must still hold an answer, or the next line proves nothing"
+
+    assert after.results == held_before
 
 
 def test_refusing_a_post_that_is_not_pending_is_a_state_error() -> None:
