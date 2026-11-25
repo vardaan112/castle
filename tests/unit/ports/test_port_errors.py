@@ -1,6 +1,6 @@
 """The error taxonomies the gateway and model ports define.
 
-These are the types part 6.5's retry rules read, so each one is constructed here and its message
+These are the types the retry paths read, so each one is constructed here and its message
 checked. A retryable failure and a permanent one have to be different types rather than different
 strings, because a caller deciding whether to retry must not be parsing prose.
 """

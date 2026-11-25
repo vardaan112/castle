@@ -3,7 +3,7 @@ scenario: runaway_worker_capped
 -- chat --
 [09:00:00] msg_000001 alice: what's the price of NVDA?
 [09:00:00] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
-[09:00:00] msg_000002 bot [req_0001_00000000:1:apology] (reply to msg_000001 "what's the price of NVDA?"): Sorry, I couldn't finish this one (budget_turns). Ask again any time.
+[09:00:00] msg_000002 bot [req_0001_00000000:1:apology] (reply to msg_000001 "what's the price of NVDA?"): Sorry, I couldn't finish this one — it needed more steps than I allow. Ask again any time.
 
 -- requests --
 req_0001_00000000 alice seq=0 rev=1 FAILED quick "what's the price of NVDA?"

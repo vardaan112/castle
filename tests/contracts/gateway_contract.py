@@ -1031,8 +1031,8 @@ async def test_a_reaction_to_a_message_the_gateway_never_saw_is_rejected(
 
     The post half of this is pinned above, and the two are one rule: a send naming a message the
     platform never delivered is refused for good. Without this half a gateway could drop the check
-    on ``react`` alone and no test would notice, and part 6.5 would retry an ack that can never
-    land until its attempt budget ran out.
+    on ``react`` alone and no test would notice, and the delivery path would retry an ack that can
+    never land until its attempt budget ran out.
     """
     await establish_chat(harness, CHAT_ID)
 

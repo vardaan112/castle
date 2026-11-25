@@ -26,7 +26,7 @@ from chatagent.domain.events import (
 from chatagent.domain.fields import evolve
 from chatagent.domain.ids import MessageId, RequestId
 from chatagent.domain.messages import OutgoingPost
-from chatagent.domain.policy import post_key_for
+from chatagent.domain.policy import APOLOGY_REASON_WORDS, APOLOGY_WITH_REASON, post_key_for
 from chatagent.domain.requests import RequestState
 from tests.builders import (
     make_outgoing_post,
@@ -556,7 +556,7 @@ async def test_retries_exhausted_apology() -> None:
     apology = apologies[0]
 
     assert answer_text_of(apology) == (
-        "Sorry, I couldn't finish this one (timeout). Ask again any time."
+        APOLOGY_WITH_REASON.format(reason=APOLOGY_REASON_WORDS["timeout"])
     )
 
     payload = apology.payload

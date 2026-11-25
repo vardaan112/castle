@@ -35,6 +35,7 @@ from chatagent.workers.tools import (
     ToolRunner,
 )
 from tests.builders import make_tool_use_block
+from tests.unit.intake.test_classifier import SUPPORTED_SCHEMA_KEYWORDS
 
 AS_OF = datetime(2024, 6, 14, 21, 0, tzinfo=UTC)
 
@@ -408,10 +409,27 @@ TOOL_SCHEMA_KEYWORDS_ALLOWED: frozenset[str] = frozenset(
 )
 """Every JSON Schema keyword a generated tool schema may carry.
 
-The first five are the provider's documented subset, confirmed in part 5.1. ``title`` is there
-because pydantic emits one per model and the docs permit annotations without listing the keyword
-itself, so it is allowed here and recorded as a limit rather than stripped on an unconfirmed guess.
+All but ``title`` are in the subset part 5.1 confirmed, and the test below holds this set to that
+one so the two cannot drift apart. ``title`` is the exception: pydantic emits one per model, and
+the provider's docs permit annotations without listing the keyword, so it is allowed deliberately
+rather than stripped on an unconfirmed guess. `KNOWN_LIMITS.md` carries that exception.
 """
+
+
+ANNOTATIONS_ALLOWED_BEYOND_THE_CONFIRMED_SUBSET: frozenset[str] = frozenset({"title"})
+"""Keywords this schema emits that part 5.1's confirmed subset does not name."""
+
+
+def test_the_tool_schema_keywords_do_not_drift_from_the_confirmed_subset() -> None:
+    """Part 5.1 confirmed the provider's subset; this set must stay inside it plus the annotation.
+
+    The two lists were written independently in two suites and neither referenced the other, so
+    editing the confirmed subset would not have been noticed here. An unsupported keyword is a 400
+    on every worker turn at once, which is why the coupling is a test rather than a comment.
+    """
+    beyond_the_subset = TOOL_SCHEMA_KEYWORDS_ALLOWED - SUPPORTED_SCHEMA_KEYWORDS
+
+    assert beyond_the_subset == ANNOTATIONS_ALLOWED_BEYOND_THE_CONFIRMED_SUBSET
 
 
 def collect_tool_schema_keywords(node: object, path: str, found: list[str]) -> None:

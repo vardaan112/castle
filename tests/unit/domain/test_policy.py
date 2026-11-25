@@ -34,6 +34,7 @@ from chatagent.domain.events import (
     FIRST_CHUNK_INDEX,
     MAX_ANSWER_LENGTH,
     MIN_CHUNK_COUNT,
+    FailureReason,
     PostIntended,
     PostPart,
     ResultReady,
@@ -50,6 +51,7 @@ from chatagent.domain.ids import (
 from chatagent.domain.messages import MAX_TEXT_LENGTH, ChatMessage
 from chatagent.domain.policy import (
     ACK_REVISION,
+    APOLOGY_REASON_WORDS,
     APOLOGY_WITH_REASON,
     APOLOGY_WITHOUT_REASON,
     CLARIFY_KEY_PREFIX,
@@ -1925,6 +1927,24 @@ def test_a_status_line_is_planned_once_per_revision() -> None:
     assert statuses_in(settled_plans) == []
 
 
+def test_every_failure_reason_has_words_a_member_can_read() -> None:
+    """A reason with no phrase would reach a chat as its own slug, which is the whole point.
+
+    The apology interpolates the reason deliberately, so two requests that died of different
+    causes do not read alike. That only works while every reason has words, so the table is held
+    exhaustive here rather than trusted: a reason added without a phrase fails this test instead of
+    telling a member "budget_turns".
+    """
+    every_reason = get_args(FailureReason)
+
+    for one_reason in every_reason:
+        assert one_reason in APOLOGY_REASON_WORDS, (
+            f"{one_reason} has no member-facing words, so it would reach a chat as a slug"
+        )
+
+    assert len(APOLOGY_REASON_WORDS) == len(every_reason), "the table names a reason that is gone"
+
+
 def test_a_failed_request_gets_one_apology_quoting_its_question() -> None:
     """Spec section 4: retries exhausted posts a short apology quoting the question."""
     state = one_request_chat(
@@ -1939,9 +1959,13 @@ def test_a_failed_request_gets_one_apology_quoting_its_question() -> None:
 
     assert len(planned_apologies) == 1
 
-    assert planned_apologies[0].text == APOLOGY_WITH_REASON.format(reason="timeout")
+    assert planned_apologies[0].text == APOLOGY_WITH_REASON.format(
+        reason=APOLOGY_REASON_WORDS["timeout"]
+    )
 
-    assert "timeout" in planned_apologies[0].text
+    assert APOLOGY_REASON_WORDS["timeout"] in planned_apologies[0].text
+
+    assert "timeout" not in planned_apologies[0].text, "the slug itself must not reach the chat"
 
     assert planned_apologies[0].reply_to == "m-0"
 
@@ -2437,9 +2461,9 @@ def test_two_requests_that_failed_differently_get_different_apologies() -> None:
 
     assert rate_limited_apology.text != timed_out_apology.text
 
-    assert "rate_limited" in rate_limited_apology.text
+    assert APOLOGY_REASON_WORDS["rate_limited"] in rate_limited_apology.text
 
-    assert "timeout" in timed_out_apology.text
+    assert APOLOGY_REASON_WORDS["timeout"] in timed_out_apology.text
 
 
 def test_a_failed_request_with_no_recorded_reason_still_gets_an_apology() -> None:
@@ -2458,7 +2482,7 @@ def test_a_failed_request_with_no_recorded_reason_still_gets_an_apology() -> Non
 
     assert planned_apologies[0].text == APOLOGY_WITHOUT_REASON
 
-    assert "(" not in planned_apologies[0].text
+    assert "\u2014" not in planned_apologies[0].text
 
 
 def test_a_requests_own_unsettled_message_does_not_hold_its_ack() -> None:

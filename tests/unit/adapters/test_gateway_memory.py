@@ -564,7 +564,7 @@ async def test_fail_next_raises_exactly_the_scripted_count_and_then_posts_once()
     """Two scripted failures, two refusals, and the third attempt under the same key posts.
 
     Neither failed attempt may leave anything behind, so the one post that does land is the whole
-    transcript: this is the retry story part 6.5 will rely on.
+    transcript: this is the retry story the delivery path relies on.
     """
     _clock, gateway = open_gateway()
 
@@ -689,7 +689,7 @@ async def test_a_rejected_quote_does_not_spend_a_scripted_failure() -> None:
     The reading this module takes: the quote is checked first, the call is refused as
     ``RejectedSendError``, and the scripted transient failure is still there for the next real
     send. The other reading would have the scripted error mask the rejection, which would hand
-    part 6.5's retry rules a transient error for a post that can never succeed and have it retry
+    the delivery path a transient error for a post that can never succeed and have it retry
     until the budget ran out. A scripted failure is also meant to stand for a platform that was
     reached: a send the gateway refused outright was never sent.
     """
@@ -721,8 +721,8 @@ async def test_a_cross_kind_reaction_does_not_spend_a_scripted_failure() -> None
 
     The same reading as the rejected quote above, applied to the other permanent refusal: the
     gateway refused the call rather than attempting it, so there was no send for the platform to
-    fail. A gateway that spent the budget here would hand part 6.5 a transient error for a send
-    that can never succeed, and the retry the test armed its failure for would never happen.
+    fail. A gateway that spent the budget here would hand the delivery path a transient error for a
+    send that can never succeed, and the retry the test armed its failure for would never happen.
     """
     _clock, gateway = open_gateway()
 

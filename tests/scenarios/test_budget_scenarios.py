@@ -20,6 +20,7 @@ from chatagent.domain.events import (
 )
 from chatagent.domain.ids import RequestId
 from chatagent.domain.messages import OutgoingPost
+from chatagent.domain.policy import APOLOGY_REASON_WORDS
 from chatagent.domain.requests import RequestState
 from chatagent.ports.model import ModelRequest, ModelResponse
 from chatagent.workers.worker import DEFAULT_BUDGETS
@@ -316,7 +317,11 @@ async def test_retries_exhausted_apology_v2() -> None:
 
     assert isinstance(payload, OutgoingPost), "an apology must be a post, not a reaction"
 
-    assert "timeout" in payload.text, "the apology did not name the last reason"
+    assert APOLOGY_REASON_WORDS["timeout"] in payload.text, (
+        "the apology did not name the last reason"
+    )
+
+    assert "timeout" not in payload.text, "the slug itself must not reach the chat"
 
 
 def test_every_scenario_has_a_golden_on_disk() -> None:

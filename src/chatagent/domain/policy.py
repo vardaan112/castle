@@ -28,6 +28,7 @@ from chatagent.domain.events import (
     FIRST_CHUNK_INDEX,
     MIN_CHUNK_COUNT,
     DiscardReason,
+    FailureReason,
     PostIntended,
     PostPart,
     ResultReady,
@@ -351,12 +352,29 @@ STATUS_UPDATED_PREFIX = "Updated"
 
 AMENDED_ANSWER_NOTE = "updated: "
 
-APOLOGY_WITH_REASON = "Sorry, I couldn't finish this one ({reason}). Ask again any time."
-"""The apology for a FAILED request, naming the reason the last worker gave.
+APOLOGY_WITH_REASON = "Sorry, I couldn't finish this one — {reason}. Ask again any time."
+"""The apology for a FAILED request, saying in plain words why.
 
-The reason is one of ``FailureReason``'s eight slugs, so "rate_limited" and "timeout" produce
-visibly different apologies: two requests that died for different causes should not read alike in
-the chat when the log already knows which was which.
+Two requests that died of different causes should not read alike in the chat, so the reason is
+interpolated rather than dropped. It is phrased for a member rather than for an operator: the log
+already holds the slug, and a person reading "budget_turns" in a group chat learns nothing.
+"""
+
+APOLOGY_REASON_WORDS: dict[FailureReason, str] = {
+    "rate_limited": "the data service was too busy",
+    "server_error": "the data service had a problem",
+    "timeout": "it took too long to answer",
+    "budget_turns": "it needed more steps than I allow",
+    "budget_tokens": "it needed more reading than I allow",
+    "budget_wall": "it ran longer than I allow",
+    "bad_request": "I could not ask the question properly",
+    "internal": "something went wrong on my side",
+}
+"""What a member is told for each failure reason.
+
+Every member of ``FailureReason`` has an entry, which a conventions test holds exhaustive: a new
+reason with no phrase would otherwise reach a chat as its own slug, which is what this table
+exists to stop.
 """
 
 CLARIFY_EXPIRED_TEXT = "Dropping this one. Ask again any time."
@@ -1112,7 +1130,9 @@ def _apology_plans(state: ChatState) -> tuple[ApologyPlan, ...]:
         apology_line = APOLOGY_WITHOUT_REASON
 
         if failure_reason is not None:
-            apology_line = APOLOGY_WITH_REASON.format(reason=failure_reason)
+            reason_words = APOLOGY_REASON_WORDS[failure_reason]
+
+            apology_line = APOLOGY_WITH_REASON.format(reason=reason_words)
 
         one_plan = ApologyPlan(
             request_id=one_request_id,
