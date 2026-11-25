@@ -1,0 +1,1075 @@
+"""The worker loop: scripted conversations, concurrent tools, error mapping and cancellation."""
+
+import asyncio
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+import pytest
+
+from chatagent.actor.chat_actor import ChatContext
+from chatagent.actor.effects import StartWorker
+from chatagent.actor.inputs import WorkerErrored, WorkerReported
+from chatagent.adapters.clock_fake import FakeClock
+from chatagent.adapters.ids_fake import SeededIdGen
+from chatagent.adapters.market_fake import FakeMarket, FakePortfolios
+from chatagent.adapters.model_scripted import ScriptedModel, ScriptStep
+from chatagent.domain.events import MAX_ANSWER_LENGTH
+from chatagent.domain.ids import (
+    ChatId,
+    Revision,
+    WorkerId,
+    make_chat_id,
+    make_request_id,
+    make_worker_id,
+)
+from chatagent.domain.messages import ChatMessage
+from chatagent.domain.requests import RequestSpec
+from chatagent.ports.model import (
+    BadRequestError,
+    ModelClient,
+    ModelError,
+    ModelRequest,
+    ModelResponse,
+    ModelTimeoutError,
+    RateLimitedError,
+    ServerError,
+    TextBlock,
+    ToolResultBlock,
+)
+from chatagent.workers.cache import ToolCache
+from chatagent.workers.tools import TOOL_DEFINITIONS, TOOL_SPECS, ToolOutcome, ToolRunner
+from chatagent.workers.worker import (
+    CONTEXT_HEADING,
+    DEFAULT_WORKER_MODEL,
+    MAX_PROMPT_CHARACTERS,
+    REQUIRED_PROMPT_PHRASES,
+    TURN_LIMIT,
+    WORKER_SYSTEM_PROMPT,
+    Steer,
+    SteerQueue,
+    Worker,
+    WorkerAnswer,
+    WorkerConfig,
+    WorkerFailure,
+    WorkerJob,
+    WorkerOutcome,
+    answer_of,
+    assistant_message_of,
+    build_worker_request,
+    chat_context_text,
+    checked_worker_prompt,
+    empty_answer_reason,
+    failure_reason_for,
+    one_line,
+    opening_messages,
+    request_text,
+    retry_after_of,
+    steer_text,
+    tool_results_message,
+    tool_uses_of,
+)
+from tests.builders import (
+    make_chat_message,
+    make_model_response,
+    make_request_spec,
+    make_text_block,
+    make_tool_call_record,
+    make_tool_result_block,
+    make_tool_use_block,
+)
+from tests.fakes.market_counting import NO_LATENCY, CountingMarket
+from tests.fakes.worker_runner import ModelWorkerRunner
+
+AS_OF = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
+
+CLOCK_START = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
+
+CHAT: ChatId = make_chat_id("demo-chat")
+
+NVDA_QUESTION = "what's the price of NVDA?"
+
+FETCH_LATENCY_SECONDS = 4.0
+
+MAX_ADVANCES = 4
+
+A_SEED = 7
+
+
+def spec_for(question: str, tickers: tuple[str, ...]) -> RequestSpec:
+    """Return a quick request spec for one question."""
+    built = make_request_spec(question=question, tickers=tickers, as_of=AS_OF, cost_class="quick")
+
+    return built
+
+
+def message_from(sender: str, text: str, seq: int) -> ChatMessage:
+    """Return one chat message at one arrival position."""
+    built = make_chat_message(
+        message_id=f"msg_{seq:06d}",
+        chat_id=CHAT,
+        sender=sender,
+        text=text,
+        reply_to=None,
+        received_at=AS_OF,
+        seq=seq,
+    )
+
+    return built
+
+
+def job_for(
+    question: str,
+    tickers: tuple[str, ...],
+    revision: int,
+    messages: tuple[ChatMessage, ...],
+    worker_number: int,
+) -> WorkerJob:
+    """Return the job one run is given."""
+    built = WorkerJob(
+        chat_id=CHAT,
+        request_id=make_request_id(f"req_0001_0000000{worker_number}"),
+        worker_id=make_worker_id(f"wrk_0001_0000000{worker_number}"),
+        revision=Revision(revision),
+        spec=spec_for(question, tickers),
+        recent_messages=messages,
+    )
+
+    return built
+
+
+def a_job() -> WorkerJob:
+    """Return the job every single-run test uses."""
+    messages = (message_from("alice", NVDA_QUESTION, 0),)
+
+    built = job_for(NVDA_QUESTION, ("NVDA",), 1, messages, 0)
+
+    return built
+
+
+def text_turn(text: str) -> ModelResponse:
+    """Return a final turn carrying one piece of text."""
+    block = make_text_block(text=text)
+
+    built = make_model_response(
+        stop_reason="end_turn", content=(block,), input_tokens=10, output_tokens=5
+    )
+
+    return built
+
+
+def quote_turn(call_id: str, ticker: str) -> ModelResponse:
+    """Return a turn asking for one quote."""
+    block = make_tool_use_block(id=call_id, name="get_quote", input={"ticker": ticker})
+
+    built = make_model_response(
+        stop_reason="tool_use", content=(block,), input_tokens=10, output_tokens=5
+    )
+
+    return built
+
+
+def two_quote_turn(first_ticker: str, second_ticker: str) -> ModelResponse:
+    """Return a turn asking for two quotes at once."""
+    first = make_tool_use_block(id="call-1", name="get_quote", input={"ticker": first_ticker})
+
+    second = make_tool_use_block(id="call-2", name="get_quote", input={"ticker": second_ticker})
+
+    built = make_model_response(
+        stop_reason="tool_use", content=(first, second), input_tokens=10, output_tokens=5
+    )
+
+    return built
+
+
+@dataclass
+class Parts:
+    """One wired worker and everything a test reads back off it."""
+
+    worker: Worker
+
+    clock: FakeClock
+
+    market: CountingMarket
+
+    cache: ToolCache
+
+    ids: SeededIdGen
+
+
+def parts_for(steps: tuple[ScriptStep, ...], latency_seconds: float) -> Parts:
+    """Return a worker on a scripted model, a counting market and a fresh cache."""
+    clock = FakeClock(CLOCK_START)
+
+    market = CountingMarket(FakeMarket(), clock, latency_seconds)
+
+    cache = ToolCache(clock)
+
+    ids = SeededIdGen(A_SEED)
+
+    model = ScriptedModel(steps)
+
+    worker = Worker(
+        model,
+        ToolRunner(TOOL_DEFINITIONS),
+        market,
+        FakePortfolios(),
+        cache,
+        ids,
+        WorkerConfig(),
+    )
+
+    built = Parts(worker=worker, clock=clock, market=market, cache=cache, ids=ids)
+
+    return built
+
+
+def parts_on(model: ModelClient, latency_seconds: float) -> Parts:
+    """Return a worker on a model a test built itself."""
+    clock = FakeClock(CLOCK_START)
+
+    market = CountingMarket(FakeMarket(), clock, latency_seconds)
+
+    cache = ToolCache(clock)
+
+    ids = SeededIdGen(A_SEED)
+
+    worker = Worker(
+        model,
+        ToolRunner(TOOL_DEFINITIONS),
+        market,
+        FakePortfolios(),
+        cache,
+        ids,
+        WorkerConfig(),
+    )
+
+    built = Parts(worker=worker, clock=clock, market=market, cache=cache, ids=ids)
+
+    return built
+
+
+async def finished(clock: FakeClock, running: "asyncio.Task[WorkerOutcome]") -> WorkerOutcome:
+    """Return what one run came to, advancing the clock a bounded number of times.
+
+    The bound is what keeps a test honest: a worker that needs more fetches than this test
+    scripted fails here in a second, rather than waiting on a clock nobody will advance until
+    pytest-timeout kills the whole run two minutes later.
+
+    Args:
+        clock: The clock to advance.
+        running: The run to wait for.
+
+    Returns:
+        The run's outcome.
+    """
+    rounds = 0
+
+    while rounds < MAX_ADVANCES:
+        rounds = rounds + 1
+
+        if running.done():
+            break
+
+        await clock.advance(FETCH_LATENCY_SECONDS)
+
+    if not running.done():
+        running.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+        pytest.fail(f"the run was still going after {MAX_ADVANCES} clock steps")
+
+    outcome = await running
+
+    return outcome
+
+
+class SuspendingModel:
+    """A model whose call never answers, so a test can cancel a worker inside it."""
+
+    def __init__(self) -> None:
+        """Start with nobody waiting."""
+        self.entered = asyncio.Event()
+
+        self.calls = 0
+
+    async def create(self, request: ModelRequest) -> ModelResponse:
+        """Announce the call and then wait forever.
+
+        Args:
+            request: The call, which is recorded only by its count.
+
+        Returns:
+            Nothing: this never returns.
+        """
+        self.calls = self.calls + 1
+
+        self.entered.set()
+
+        forever = asyncio.Event()
+
+        await forever.wait()
+
+        raise AssertionError("the suspending model was released")
+
+
+def test_the_prompt_is_under_its_character_cap() -> None:
+    """The deliverable a person reads has one hard size, checked at import and here."""
+    length = len(WORKER_SYSTEM_PROMPT)
+
+    assert length < MAX_PROMPT_CHARACTERS, f"the worker prompt is {length} characters"
+
+
+def test_the_prompt_states_every_rule_it_must() -> None:
+    """Tools for every number, the as_of date, and no personal investment advice."""
+    lowered = WORKER_SYSTEM_PROMPT.lower()
+
+    for one_phrase in REQUIRED_PROMPT_PHRASES:
+        assert one_phrase in lowered, f"the prompt no longer says {one_phrase!r}"
+
+
+def test_a_prompt_over_the_cap_is_refused() -> None:
+    """A prompt that grew past the cap fails the loader rather than reaching a model."""
+    padding = "x" * MAX_PROMPT_CHARACTERS
+
+    too_long = f"{WORKER_SYSTEM_PROMPT}{padding}"
+
+    with pytest.raises(ValueError, match="over the 3500 cap"):
+        checked_worker_prompt(too_long)
+
+
+def test_a_prompt_that_lost_a_rule_is_refused() -> None:
+    """Rewording the prompt out of one of its three rules fails the loader."""
+    without_the_tool_rule = WORKER_SYSTEM_PROMPT.replace("tool for every number", "best guess")
+
+    with pytest.raises(ValueError, match="tool for every number"):
+        checked_worker_prompt(without_the_tool_rule)
+
+
+def test_the_prompt_file_is_what_the_module_serves() -> None:
+    """The prompt is data in the package, not a literal in the module."""
+    assert WORKER_SYSTEM_PROMPT.startswith("# Castle research worker")
+
+
+@pytest.mark.parametrize(
+    ("raw", "limit", "expected"),
+    [
+        ("one line", 20, "one line"),
+        ("two\nlines  here", 20, "two lines here"),
+        ("abcdefghij", 5, "abcd…"),
+    ],
+)
+def test_one_line_flattens_and_shortens(raw: str, limit: int, expected: str) -> None:
+    """A question with newlines becomes one line, and a long one is cut with an ellipsis."""
+    assert one_line(raw, limit) == expected
+
+
+def test_a_configuration_with_no_model_name_is_refused() -> None:
+    """A model name of spaces would build a request no provider could serve."""
+    with pytest.raises(ValueError, match="needs a model name"):
+        WorkerConfig(model="  ")
+
+
+def test_a_configuration_with_no_room_to_answer_is_refused() -> None:
+    """``max_tokens`` is a positive number, checked where it is set."""
+    with pytest.raises(ValueError, match="max_tokens must be positive"):
+        WorkerConfig(max_tokens=0)
+
+
+def test_a_temperature_below_nought_is_refused() -> None:
+    """The model port's bound is validated here too, so a bad config fails at construction."""
+    with pytest.raises(ValueError, match="temperature must be between"):
+        WorkerConfig(temperature=-0.1)
+
+
+def test_a_temperature_above_one_is_refused() -> None:
+    """The upper end of the range is checked as well as the lower."""
+    with pytest.raises(ValueError, match="temperature must be between"):
+        WorkerConfig(temperature=1.5)
+
+
+def test_the_default_configuration_names_the_worker_model() -> None:
+    """The model comes from config, and its default is the one part 6.4 will wire."""
+    config = WorkerConfig()
+
+    assert config.model == DEFAULT_WORKER_MODEL
+
+
+def test_a_steer_queue_hands_back_everything_put_in_it_once() -> None:
+    """Draining takes every amendment in order and leaves the queue empty."""
+    queue = SteerQueue()
+
+    assert queue.drain() == ()
+
+    first = Steer(spec=spec_for("first", ("NVDA",)), revision=Revision(2))
+
+    second = Steer(spec=spec_for("second", ("AMD",)), revision=Revision(3))
+
+    queue.put(first)
+
+    queue.put(second)
+
+    assert queue.drain() == (first, second)
+
+    assert queue.drain() == ()
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (RateLimitedError(2.5), "rate_limited"),
+        (ServerError("the provider fell over"), "server_error"),
+        (ModelTimeoutError("it never answered"), "timeout"),
+        (BadRequestError("it refused the request"), "bad_request"),
+        (ModelError("something new"), "internal"),
+    ],
+)
+def test_every_provider_error_maps_to_one_reason(error: ModelError, expected: str) -> None:
+    """The four known failures are the spec's four; anything else is internal and not retried."""
+    assert failure_reason_for(error) == expected
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (RateLimitedError(9.0), 9.0),
+        (RateLimitedError(None), None),
+        (ServerError("no guidance"), None),
+    ],
+)
+def test_only_a_rate_limit_carries_a_wait(error: ModelError, expected: float | None) -> None:
+    """A retry delay is what the provider asked for, never a number this system invented."""
+    assert retry_after_of(error) == expected
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "expected"),
+    [("max_tokens", "budget_tokens"), ("end_turn", "internal"), ("refusal", "internal")],
+)
+def test_a_final_turn_with_no_text_is_classified_by_its_stop_reason(
+    stop_reason: str, expected: str
+) -> None:
+    """An answer cut off before it began is a token budget; anything else empty is a bug."""
+    assert empty_answer_reason(stop_reason) == expected
+
+
+def test_the_context_block_names_every_recent_message() -> None:
+    """A worker is told who said what, oldest first."""
+    messages = (message_from("alice", "morning", 0), message_from("bob", NVDA_QUESTION, 1))
+
+    rendered = chat_context_text(messages)
+
+    lines = rendered.split("\n")
+
+    assert lines[0] == CONTEXT_HEADING
+
+    assert lines[1] == "alice: morning"
+
+    assert lines[2] == f"bob: {NVDA_QUESTION}"
+
+
+def test_the_request_block_carries_the_question_tickers_as_of_and_revision() -> None:
+    """Everything the worker must state in its answer is in the request block."""
+    rendered = request_text(spec_for(NVDA_QUESTION, ("NVDA", "AMD")), Revision(3))
+
+    assert f"question: {NVDA_QUESTION}" in rendered
+
+    assert "tickers: NVDA, AMD" in rendered
+
+    assert f"as_of: {AS_OF.isoformat()}" in rendered
+
+    assert "revision: 3" in rendered
+
+
+def test_a_request_with_no_tickers_says_so() -> None:
+    """A question naming no symbol still renders a tickers line, so the field is never missing."""
+    rendered = request_text(spec_for("how are markets today?", ()), Revision(1))
+
+    assert "tickers: none" in rendered
+
+
+def test_a_steer_tells_the_worker_which_revision_it_is_now_answering() -> None:
+    """The wording is spec section 8's, because the model is being asked to drop work."""
+    rendered = steer_text(spec_for("make it five years", ("NVDA",)), Revision(2))
+
+    assert rendered == (
+        "The request is now revision 2: make it five years. Discard anything that conflicts."
+    )
+
+
+def test_a_conversation_opens_with_the_chat_then_the_request() -> None:
+    """The volatile half sits last, so two questions in one chat share a prefix."""
+    messages = (message_from("alice", NVDA_QUESTION, 0),)
+
+    opened = opening_messages(spec_for(NVDA_QUESTION, ("NVDA",)), Revision(1), messages)
+
+    assert len(opened) == 2
+
+    first_block = opened[0].content[0]
+
+    assert isinstance(first_block, TextBlock)
+
+    assert first_block.text.startswith(CONTEXT_HEADING)
+
+    second_block = opened[1].content[0]
+
+    assert isinstance(second_block, TextBlock)
+
+    assert "question:" in second_block.text
+
+
+def test_a_chat_with_no_messages_opens_with_the_request_alone() -> None:
+    """An empty context is left out rather than sent as a heading with nothing under it."""
+    opened = opening_messages(spec_for(NVDA_QUESTION, ("NVDA",)), Revision(1), ())
+
+    assert len(opened) == 1
+
+    only_block = opened[0].content[0]
+
+    assert isinstance(only_block, TextBlock)
+
+    assert "question:" in only_block.text
+
+
+def test_a_worker_request_offers_every_tool_and_forces_none() -> None:
+    """Part 5.1 measured a forced choice returning 400, and the last turn is text by design."""
+    opened = opening_messages(spec_for(NVDA_QUESTION, ("NVDA",)), Revision(1), ())
+
+    request = build_worker_request(opened, WorkerConfig())
+
+    assert request.purpose == "worker"
+
+    assert request.model == DEFAULT_WORKER_MODEL
+
+    assert request.system == WORKER_SYSTEM_PROMPT
+
+    assert request.tools == TOOL_SPECS
+
+    assert request.tool_choice == "auto"
+
+    assert request.temperature == 0.0
+
+
+def test_the_tools_offered_keep_their_generated_titles() -> None:
+    """The generated schemas emit ``title``; nothing strips it on the way to the model."""
+    first_schema = TOOL_SPECS[0].input_schema
+
+    assert isinstance(first_schema, dict)
+
+    assert "title" in first_schema
+
+
+def test_a_response_is_read_for_its_calls_and_its_text() -> None:
+    """A turn's tool calls come back in order, and its text comes back stripped and joined."""
+    first_call = make_tool_use_block(id="call-1", name="get_quote", input={"ticker": "NVDA"})
+
+    said = make_text_block(text="  thinking about it  ")
+
+    second_call = make_tool_use_block(id="call-2", name="get_quote", input={"ticker": "AMD"})
+
+    response = make_model_response(
+        stop_reason="tool_use",
+        content=(first_call, said, second_call),
+        input_tokens=1,
+        output_tokens=1,
+    )
+
+    calls = tool_uses_of(response)
+
+    assert len(calls) == 2
+
+    assert calls[0].id == "call-1"
+
+    assert calls[1].id == "call-2"
+
+    assert answer_of(response) == "thinking about it"
+
+
+def test_a_turn_with_no_text_reads_as_no_answer() -> None:
+    """An answer of nothing is distinguishable from an answer, which is what classifies it."""
+    response = quote_turn("call-1", "NVDA")
+
+    assert answer_of(response) == ""
+
+
+def test_the_model_turn_and_its_results_go_back_as_two_messages() -> None:
+    """Every result of one turn travels in a single user message, in call order."""
+    response = two_quote_turn("NVDA", "AMD")
+
+    assistant = assistant_message_of(response)
+
+    assert assistant.role == "assistant"
+
+    assert assistant.content == response.content
+
+
+def test_results_of_one_turn_share_one_user_message() -> None:
+    """Splitting them teaches the model to stop asking for several tools at once."""
+    first = make_tool_result_block(tool_use_id="call-1", content="{}", is_error=False)
+
+    second = make_tool_result_block(tool_use_id="call-2", content="{}", is_error=True)
+
+    outcomes = outcomes_of((first, second))
+
+    message = tool_results_message(outcomes)
+
+    assert message.role == "user"
+
+    assert len(message.content) == 2
+
+    assert message.content[0] == first
+
+    assert message.content[1] == second
+
+
+def outcomes_of(results: tuple[ToolResultBlock, ...]) -> tuple[ToolOutcome, ...]:
+    """Return one outcome per result, each with a record this test does not read."""
+    collected: list[ToolOutcome] = []
+
+    for one_result in results:
+        record = make_tool_call_record(tool="get_quote", args_hash="a" * 16, cache_hit=False)
+
+        collected.append(ToolOutcome(result=one_result, record=record))
+
+    outcomes = tuple(collected)
+
+    return outcomes
+
+
+async def test_a_single_turn_conversation_answers_without_a_tool() -> None:
+    """A model that asks for no tool has answered, and the answer is what it said."""
+    parts = parts_for((text_turn("NVDA closed at nothing you should act on."),), NO_LATENCY)
+
+    outcome = await parts.worker.run(a_job())
+
+    assert isinstance(outcome, WorkerAnswer)
+
+    assert outcome.answer == "NVDA closed at nothing you should act on."
+
+    assert outcome.revision == Revision(1)
+
+    assert outcome.tool_calls == ()
+
+    assert outcome.model_call_id is not None
+
+
+async def test_a_two_turn_conversation_runs_the_tool_and_answers_from_its_result() -> None:
+    """The result of the first turn is in the second turn's messages, under its own call id."""
+    model = ScriptedModel((quote_turn("call-1", "NVDA"), text_turn("NVDA: read as of 2 January.")))
+
+    parts = parts_on(model, NO_LATENCY)
+
+    outcome = await parts.worker.run(a_job())
+
+    assert isinstance(outcome, WorkerAnswer)
+
+    assert outcome.answer == "NVDA: read as of 2 January."
+
+    assert len(outcome.tool_calls) == 1
+
+    assert outcome.tool_calls[0].tool == "get_quote"
+
+    assert outcome.tool_calls[0].cache_hit is False
+
+    assert parts.market.quote_reads == 1
+
+    second_call = model.calls[1]
+
+    assert len(second_call.messages) == 4
+
+    assert second_call.messages[2].role == "assistant"
+
+    results_message = second_call.messages[3]
+
+    assert results_message.role == "user"
+
+    result_block = results_message.content[0]
+
+    assert isinstance(result_block, ToolResultBlock)
+
+    assert result_block.tool_use_id == "call-1"
+
+    assert result_block.is_error is False
+
+    assert "NVDA" in result_block.content
+
+
+async def test_two_calls_in_one_turn_run_together_and_come_back_in_order() -> None:
+    """One turn's calls overlap on the clock, and their records stay in the order asked."""
+    model = ScriptedModel((two_quote_turn("NVDA", "AMD"), text_turn("Both read.")))
+
+    parts = parts_on(model, FETCH_LATENCY_SECONDS)
+
+    running = asyncio.ensure_future(parts.worker.run(a_job()))
+
+    await parts.market.first_read_started.wait()
+
+    outcome = await finished(parts.clock, running)
+
+    assert isinstance(outcome, WorkerAnswer)
+
+    assert parts.market.most_in_flight == 2, "the two calls of one turn did not overlap"
+
+    assert parts.market.quote_reads == 2
+
+    tools_called = (outcome.tool_calls[0].tool, outcome.tool_calls[1].tool)
+
+    assert tools_called == ("get_quote", "get_quote")
+
+    first_arguments = model.calls[1].messages[3].content[0]
+
+    assert isinstance(first_arguments, ToolResultBlock)
+
+    assert first_arguments.tool_use_id == "call-1"
+
+
+async def test_a_tool_that_refuses_comes_back_as_a_result_the_loop_carries_on_from() -> None:
+    """A typo'd symbol is an error result, not a dead worker."""
+    model = ScriptedModel(
+        (quote_turn("call-1", "NOPE"), text_turn("I could not read that symbol."))
+    )
+
+    parts = parts_on(model, NO_LATENCY)
+
+    outcome = await parts.worker.run(a_job())
+
+    assert isinstance(outcome, WorkerAnswer)
+
+    assert outcome.answer == "I could not read that symbol."
+
+    assert len(outcome.tool_calls) == 1
+
+    refusal = model.calls[1].messages[3].content[0]
+
+    assert isinstance(refusal, ToolResultBlock)
+
+    assert refusal.is_error is True
+
+
+@pytest.mark.parametrize(
+    ("error", "reason", "retry_after"),
+    [
+        (RateLimitedError(12.0), "rate_limited", 12.0),
+        (ServerError("fell over"), "server_error", None),
+        (ModelTimeoutError("never answered"), "timeout", None),
+        (BadRequestError("refused"), "bad_request", None),
+    ],
+)
+async def test_a_provider_failure_is_reported_not_raised(
+    error: ModelError, reason: str, retry_after: float | None
+) -> None:
+    """Every ModelError becomes a failure the chat can decide about, carrying its own wait."""
+    parts = parts_for((error,), NO_LATENCY)
+
+    outcome = await parts.worker.run(a_job())
+
+    assert isinstance(outcome, WorkerFailure)
+
+    assert outcome.reason == reason
+
+    assert outcome.retry_after == retry_after
+
+    assert outcome.revision == Revision(1)
+
+
+async def test_a_failure_logs_the_three_ids_every_line_carries(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A run that produced no answer is readable in the log by chat, request and revision."""
+    parts = parts_for((ServerError("fell over"),), NO_LATENCY)
+
+    job = a_job()
+
+    with caplog.at_level("WARNING"):
+        await parts.worker.run(job)
+
+    assert "worker produced no answer" in caplog.text
+
+    assert f"chat_id={job.chat_id}" in caplog.text
+
+    assert f"request_id={job.request_id}" in caplog.text
+
+    assert "revision=1" in caplog.text
+
+    assert "reason=server_error" in caplog.text
+
+
+async def test_a_cancellation_inside_a_model_call_is_re_raised() -> None:
+    """The actor only cancels work nobody wants, so a cancelled run reports nothing at all."""
+    model = SuspendingModel()
+
+    parts = parts_on(model, NO_LATENCY)
+
+    running = asyncio.ensure_future(parts.worker.run(a_job()))
+
+    await model.entered.wait()
+
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    assert running.cancelled()
+
+
+async def test_a_cancellation_inside_a_tool_call_is_re_raised() -> None:
+    """A worker cancelled mid-fetch is cancelled, not a failure the chat would apologise for."""
+    model = ScriptedModel((quote_turn("call-1", "NVDA"), text_turn("never reached")))
+
+    parts = parts_on(model, FETCH_LATENCY_SECONDS)
+
+    running = asyncio.ensure_future(parts.worker.run(a_job()))
+
+    await parts.market.first_read_started.wait()
+
+    running.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    assert running.cancelled()
+
+    await parts.clock.advance(FETCH_LATENCY_SECONDS)
+
+
+async def test_the_turn_cap_stops_a_model_that_never_answers() -> None:
+    """Sixteen model calls is the hard cap, and hitting it is a failure rather than an answer."""
+    steps: list[ScriptStep] = []
+
+    for one_turn in range(TURN_LIMIT + 2):
+        steps.append(quote_turn(f"call-{one_turn}", "NVDA"))
+
+    model = ScriptedModel(tuple(steps))
+
+    parts = parts_on(model, NO_LATENCY)
+
+    outcome = await parts.worker.run(a_job())
+
+    assert isinstance(outcome, WorkerFailure)
+
+    assert outcome.reason == "budget_turns"
+
+    assert outcome.retry_after is None
+
+    assert len(model.calls) == TURN_LIMIT
+
+
+def test_the_hard_cap_is_sixteen_turns() -> None:
+    """The number is the spec's own, and part 6.5's budgets are what may change it."""
+    assert TURN_LIMIT == 16
+
+
+async def test_a_turn_of_nothing_at_all_is_an_internal_failure() -> None:
+    """A model that stopped with neither text nor a tool call has produced nothing usable."""
+    nothing = make_model_response(
+        stop_reason="end_turn", content=(), input_tokens=1, output_tokens=0
+    )
+
+    parts = parts_for((nothing,), NO_LATENCY)
+
+    outcome = await parts.worker.run(a_job())
+
+    assert isinstance(outcome, WorkerFailure)
+
+    assert outcome.reason == "internal"
+
+
+async def test_an_answer_cut_off_before_it_began_is_a_token_budget() -> None:
+    """``max_tokens`` with no text is the one empty turn that is not a bug."""
+    truncated = make_model_response(
+        stop_reason="max_tokens", content=(), input_tokens=1, output_tokens=0
+    )
+
+    parts = parts_for((truncated,), NO_LATENCY)
+
+    outcome = await parts.worker.run(a_job())
+
+    assert isinstance(outcome, WorkerFailure)
+
+    assert outcome.reason == "budget_tokens"
+
+
+async def test_an_answer_longer_than_the_log_can_carry_is_refused() -> None:
+    """``ResultReady`` caps an answer, so reporting a longer one would be dropped by the actor."""
+    long_text = "x" * (MAX_ANSWER_LENGTH + 1)
+
+    parts = parts_for((text_turn(long_text),), NO_LATENCY)
+
+    outcome = await parts.worker.run(a_job())
+
+    assert isinstance(outcome, WorkerFailure)
+
+    assert outcome.reason == "budget_tokens"
+
+
+async def test_a_steer_changes_the_revision_the_answer_is_reported_at() -> None:
+    """The result carries the revision the worker last saw, which is the outbox's fence."""
+    amended = spec_for("make it the last five years for NVDA", ("NVDA",))
+
+    job = a_job()
+
+    steered_worker_id: WorkerId = job.worker_id
+
+    model = ScriptedModel((quote_turn("call-1", "NVDA"), text_turn("Five years, as asked.")))
+
+    parts = parts_on(model, FETCH_LATENCY_SECONDS)
+
+    running = asyncio.ensure_future(parts.worker.run(job))
+
+    await parts.market.first_read_started.wait()
+
+    landed = parts.worker.steer(steered_worker_id, amended, Revision(2))
+
+    assert landed is True
+
+    outcome = await finished(parts.clock, running)
+
+    assert isinstance(outcome, WorkerAnswer)
+
+    assert outcome.revision == Revision(2)
+
+    steer_message = model.calls[1].messages[4]
+
+    steer_block = steer_message.content[0]
+
+    assert isinstance(steer_block, TextBlock)
+
+    assert steer_block.text == steer_text(amended, Revision(2))
+
+
+def test_steering_a_worker_that_is_not_running_is_refused() -> None:
+    """Part 6.3's caller needs to know a steer missed, because then it must restart instead."""
+    parts = parts_for((text_turn("done"),), NO_LATENCY)
+
+    landed = parts.worker.steer(
+        make_worker_id("wrk_0001_00000099"), spec_for("late", ("NVDA",)), Revision(2)
+    )
+
+    assert landed is False
+
+
+async def test_a_finished_run_can_no_longer_be_steered() -> None:
+    """The queue goes with the run, so an amendment after the answer cannot be swallowed."""
+    parts = parts_for((text_turn("done"),), NO_LATENCY)
+
+    job = a_job()
+
+    await parts.worker.run(job)
+
+    landed = parts.worker.steer(job.worker_id, spec_for("too late", ("NVDA",)), Revision(2))
+
+    assert landed is False
+
+
+async def test_two_workers_asking_about_one_symbol_cost_one_fetch() -> None:
+    """The cache is shared across the chat's requests, and the second caller joins the first."""
+    first_model = ScriptedModel((quote_turn("call-1", "NVDA"), text_turn("First answer.")))
+
+    second_model = ScriptedModel((quote_turn("call-2", "NVDA"), text_turn("Second answer.")))
+
+    clock = FakeClock(CLOCK_START)
+
+    market = CountingMarket(FakeMarket(), clock, FETCH_LATENCY_SECONDS)
+
+    cache = ToolCache(clock)
+
+    ids = SeededIdGen(A_SEED)
+
+    tools = ToolRunner(TOOL_DEFINITIONS)
+
+    first_worker = Worker(first_model, tools, market, FakePortfolios(), cache, ids, WorkerConfig())
+
+    second_worker = Worker(
+        second_model, tools, market, FakePortfolios(), cache, ids, WorkerConfig()
+    )
+
+    first_messages = (message_from("alice", NVDA_QUESTION, 0),)
+
+    second_messages = (message_from("bob", NVDA_QUESTION, 1),)
+
+    first_running = asyncio.ensure_future(
+        first_worker.run(job_for(NVDA_QUESTION, ("NVDA",), 1, first_messages, 0))
+    )
+
+    await market.first_read_started.wait()
+
+    second_running = asyncio.ensure_future(
+        second_worker.run(job_for(NVDA_QUESTION, ("NVDA",), 1, second_messages, 1))
+    )
+
+    first_outcome = await finished(clock, first_running)
+
+    second_outcome = await finished(clock, second_running)
+
+    assert isinstance(first_outcome, WorkerAnswer)
+
+    assert isinstance(second_outcome, WorkerAnswer)
+
+    assert market.quote_reads == 1, "the second worker started a second fetch"
+
+    assert market.most_in_flight == 1
+
+    assert first_outcome.tool_calls[0].cache_hit is False
+
+    assert second_outcome.tool_calls[0].cache_hit is True
+
+
+async def test_the_runner_reports_an_answer_in_the_actors_own_shape() -> None:
+    """``ModelWorkerRunner`` fills the ids from the effect and the answer from the run."""
+    parts = parts_for((text_turn("NVDA: read as of 2 January."),), NO_LATENCY)
+
+    runner = ModelWorkerRunner(parts.worker)
+
+    start = StartWorker(
+        request_id=make_request_id("req_0001_00000000"),
+        worker_id=make_worker_id("wrk_0001_00000000"),
+        revision=Revision(1),
+        attempt=2,
+        spec=spec_for(NVDA_QUESTION, ("NVDA",)),
+    )
+
+    context = ChatContext(chat_id=CHAT, recent_messages=(message_from("alice", "hi", 0),))
+
+    reported = await runner.run(start, context)
+
+    assert isinstance(reported, WorkerReported)
+
+    assert reported.request_id == start.request_id
+
+    assert reported.worker_id == start.worker_id
+
+    assert reported.attempt == 2
+
+    assert reported.revision == Revision(1)
+
+    assert reported.answer == "NVDA: read as of 2 January."
+
+    assert runner.jobs[0].chat_id == CHAT
+
+
+async def test_the_runner_reports_a_failure_in_the_actors_own_shape() -> None:
+    """A provider failure reaches the actor as the input its retry rules read."""
+    parts = parts_for((RateLimitedError(3.0),), NO_LATENCY)
+
+    runner = ModelWorkerRunner(parts.worker)
+
+    start = StartWorker(
+        request_id=make_request_id("req_0001_00000000"),
+        worker_id=make_worker_id("wrk_0001_00000000"),
+        revision=Revision(1),
+        attempt=1,
+        spec=spec_for(NVDA_QUESTION, ("NVDA",)),
+    )
+
+    context = ChatContext(chat_id=CHAT, recent_messages=())
+
+    errored = await runner.run(start, context)
+
+    assert isinstance(errored, WorkerErrored)
+
+    assert errored.reason == "rate_limited"
+
+    assert errored.retry_after == 3.0
+
+    assert errored.attempt == 1
