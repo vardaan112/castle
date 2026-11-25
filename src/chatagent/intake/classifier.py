@@ -9,8 +9,9 @@ and enforced here instead.
 
 Validation is the second half and the load-bearing one. The model's output is untrusted: an id it
 invented, a cancel aimed at someone else's work, a ticker in lower case or a kind this build has
-never heard of all arrive the same way, and every one of them resolves to a decision the actor can
-carry out. Anything that cannot is a ``new`` request carrying the burst's own text.
+never heard of all arrive the same way, and every one of them resolves to an outcome the actor can
+carry out. Anything that cannot is a ``new`` request carrying the burst's own text, and the two
+cases where guessing would be worse than asking answer with a ``Clarify`` instead.
 """
 
 from dataclasses import dataclass
@@ -26,9 +27,11 @@ from chatagent.domain.decisions import (
     IntakeDecision,
     IntakeKind,
 )
-from chatagent.domain.ids import MessageId, RequestId
+from chatagent.domain.events import MAX_CLARIFICATION_QUESTION_LENGTH
+from chatagent.domain.ids import MessageId, RequestId, UserId
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import MAX_TICKERS, CostClass, Request, is_terminal
+from chatagent.intake.rules import text_is_a_bare_reference
 from chatagent.ports.model import (
     ModelMessage,
     ModelRequest,
@@ -40,7 +43,9 @@ from chatagent.ports.model import (
 )
 
 __all__ = [
+    "AMBIGUOUS_TARGET_QUESTION",
     "AMENDING_KINDS",
+    "BARE_REFERENCE_QUESTION",
     "CLASSIFY_MAX_TOKENS",
     "CLASSIFY_PROMPT_FILE",
     "CLASSIFY_SYSTEM_PROMPT",
@@ -54,8 +59,10 @@ __all__ = [
     "NO_TARGET",
     "RECENT_MESSAGE_LIMIT",
     "REQUIRED_PROPERTIES",
+    "Clarify",
     "ClassifierConfig",
     "ClassifierOutputError",
+    "IntakeOutcome",
     "RawDecision",
     "build_classify_request",
     "build_classify_tool",
@@ -173,6 +180,12 @@ LINE_SEPARATOR = "\n"
 
 EMPTY_BURST_MESSAGE = "a burst must hold at least one message"
 
+ONE_LIVE_REQUEST = 1
+
+AMBIGUOUS_TARGET_QUESTION = "Which of your questions do you mean?"
+
+BARE_REFERENCE_QUESTION = "Which one do you mean?"
+
 
 class ClassifierOutputError(Exception):
     """The model's reply could not be read as a classification at all.
@@ -229,6 +242,55 @@ class RawDecision:
     cost_class: str
 
     confidence: str
+
+
+@dataclass(frozen=True)
+class Clarify:
+    """Intake could not tell what the burst meant, and this is the question to put back.
+
+    It carries the question and nothing else. Who is being asked, which messages the question is
+    about and when it runs out are all facts the actor already holds, and a value that repeated
+    them would be a second place they are written down.
+    """
+
+    question_text: str
+
+    def __post_init__(self) -> None:
+        """Reject a question the chat could not answer or the log could not record.
+
+        The upper bound is ``ClarificationAsked``'s own, checked here because this is where intake
+        can still fall back: a question past the cap reaches the actor as an event the fold
+        refuses, and the step that would have asked it is dropped whole, so the burst is never
+        settled and the member is answered with silence.
+
+        Raises:
+            ValueError: If question_text is empty, or longer than an event may carry.
+        """
+        question_is_empty = self.question_text == ""
+
+        if question_is_empty:
+            empty_message = "question_text must not be empty"
+
+            raise ValueError(empty_message)
+
+        question_length = len(self.question_text)
+
+        if question_length > MAX_CLARIFICATION_QUESTION_LENGTH:
+            long_message = (
+                f"question_text must be at most {MAX_CLARIFICATION_QUESTION_LENGTH} characters, "
+                f"got {question_length}"
+            )
+
+            raise ValueError(long_message)
+
+
+type IntakeOutcome = IntakeDecision | Clarify
+"""What ``validate`` concluded: a decision to carry out, or a question to put back to the sender.
+
+Like ``RuleOutcome`` this carries no discriminator. It is produced here and narrowed by the actor
+with ``isinstance`` in the same process, and the clarification's stored form is the
+``ClarificationAsked`` event rather than this value, so nothing serialises it.
+"""
 
 
 def _load_classify_prompt() -> str:
@@ -998,6 +1060,37 @@ def _question_for(kind: IntakeKind, raw_question: str, burst: tuple[ChatMessage,
     return question
 
 
+def _plausible_targets_for(state: ChatState, sender: UserId) -> tuple[RequestId, ...]:
+    """Return the live requests an amend or a cancel from this sender could mean.
+
+    A sender can only amend or cancel their own work, so their own live requests are the whole set
+    of things such a burst might be about. One of them is no ambiguity at all; two or more is what
+    makes a guess worth replacing with a question.
+
+    Args:
+        state: The chat as it stands.
+        sender: The member who sent the burst.
+
+    Returns:
+        The ids the sender owns that have not finished, in arrival order.
+    """
+    collected: list[RequestId] = []
+
+    for one_request_id in live_request_ids(state):
+        one_request = state.requests[one_request_id]
+
+        sender_owns_it = one_request.requester == sender
+
+        if not sender_owns_it:
+            continue
+
+        collected.append(one_request_id)
+
+    plausible_targets = tuple(collected)
+
+    return plausible_targets
+
+
 def _fallback_decision(burst: tuple[ChatMessage, ...]) -> IntakeDecision:
     """Return the decision every illegal classification becomes.
 
@@ -1029,15 +1122,16 @@ def _decision_from(
     state: ChatState,
     burst: tuple[ChatMessage, ...],
     hint: RequestId | None,
-) -> IntakeDecision:
-    """Return the decision one raw classification means, or raise when it means none.
+) -> IntakeOutcome:
+    """Return what one raw classification means, or raise when it means nothing legal.
 
-    The three adjustments to an ``amend`` or a ``cancel`` are tried in this order: a low
-    confidence demotes it, since the model itself said it was guessing; then a target that is no
-    longer live demotes it, since there is nothing left to amend; then a target someone else owns
-    demotes it and becomes a dependency, since the burst is asking for the same thing in its own
-    right. Low confidence going first is deliberate: a guess should not create a dependency
-    between two users' work.
+    The adjustments to an ``amend`` or a ``cancel`` are tried in one order: a low confidence asks
+    when the sender has more than one live request and demotes otherwise, a target that is no
+    longer live demotes, and a target someone else owns demotes and becomes a dependency. Low
+    confidence going first keeps a guess from coupling two users' work.
+
+    The bare reference check runs last, on the kind and target the adjustments settled on, and
+    only for a ``new`` request: a burst the model read as chatter is left alone.
 
     Args:
         raw: The seven values the model sent.
@@ -1046,7 +1140,7 @@ def _decision_from(
         hint: The request a reply resolved to, or None.
 
     Returns:
-        The decision.
+        The decision, or the clarifying question to put back instead.
 
     Raises:
         ValueError: If any value is one this build does not know, or the values together do not
@@ -1070,6 +1164,15 @@ def _decision_from(
 
     if kind_touches_live_work:
         if confidence == LOW_CONFIDENCE:
+            plausible_targets = _plausible_targets_for(state, sender)
+
+            target_is_ambiguous = len(plausible_targets) > ONE_LIVE_REQUEST
+
+            if target_is_ambiguous:
+                ambiguous = Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+
+                return ambiguous
+
             target = None
 
             kind = NEW_KIND
@@ -1083,6 +1186,17 @@ def _decision_from(
             target = None
 
             kind = NEW_KIND
+
+    kind_asks_something_new = kind == NEW_KIND
+
+    nothing_was_resolved = target is None
+
+    burst_only_points = text_is_a_bare_reference(_burst_text(burst))
+
+    if kind_asks_something_new and nothing_was_resolved and burst_only_points:
+        unresolved = Clarify(question_text=BARE_REFERENCE_QUESTION)
+
+        return unresolved
 
     tickers = _normalised_tickers(raw.tickers)
 
@@ -1106,14 +1220,14 @@ def validate(
     state: ChatState,
     burst: tuple[ChatMessage, ...],
     hint: RequestId | None,
-) -> IntakeDecision:
-    """Return the decision a raw classification becomes, for every raw classification there is.
+) -> IntakeOutcome:
+    """Return what a raw classification becomes, for every raw classification there is.
 
-    This is total over a non-empty burst: whatever the model sent, a decision comes back. Values
+    This is total over a non-empty burst: whatever the model sent, an outcome comes back. Values
     this build does not know, ids it never had, and combinations ``IntakeDecision`` itself refuses
-    all end as a new request carrying the burst's own text. ``pydantic.ValidationError`` is a
-    ``ValueError``, so the one except clause covers both this module's own refusals and the
-    model's.
+    all end as a new request carrying the burst's own text, since ``pydantic.ValidationError`` is
+    a ``ValueError``. The fallback is a decision rather than a question, because a burst nobody
+    could read is still better answered in the sender's own words than queried.
 
     Args:
         raw: The seven values the model sent.
@@ -1122,7 +1236,8 @@ def validate(
         hint: The request a reply resolved to, or None.
 
     Returns:
-        A decision that names a live request or none, and never cancels work another user owns.
+        A decision that names a live request or none and never cancels work another user owns, or
+        a ``Clarify`` when guessing would be worse than asking.
 
     Raises:
         ValueError: If the burst holds no messages, which is a caller that has nothing to classify.
@@ -1130,8 +1245,8 @@ def validate(
     _check_burst_is_not_empty(burst)
 
     try:
-        decision = _decision_from(raw, state, burst, hint)
+        outcome = _decision_from(raw, state, burst, hint)
     except ValueError:
-        decision = _fallback_decision(burst)
+        outcome = _fallback_decision(burst)
 
-    return decision
+    return outcome

@@ -33,6 +33,7 @@ from chatagent.domain.ids import (
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import Request, RequestState, is_terminal
 from chatagent.intake.rules import (
+    BARE_REFERENCE_PHRASES,
     DEFAULT_BOT_HANDLE,
     DEFAULT_BURST_WINDOW_MS,
     DEFAULT_MAX_BURST_MESSAGES,
@@ -45,6 +46,7 @@ from chatagent.intake.rules import (
     RuleOutcome,
     apply_rules,
     normalised_text,
+    text_is_a_bare_reference,
 )
 from tests.builders import make_chat_message, make_request, make_request_spec
 from tests.conftest import slow_property
@@ -1399,3 +1401,67 @@ def test_the_folded_histories_reach_a_cancel_beside_another_owners_live_work() -
     assert tally.contested_cancels >= HISTORY_MINIMUM_CONTESTED_CANCELS, (
         f"only {tally.contested_cancels} cancels happened while another user held live work"
     )
+
+
+BARE_REFERENCE_FORMS = [
+    "that one",
+    "THAT ONE",
+    "  that one  ",
+    "That one?",
+    "it",
+    "It.",
+    "this",
+    "This!!",
+    "that",
+    "the other one",
+    "The Other One…",
+]
+
+
+@pytest.mark.parametrize("text", BARE_REFERENCE_FORMS)
+def test_every_normalising_form_of_a_bare_reference_is_one(text: str) -> None:
+    assert text_is_a_bare_reference(text) is True
+
+
+NOT_BARE_REFERENCES = [
+    "what's the price of it and NVDA?",
+    "is this a good buy?",
+    "that one over there",
+    "do it",
+    "it is",
+    "itinerary",
+    "this week's return on NVDA",
+    "the other one's yield",
+    "",
+    "!!!",
+    "that one\nand the other one",
+]
+
+
+@pytest.mark.parametrize("text", NOT_BARE_REFERENCES)
+def test_a_reference_inside_longer_text_is_not_a_bare_one(text: str) -> None:
+    assert text_is_a_bare_reference(text) is False, f"{text!r} was read as a bare reference"
+
+
+def test_every_configured_bare_reference_phrase_is_already_normalised() -> None:
+    """A phrase that is not normalised is compared against text that is, and matches nothing."""
+    unnormalised: list[str] = []
+
+    for one_phrase in BARE_REFERENCE_PHRASES:
+        if normalised_text(one_phrase) != one_phrase:
+            unnormalised.append(one_phrase)
+
+    assert unnormalised == [], f"these phrases would match nothing: {unnormalised}"
+
+
+def test_a_bare_reference_is_not_a_stop_phrase_and_a_stop_phrase_is_not_a_reference() -> None:
+    """The two whole-text tables are disjoint, so no text could be read as both."""
+    stop_phrases: tuple[str, ...] = DEFAULT_STOP_PHRASES
+
+    overlapping: list[str] = []
+
+    for one_phrase in BARE_REFERENCE_PHRASES:
+        if one_phrase in stop_phrases:
+            overlapping.append(one_phrase)
+
+    assert overlapping == [], f"these texts are both a stop phrase and a reference: {overlapping}"

@@ -32,6 +32,7 @@ from chatagent.domain.policy import OutboxConfig
 from chatagent.intake.classifier import (
     CLASSIFY_TOOL_NAME,
     NO_TARGET,
+    Clarify,
     ClassifierConfig,
 )
 from chatagent.intake.rules import IntakeConfig
@@ -349,6 +350,23 @@ class ModelBackedIntake:
                 collected.append(one_resolution)
 
         return tuple(collected)
+
+    @property
+    def clarifications(self) -> tuple[ResolvedBurst, ...]:
+        """Every burst the model answered with a question rather than a decision.
+
+        A scenario needs these apart from the rest because they are answered bursts that record
+        no ``IntakeDecided``: the log carries a ``ClarificationAsked`` instead.
+        """
+        collected: list[ResolvedBurst] = []
+
+        for one_resolution in self.resolutions:
+            if isinstance(one_resolution.decision, Clarify):
+                collected.append(one_resolution)
+
+        clarifications = tuple(collected)
+
+        return clarifications
 
     async def run(
         self,

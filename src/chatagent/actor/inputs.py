@@ -12,10 +12,10 @@ serialise and nothing to validate across a boundary that does not exist.
 
 from dataclasses import dataclass
 
-from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.events import FailureReason
 from chatagent.domain.ids import MessageId, ModelCallId, RequestId, Revision, UserId, WorkerId
 from chatagent.domain.messages import InboundMessage
+from chatagent.intake.classifier import IntakeOutcome
 from chatagent.outbox.outbox import DeliveryOutcome
 from chatagent.workers.tools import ToolCallRecord
 
@@ -51,11 +51,15 @@ class BurstClosed:
 
 @dataclass(frozen=True)
 class IntakeResolved:
-    """The classifier came back about one burst, so the model's decision can be carried out."""
+    """The classifier came back about one burst, so what it concluded can be carried out.
+
+    ``decision`` is an ``IntakeOutcome``, because a classifier that could not tell what the burst
+    meant answers with a ``Clarify`` instead of a decision, and both arrive by this one input.
+    """
 
     message_ids: tuple[MessageId, ...]
 
-    decision: IntakeDecision
+    decision: IntakeOutcome
 
     model_call_id: ModelCallId | None
 

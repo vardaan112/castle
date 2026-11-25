@@ -39,6 +39,7 @@ from chatagent.intake.runner import (
     FALLBACK_KIND,
     MAX_MODEL_RETRIES,
     ModelIntakeRunner,
+    ResolvedBurst,
     burst_text_of,
     fallback_decision_for,
 )
@@ -292,9 +293,9 @@ async def test_one_answer_becomes_one_decision() -> None:
 
     assert resolved.message_ids == burst_ids()
 
-    assert resolved.decision.kind == "new"
+    assert decided(resolved).kind == "new"
 
-    assert resolved.decision.standalone_question == BURST_TEXT
+    assert decided(resolved).standalone_question == BURST_TEXT
 
     assert resolved.fell_back is False
 
@@ -326,6 +327,20 @@ async def test_the_request_is_the_one_the_classifier_builds() -> None:
     assert model.calls[0].purpose == "intake"
 
 
+def decided(resolved: ResolvedBurst) -> IntakeDecision:
+    """Return the decision one resolution carries, failing the test if it carries a question.
+
+    ``ResolvedBurst.decision`` is an outcome, because the classifier may answer with a
+    ``Clarify``. Every case below is about a decision, so narrowing once here keeps each of them
+    reading as one assertion about one field.
+    """
+    outcome = resolved.decision
+
+    assert isinstance(outcome, IntakeDecision), f"intake asked a question instead: {outcome}"
+
+    return outcome
+
+
 def replying_state() -> ChatState:
     """Return a chat where Alice has one live request and the burst is a reply to it.
 
@@ -353,9 +368,9 @@ async def test_the_hint_supplies_a_target_the_model_left_open() -> None:
 
     resolved = await runner.run(replying_state(), burst_ids(), ALICE_REQUEST_ID)
 
-    assert resolved.decision.kind == "amend"
+    assert decided(resolved).kind == "amend"
 
-    assert resolved.decision.target_request_id == ALICE_REQUEST_ID
+    assert decided(resolved).target_request_id == ALICE_REQUEST_ID
 
     assert resolved.fell_back is False
 
@@ -368,9 +383,9 @@ async def test_the_same_reply_without_a_hint_becomes_a_new_request() -> None:
 
     resolved = await runner.run(replying_state(), burst_ids(), None)
 
-    assert resolved.decision.kind == "new"
+    assert decided(resolved).kind == "new"
 
-    assert resolved.decision.target_request_id is None
+    assert decided(resolved).target_request_id is None
 
 
 async def test_a_target_the_model_names_itself_is_kept() -> None:
@@ -381,9 +396,9 @@ async def test_a_target_the_model_names_itself_is_kept() -> None:
 
     resolved = await runner.run(replying_state(), burst_ids(), None)
 
-    assert resolved.decision.kind == "amend"
+    assert decided(resolved).kind == "amend"
 
-    assert resolved.decision.target_request_id == ALICE_REQUEST_ID
+    assert decided(resolved).target_request_id == ALICE_REQUEST_ID
 
 
 @pytest.mark.parametrize("failures_before_success", [1, 2])
@@ -450,17 +465,17 @@ async def test_an_exhausted_budget_falls_back_and_says_so(
 
     assert resolved.model_call_id is None
 
-    assert resolved.decision.kind == FALLBACK_KIND
+    assert decided(resolved).kind == FALLBACK_KIND
 
-    assert resolved.decision.confidence == FALLBACK_CONFIDENCE
+    assert decided(resolved).confidence == FALLBACK_CONFIDENCE
 
-    assert resolved.decision.cost_class == FALLBACK_COST_CLASS
+    assert decided(resolved).cost_class == FALLBACK_COST_CLASS
 
-    assert resolved.decision.standalone_question == BURST_TEXT
+    assert decided(resolved).standalone_question == BURST_TEXT
 
-    assert resolved.decision.target_request_id is None
+    assert decided(resolved).target_request_id is None
 
-    assert resolved.decision.depends_on == frozenset()
+    assert decided(resolved).depends_on == frozenset()
 
     assert len(model.calls) == 3
 
@@ -493,7 +508,7 @@ async def test_no_provider_failure_ever_reaches_the_actor(failure: ModelError) -
 
     assert resolved.fell_back is True
 
-    assert resolved.decision.kind == FALLBACK_KIND
+    assert decided(resolved).kind == FALLBACK_KIND
 
 
 async def test_a_reply_whose_shape_cannot_be_read_falls_back_at_once(
@@ -524,7 +539,7 @@ async def test_a_burst_this_chat_holds_nothing_for_asks_the_model_nothing() -> N
 
     resolved = await runner.run(empty(CHAT_ID), burst_ids(), None)
 
-    assert resolved.decision.kind == "chatter"
+    assert decided(resolved).kind == "chatter"
 
     assert resolved.fell_back is False
 

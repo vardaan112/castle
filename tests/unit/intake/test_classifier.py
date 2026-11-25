@@ -31,12 +31,15 @@ from chatagent.domain.decisions import (
     IntakeDecision,
     IntakeKind,
 )
+from chatagent.domain.events import MAX_CLARIFICATION_QUESTION_LENGTH
 from chatagent.domain.fields import evolve
 from chatagent.domain.ids import RequestId, UserId, make_chat_id, make_request_id, make_user_id
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import MAX_TICKERS, CostClass, Request, RequestState, is_terminal
 from chatagent.intake.classifier import (
+    AMBIGUOUS_TARGET_QUESTION,
     AMENDING_KINDS,
+    BARE_REFERENCE_QUESTION,
     CLASSIFY_MAX_TOKENS,
     CLASSIFY_PROMPT_FILE,
     CLASSIFY_SYSTEM_PROMPT,
@@ -49,8 +52,10 @@ from chatagent.intake.classifier import (
     NO_TARGET,
     RECENT_MESSAGE_LIMIT,
     REQUIRED_PROPERTIES,
+    Clarify,
     ClassifierConfig,
     ClassifierOutputError,
+    IntakeOutcome,
     RawDecision,
     build_classify_request,
     build_classify_tool,
@@ -1159,6 +1164,25 @@ def test_parsing_refuses_an_array_entry_that_is_not_text() -> None:
         parse_classify_response(tool_call_response(arguments))
 
 
+def validated(
+    raw: RawDecision,
+    state: ChatState,
+    burst: tuple[ChatMessage, ...],
+    hint: RequestId | None,
+) -> IntakeDecision:
+    """Return the decision ``validate`` reached, failing the test if it asked a question instead.
+
+    Most of these cases are about what one classification came out as, and ``validate`` returns a
+    union, so narrowing once here keeps each of them reading as it did before the second arm
+    existed. The tests that are about the question call ``validate`` directly.
+    """
+    outcome = validate(raw, state, burst, hint)
+
+    assert isinstance(outcome, IntakeDecision), f"validate asked a question instead: {outcome}"
+
+    return outcome
+
+
 def alice_and_bob_state() -> ChatState:
     """Return a chat in which alice and bob each hold one live request."""
     built_state = scripted_state(requests=two_live_requests())
@@ -1167,7 +1191,7 @@ def alice_and_bob_state() -> ChatState:
 
 
 def test_an_amend_on_the_senders_own_live_request_stands() -> None:
-    decision = validate(
+    decision = validated(
         a_raw_amend(target=ALICE_FIRST_ID), alice_and_bob_state(), burst_of(A_BURST_TEXT), None
     )
 
@@ -1179,7 +1203,7 @@ def test_an_amend_on_the_senders_own_live_request_stands() -> None:
 
 
 def test_a_cancel_on_the_senders_own_live_request_stands() -> None:
-    decision = validate(
+    decision = validated(
         a_raw_cancel(target=ALICE_FIRST_ID), alice_and_bob_state(), burst_of(A_BURST_TEXT), None
     )
 
@@ -1192,7 +1216,7 @@ def test_a_low_confidence_amend_becomes_a_new_request() -> None:
     """The model said it was guessing, so live work is left alone and a new request is made."""
     raw = a_raw_amend(target=ALICE_FIRST_ID, confidence="low")
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1206,7 +1230,7 @@ def test_a_low_confidence_amend_becomes_a_new_request() -> None:
 def test_a_low_confidence_cancel_becomes_a_new_request() -> None:
     raw = a_raw_cancel(target=ALICE_FIRST_ID, confidence="low")
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1219,7 +1243,7 @@ def test_an_amend_on_someone_elses_request_becomes_a_new_request_depending_on_it
     """Alice asking to change bob's question is alice asking the changed question herself."""
     raw = a_raw_amend(target=BOB_FIRST_ID)
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1231,7 +1255,7 @@ def test_an_amend_on_someone_elses_request_becomes_a_new_request_depending_on_it
 def test_a_cancel_on_someone_elses_request_becomes_a_new_request_depending_on_it() -> None:
     raw = a_raw_cancel(target=BOB_FIRST_ID)
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1244,13 +1268,283 @@ def test_a_low_confidence_amend_on_someone_elses_request_creates_no_dependency()
     """Low confidence is tested first on purpose: a guess must not couple two users' work."""
     raw = a_raw_amend(target=BOB_FIRST_ID, confidence="low")
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
     assert decision.target_request_id is None
 
     assert decision.depends_on == frozenset()
+
+
+def two_live_requests_of_alices() -> ChatState:
+    """Return a chat in which alice holds two live requests and bob holds one.
+
+    This is the state the ambiguity arm needs and ``alice_and_bob_state`` is not: with one
+    request of her own there is nothing for alice to be ambiguous between, which is why the
+    demotion tests above still demote.
+    """
+    alices_first = request_of(
+        request_id=ALICE_FIRST_ID, requester=ALICE, state=RequestState.RUNNING, seq=0
+    )
+
+    alices_second = request_of(
+        request_id=ALICE_SECOND_ID, requester=ALICE, state=RequestState.QUEUED, seq=1
+    )
+
+    bobs = request_of(request_id=BOB_FIRST_ID, requester=BOB, state=RequestState.RUNNING, seq=2)
+
+    built_state = scripted_state(requests=(alices_first, alices_second, bobs))
+
+    return built_state
+
+
+def test_a_low_confidence_amend_with_two_plausible_targets_asks_which() -> None:
+    """One guess out of two is a coin toss, and the chat is asked rather than tossed for."""
+    raw = a_raw_amend(target=ALICE_FIRST_ID, confidence="low")
+
+    outcome = validate(raw, two_live_requests_of_alices(), burst_of(A_BURST_TEXT), None)
+
+    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+
+
+def test_a_low_confidence_cancel_with_two_plausible_targets_asks_which() -> None:
+    raw = a_raw_cancel(target=ALICE_FIRST_ID, confidence="low")
+
+    outcome = validate(raw, two_live_requests_of_alices(), burst_of(A_BURST_TEXT), None)
+
+    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+
+
+def test_a_low_confidence_amend_with_no_live_request_of_the_senders_is_demoted() -> None:
+    """Nothing of hers is live, so there is nothing to be ambiguous between and nothing to ask."""
+    bobs = request_of(request_id=BOB_FIRST_ID, requester=BOB, state=RequestState.RUNNING, seq=0)
+
+    state = scripted_state(requests=(bobs,))
+
+    raw = a_raw_amend(target=BOB_FIRST_ID, confidence="low")
+
+    outcome = validate(raw, state, burst_of(A_BURST_TEXT), None)
+
+    assert isinstance(outcome, IntakeDecision)
+
+    assert outcome.kind == "new"
+
+
+def test_two_live_requests_are_only_ambiguous_when_the_sender_owns_both() -> None:
+    """Bob's work is never a candidate for alice's amendment, so it cannot make one ambiguous."""
+    raw = a_raw_amend(target=ALICE_FIRST_ID, confidence="low")
+
+    outcome = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+
+    assert isinstance(outcome, IntakeDecision), "bob's request made alice's amendment ambiguous"
+
+    assert outcome.kind == "new"
+
+
+def test_a_finished_request_of_the_senders_is_not_a_plausible_target() -> None:
+    """Two requests but one already posted leaves one thing she could have meant."""
+    posted = request_of(
+        request_id=ALICE_FIRST_ID, requester=ALICE, state=RequestState.POSTED, seq=0
+    )
+
+    live = request_of(
+        request_id=ALICE_SECOND_ID, requester=ALICE, state=RequestState.RUNNING, seq=1
+    )
+
+    state = scripted_state(requests=(posted, live))
+
+    raw = a_raw_amend(target=ALICE_SECOND_ID, confidence="low")
+
+    outcome = validate(raw, state, burst_of(A_BURST_TEXT), None)
+
+    assert isinstance(outcome, IntakeDecision)
+
+    assert outcome.kind == "new"
+
+
+def test_a_high_confidence_amend_with_two_plausible_targets_is_never_queried() -> None:
+    """The model said which one it meant and did not say it was guessing, so it is believed."""
+    raw = a_raw_amend(target=ALICE_SECOND_ID, confidence="high")
+
+    outcome = validate(raw, two_live_requests_of_alices(), burst_of(A_BURST_TEXT), None)
+
+    assert isinstance(outcome, IntakeDecision)
+
+    assert outcome.kind == "amend"
+
+    assert outcome.target_request_id == ALICE_SECOND_ID
+
+
+BARE_REFERENCE_BURSTS = ["that one", "It.", "this", "  the other one  "]
+
+
+@pytest.mark.parametrize("text", BARE_REFERENCE_BURSTS)
+def test_a_burst_that_is_only_a_reference_and_resolves_nothing_asks_which(text: str) -> None:
+    """There is no question in "that one" and nothing it points at, so neither is invented."""
+    outcome = validate(a_raw_new(question=text), alice_and_bob_state(), burst_of(text), None)
+
+    assert outcome == Clarify(question_text=BARE_REFERENCE_QUESTION)
+
+
+NOT_ONLY_A_REFERENCE = [
+    "what's the price of it and NVDA?",
+    "is this a good buy?",
+    "that one over there",
+]
+
+
+@pytest.mark.parametrize("text", NOT_ONLY_A_REFERENCE)
+def test_a_question_that_merely_contains_a_pronoun_is_answered(text: str) -> None:
+    """The whole normalised text has to be the reference, or every such question is hijacked."""
+    outcome = validate(a_raw_new(question=text), alice_and_bob_state(), burst_of(text), None)
+
+    assert isinstance(outcome, IntakeDecision), f"{text!r} was read as a bare reference"
+
+    assert outcome.kind == "new"
+
+    assert outcome.standalone_question == text
+
+
+def test_a_bare_reference_whose_reply_resolved_a_target_is_not_queried() -> None:
+    """A reply names what the words do not, which is exactly a resolvable target."""
+    hint = make_request_id(ALICE_FIRST_ID)
+
+    outcome = validate(
+        a_raw_new(question="that one"), alice_and_bob_state(), burst_of("that one"), hint
+    )
+
+    assert isinstance(outcome, IntakeDecision)
+
+    assert outcome.target_request_id == ALICE_FIRST_ID
+
+
+def test_a_bare_reference_amending_the_senders_own_request_is_not_queried() -> None:
+    """A confident amend that named a live target of hers has resolved what the words did not."""
+    raw = raw_decision(
+        kind="amend",
+        target_request_id=ALICE_FIRST_ID,
+        standalone_question="that one",
+        tickers=(),
+        depends_on=(),
+        cost_class="quick",
+        confidence="high",
+    )
+
+    outcome = validate(raw, alice_and_bob_state(), burst_of("that one"), None)
+
+    assert isinstance(outcome, IntakeDecision)
+
+    assert outcome.kind == "amend"
+
+
+def test_a_burst_whose_messages_are_only_a_reference_together_is_not_one() -> None:
+    """The check reads the whole burst, so two messages that are each a reference are not one."""
+    first = chat_message(text="that one", message_id=BURST_MESSAGE_ID)
+
+    second = chat_message(text="it", message_id=SECOND_BURST_MESSAGE_ID)
+
+    outcome = validate(a_raw_new(question=A_QUESTION), alice_and_bob_state(), (first, second), None)
+
+    assert isinstance(outcome, IntakeDecision)
+
+    assert outcome.kind == "new"
+
+
+def test_an_unreadable_classification_of_a_bare_reference_falls_back_rather_than_asking() -> None:
+    """The fallback is reached by an exception, which is past both arms that would have asked."""
+    raw = raw_decision(
+        kind="telepathy",
+        target_request_id=NO_TARGET,
+        standalone_question="that one",
+        tickers=(),
+        depends_on=(),
+        cost_class="quick",
+        confidence="low",
+    )
+
+    outcome = validate(raw, alice_and_bob_state(), burst_of("that one"), None)
+
+    assert isinstance(outcome, IntakeDecision)
+
+    assert fallback_shape(outcome, "that one")
+
+
+def test_a_burst_the_model_read_as_chatter_is_left_alone_even_if_it_is_a_reference() -> None:
+    """A model that says chatter has judged nothing is being asked, so nothing is asked back."""
+    raw = raw_decision(
+        kind="chatter",
+        target_request_id=NO_TARGET,
+        standalone_question="",
+        tickers=(),
+        depends_on=(),
+        cost_class="quick",
+        confidence="high",
+    )
+
+    outcome = validate(raw, alice_and_bob_state(), burst_of("that one"), None)
+
+    assert isinstance(outcome, IntakeDecision), "a chatter burst was queried"
+
+    assert outcome.kind == "chatter"
+
+
+def test_a_burst_the_model_read_as_an_answer_is_left_to_its_own_route() -> None:
+    """An ``answer`` is handled by closing a question, not by asking another one."""
+    raw = raw_decision(
+        kind="answer",
+        target_request_id=NO_TARGET,
+        standalone_question="it",
+        tickers=(),
+        depends_on=(),
+        cost_class="quick",
+        confidence="high",
+    )
+
+    outcome = validate(raw, alice_and_bob_state(), burst_of("it"), None)
+
+    assert isinstance(outcome, IntakeDecision)
+
+    assert outcome.kind == "answer"
+
+
+def test_a_clarification_with_no_question_cannot_be_built() -> None:
+    """A question nobody could answer is a value, not a behaviour, so it is refused here."""
+    with pytest.raises(ValueError, match="question_text must not be empty"):
+        Clarify(question_text="")
+
+
+def test_every_clarifying_question_fits_in_the_event_that_records_it() -> None:
+    """A question past the event's cap is never asked: the actor drops the whole input instead."""
+    too_long: list[str] = []
+
+    for one_question in (AMBIGUOUS_TARGET_QUESTION, BARE_REFERENCE_QUESTION):
+        if len(one_question) > MAX_CLARIFICATION_QUESTION_LENGTH:
+            too_long.append(one_question)
+
+    assert too_long == [], f"these questions could not be recorded: {too_long}"
+
+
+def test_a_clarification_longer_than_the_event_allows_cannot_be_built() -> None:
+    """The refusal belongs here, where intake can still fall back, not in the actor's step."""
+    over_the_cap = "A" * (MAX_CLARIFICATION_QUESTION_LENGTH + 1)
+
+    with pytest.raises(ValueError, match="question_text must be at most"):
+        Clarify(question_text=over_the_cap)
+
+
+def test_a_clarification_exactly_at_the_cap_is_accepted() -> None:
+    """The bound is inclusive, which is the only thing that tells it from a stricter one."""
+    at_the_cap = "A" * MAX_CLARIFICATION_QUESTION_LENGTH
+
+    built = Clarify(question_text=at_the_cap)
+
+    assert len(built.question_text) == MAX_CLARIFICATION_QUESTION_LENGTH
+
+
+def test_the_two_clarifying_questions_differ() -> None:
+    """They are shown to a member, so the one they get should say which problem it is."""
+    assert AMBIGUOUS_TARGET_QUESTION != BARE_REFERENCE_QUESTION
 
 
 def test_an_amend_naming_a_request_that_is_no_longer_live_becomes_a_new_request() -> None:
@@ -1260,7 +1554,7 @@ def test_an_amend_naming_a_request_that_is_no_longer_live_becomes_a_new_request(
 
     state = scripted_state(requests=(posted,))
 
-    decision = validate(a_raw_amend(target=ALICE_FIRST_ID), state, burst_of(A_BURST_TEXT), None)
+    decision = validated(a_raw_amend(target=ALICE_FIRST_ID), state, burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1270,7 +1564,7 @@ def test_an_amend_naming_a_request_that_is_no_longer_live_becomes_a_new_request(
 def test_an_amend_naming_an_id_this_chat_never_had_becomes_a_new_request() -> None:
     raw = a_raw_amend(target=UNKNOWN_REQUEST_ID)
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1283,7 +1577,7 @@ def test_a_target_of_none_with_a_hint_uses_the_hint() -> None:
 
     hint = make_request_id(ALICE_FIRST_ID)
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), hint)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), hint)
 
     assert decision.kind == "amend"
 
@@ -1293,7 +1587,7 @@ def test_a_target_of_none_with_a_hint_uses_the_hint() -> None:
 def test_a_target_of_none_with_no_hint_targets_nothing() -> None:
     raw = a_raw_new()
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.target_request_id is None
 
@@ -1307,7 +1601,7 @@ def test_a_hint_whose_request_has_since_finished_is_dropped() -> None:
 
     hint = make_request_id(ALICE_FIRST_ID)
 
-    decision = validate(a_raw_amend(target=NO_TARGET), state, burst_of(A_BURST_TEXT), hint)
+    decision = validated(a_raw_amend(target=NO_TARGET), state, burst_of(A_BURST_TEXT), hint)
 
     assert decision.kind == "new"
 
@@ -1323,7 +1617,7 @@ def test_a_named_target_wins_over_a_hint() -> None:
 
     hint = make_request_id(ALICE_SECOND_ID)
 
-    decision = validate(a_raw_amend(target=ALICE_FIRST_ID), state, burst_of(A_BURST_TEXT), hint)
+    decision = validated(a_raw_amend(target=ALICE_FIRST_ID), state, burst_of(A_BURST_TEXT), hint)
 
     assert decision.target_request_id == ALICE_FIRST_ID
 
@@ -1331,7 +1625,7 @@ def test_a_named_target_wins_over_a_hint() -> None:
 def test_an_unknown_dependency_is_dropped() -> None:
     raw = a_raw_new(depends_on=(ALICE_FIRST_ID, UNKNOWN_REQUEST_ID))
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.depends_on == frozenset([ALICE_FIRST_ID])
 
@@ -1347,7 +1641,7 @@ def test_a_dependency_that_has_already_finished_is_dropped(finished_state: Reque
 
     raw = a_raw_new(depends_on=(ALICE_FIRST_ID, BOB_FIRST_ID))
 
-    decision = validate(raw, state, burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, state, burst_of(A_BURST_TEXT), None)
 
     assert decision.depends_on == frozenset([BOB_FIRST_ID])
 
@@ -1355,7 +1649,7 @@ def test_a_dependency_that_has_already_finished_is_dropped(finished_state: Reque
 def test_tickers_are_uppercased_and_named_once_each() -> None:
     raw = a_raw_new(tickers=("nvda", "NVDA", "amd", "Nvda"))
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.tickers == ("NVDA", "AMD")
 
@@ -1363,7 +1657,7 @@ def test_tickers_are_uppercased_and_named_once_each() -> None:
 def test_tickers_keep_the_order_they_arrived_in() -> None:
     raw = a_raw_new(tickers=("msft", "aapl"))
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.tickers == ("MSFT", "AAPL")
 
@@ -1380,7 +1674,7 @@ def test_a_kind_that_needs_a_question_and_has_none_takes_the_bursts_text(kind: s
         confidence="high",
     )
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == kind
 
@@ -1394,14 +1688,14 @@ def test_the_bursts_text_is_every_message_of_the_burst() -> None:
 
     raw = a_raw_new(question="")
 
-    decision = validate(raw, alice_and_bob_state(), (first, second), None)
+    decision = validated(raw, alice_and_bob_state(), (first, second), None)
 
     assert decision.standalone_question == "what about MSFT\nand GOOG"
 
 
 def test_a_cancel_with_no_question_keeps_an_empty_one() -> None:
     """Only the two kinds that become a request need a question, so nothing is invented here."""
-    decision = validate(
+    decision = validated(
         a_raw_cancel(target=ALICE_FIRST_ID), alice_and_bob_state(), burst_of(A_BURST_TEXT), None
     )
 
@@ -1420,7 +1714,7 @@ def test_an_amend_that_demotes_to_new_still_takes_the_bursts_text() -> None:
         confidence="high",
     )
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1469,7 +1763,7 @@ def test_a_value_this_build_does_not_know_falls_back_to_a_new_request(
 
     raw = raw_decision(**sent)  # pyright: ignore[reportArgumentType]
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert fallback_shape(decision, A_BURST_TEXT)
 
@@ -1478,7 +1772,7 @@ def test_a_ticker_the_domain_refuses_falls_back_to_a_new_request() -> None:
     """Uppercasing cannot rescue a symbol outside the alphabet, so the decision is replaced."""
     raw = a_raw_new(tickers=("nvda!",))
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert fallback_shape(decision, A_BURST_TEXT)
 
@@ -1491,7 +1785,7 @@ def test_more_tickers_than_a_request_may_carry_falls_back_to_a_new_request() -> 
 
     raw = a_raw_new(tickers=tuple(too_many))
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert fallback_shape(decision, A_BURST_TEXT)
 
@@ -1499,7 +1793,7 @@ def test_more_tickers_than_a_request_may_carry_falls_back_to_a_new_request() -> 
 def test_a_question_longer_than_a_decision_may_carry_falls_back_to_a_new_request() -> None:
     raw = a_raw_new(question="A" * (MAX_STANDALONE_QUESTION_LENGTH + 1))
 
-    decision = validate(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert fallback_shape(decision, A_BURST_TEXT)
 
@@ -1510,7 +1804,7 @@ def test_the_fallback_question_is_cut_to_what_a_decision_may_carry() -> None:
 
     raw = a_raw_new(tickers=("nvda!",))
 
-    decision = validate(raw, alice_and_bob_state(), (shouting,), None)
+    decision = validated(raw, alice_and_bob_state(), (shouting,), None)
 
     assert decision.kind == "new"
 
@@ -1735,14 +2029,20 @@ CONTESTED_CASES = draw_contested_case()
 ALL_VALIDATION_CASES = st.one_of(VALIDATION_CASES, CONTESTED_CASES)
 
 
-def check_decision_is_safe(state: ChatState, sender: UserId, decision: IntakeDecision) -> None:
+def check_outcome_is_safe(state: ChatState, sender: UserId, outcome: IntakeOutcome) -> None:
     """Assert the three things a validated decision must never get wrong.
 
-    A target must be a request this chat has live, because a decision pointing at finished or
-    invented work cannot be carried out. An amend or a cancel must name a live request of the
-    sender's own, because acting on someone else's is the worst thing intake could do. And every
-    dependency must be live, because a request cannot be created waiting on work that has stopped.
+    A target must be live, an amend or a cancel must name a live request of the sender's own, and
+    every dependency must be live. A ``Clarify`` passes all three by construction, naming neither
+    a request nor a dependency, so what it must carry is a question.
     """
+    if isinstance(outcome, Clarify):
+        assert outcome.question_text != "", "a clarification with no question asks nothing"
+
+        return
+
+    decision = outcome
+
     target = decision.target_request_id
 
     if target is not None:
@@ -1777,9 +2077,9 @@ def check_decision_is_safe(state: ChatState, sender: UserId, decision: IntakeDec
 def test_validate_is_total_and_never_touches_another_users_live_work(
     case: ValidationCase,
 ) -> None:
-    decision = validate(case.raw, case.state, case.burst, case.hint)
+    outcome = validate(case.raw, case.state, case.burst, case.hint)
 
-    check_decision_is_safe(case.state, case.sender, decision)
+    check_outcome_is_safe(case.state, case.sender, outcome)
 
 
 @given(ALL_VALIDATION_CASES)
@@ -1841,9 +2141,15 @@ class ValidationTally:
 
     questions_filled: int = 0
 
+    clarifications: int = 0
 
-def record_case(tally: ValidationTally, case: ValidationCase, decision: IntakeDecision) -> None:
-    """Add one example to a tally, counting what validation did and what it had to work with."""
+
+def record_case(tally: ValidationTally, case: ValidationCase, outcome: IntakeOutcome) -> None:
+    """Add one example to a tally, counting what validation did and what it had to work with.
+
+    A clarification is counted and then nothing else is: every other counter is about a field a
+    decision carries, and a question carries none of them.
+    """
     tally.examples = tally.examples + 1
 
     own_count, other_count = live_request_counts(case.state, case.sender)
@@ -1862,6 +2168,13 @@ def record_case(tally: ValidationTally, case: ValidationCase, decision: IntakeDe
 
         if named_is_live and named_request.requester != case.sender:
             tally.aimed_at_another_owner = tally.aimed_at_another_owner + 1
+
+    if isinstance(outcome, Clarify):
+        tally.clarifications = tally.clarifications + 1
+
+        return
+
+    decision = outcome
 
     if decision.kind == "amend":
         tally.surviving_amends = tally.surviving_amends + 1
@@ -1910,9 +2223,9 @@ def surveyed(cases: st.SearchStrategy[ValidationCase]) -> ValidationTally:
 
     @given(cases)
     def survey(case: ValidationCase) -> None:
-        decision = validate(case.raw, case.state, case.burst, case.hint)
+        outcome = validate(case.raw, case.state, case.burst, case.hint)
 
-        record_case(tally, case, decision)
+        record_case(tally, case, outcome)
 
     run_property(survey)
 
@@ -1928,6 +2241,13 @@ BROAD_MINIMUM_FALLBACKS = 60
 BROAD_MINIMUM_QUESTIONS_FILLED = 60
 
 BROAD_MINIMUM_CONTESTED_STATES = 20
+
+BROAD_MINIMUM_CLARIFICATIONS = 4
+"""The floor on the arm that asks instead of guessing, which no other floor would notice.
+
+It sits under the thinner of the two rates the part report measured, so a stream that varies does
+not fail it and an arm that stopped firing does.
+"""
 
 
 def test_the_broad_strategy_reaches_the_fallback_and_the_demotions() -> None:
@@ -1960,6 +2280,11 @@ def test_the_broad_strategy_reaches_the_fallback_and_the_demotions() -> None:
     assert tally.contested_states >= BROAD_MINIMUM_CONTESTED_STATES, (
         f"only {tally.contested_states} examples had the sender and someone else both holding "
         "live work"
+    )
+
+    assert tally.clarifications >= BROAD_MINIMUM_CLARIFICATIONS, (
+        f"only {tally.clarifications} of {tally.examples} examples came back as a clarification, "
+        "so the arm that asks instead of guessing is barely exercised"
     )
 
 
@@ -2091,9 +2416,9 @@ HISTORY_CASES = draw_history_case()
 @given(HISTORY_CASES)
 @slow_property
 def test_validate_is_safe_on_a_state_a_history_can_reach(case: HistoryCase) -> None:
-    decision = validate(case.raw, case.state, case.burst, case.hint)
+    outcome = validate(case.raw, case.state, case.burst, case.hint)
 
-    check_decision_is_safe(case.state, case.sender, decision)
+    check_outcome_is_safe(case.state, case.sender, outcome)
 
 
 @given(HISTORY_CASES)

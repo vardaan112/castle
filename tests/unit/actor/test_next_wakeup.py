@@ -277,7 +277,12 @@ def test_an_open_clarification_wakes_when_it_expires() -> None:
 
 
 def test_an_expired_clarification_is_never_returned_again() -> None:
-    """Nothing in this part expires a question, so a past expiry would be returned for ever."""
+    """A deadline already reached is never offered, however long the state has held it.
+
+    The actor expires a question in the same step the wakeup fires, so in a running chat this
+    state does not last; the filter is what makes a wakeup for it impossible rather than merely
+    unlikely, and a fold that held one for an hour would still get None.
+    """
     event_ids = EventIds()
 
     events: list[Event] = [
@@ -295,14 +300,20 @@ def test_an_expired_clarification_is_never_returned_again() -> None:
 
 
 def test_the_earliest_deadline_wins() -> None:
-    """The actor sets one timer, so the answer is the first thing that comes due."""
+    """The actor sets one timer, so the answer is the first thing that comes due.
+
+    The clarification is about ``msg-2`` rather than ``msg-0`` so that all three candidates are
+    really outstanding: asking settles the messages it is about, and a question about ``msg-0``
+    would release the ack this test wants held.
+    """
     event_ids = EventIds()
 
     events: list[Event] = [
         message_at(0, ALICE, "random chatter", None),
         message_at(1, BOB, "how did NVDA do?", None),
         request_created_at(event_ids, "req-one", 1, BOB, "deep", frozenset(), None),
-        clarification_asked_at(event_ids, ALICE, 0, 60.0),
+        message_at(2, ALICE, "that one", None),
+        clarification_asked_at(event_ids, ALICE, 2, 60.0),
     ]
 
     state = state_from(events)
@@ -478,14 +489,20 @@ def test_a_request_whose_answer_is_already_out_is_owed_no_ack_deadline() -> None
 
 
 def test_a_later_source_can_still_be_the_earliest_deadline() -> None:
-    """The earliest wins whichever source it came from, not whichever was collected first."""
+    """The earliest wins whichever source it came from, not whichever was collected first.
+
+    The clarification is about ``msg-2`` so that the ack wakeup is still outstanding: asking
+    settles the messages it is about, and a question about ``msg-0`` would release the ack and
+    leave one candidate, which no ordering rule could be read off.
+    """
     event_ids = EventIds()
 
     events: list[Event] = [
         message_at(0, ALICE, "random chatter", None),
         message_at(1, BOB, "how did NVDA do?", None),
         request_created_at(event_ids, "req-one", 1, BOB, "quick", frozenset(), None),
-        clarification_asked_at(event_ids, ALICE, 0, 1.0),
+        message_at(2, ALICE, "that one", None),
+        clarification_asked_at(event_ids, ALICE, 2, 1.0),
     ]
 
     state = state_from(events)

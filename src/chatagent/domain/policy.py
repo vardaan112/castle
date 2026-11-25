@@ -6,9 +6,9 @@ plan into a ``PostIntended`` event belongs to the outbox, and turning that into 
 gateway. Keeping the decision in a pure value is what lets the release rules be tested without a
 clock, a gateway or an event store.
 
-**Plans carry no post key.** The key is built from the request, the revision and the part by
-``post_key_for``, so a plan cannot disagree with the key its post is sent under: there is one place
-that knows the format, and a plan that named its own key would be a second.
+**Plans carry no post key.** It is built by ``post_key_for``, or by ``clarify_post_key`` for a
+clarification, so a plan cannot disagree with the key its post is sent under: one place per shape
+knows the format, and a plan that named its own key would be a second.
 
 **There is no parser.** Nothing reads a request id, a revision or a chunk index back out of a key.
 A key is an opaque token for idempotency — the gateway compares it, the state indexes it, and the
@@ -32,7 +32,12 @@ from chatagent.domain.events import (
     PostPart,
     ResultReady,
 )
-from chatagent.domain.fields import MessageIdField, RequestIdField, RevisionField
+from chatagent.domain.fields import (
+    EventIdField,
+    MessageIdField,
+    RequestIdField,
+    RevisionField,
+)
 from chatagent.domain.ids import (
     FIRST_REVISION,
     EventId,
@@ -48,6 +53,8 @@ from chatagent.domain.requests import CostClass, Request, RequestState, is_termi
 __all__ = [
     "ACK_REVISION",
     "ALREADY_ANSWERED_STATES",
+    "CLARIFY_EXPIRED_TEXT",
+    "CLARIFY_KEY_PREFIX",
     "DEFAULT_ACK_EMOJI",
     "DEFAULT_ACK_WAIT_SECONDS",
     "DEFAULT_MAX_POST_CHARS",
@@ -61,12 +68,14 @@ __all__ = [
     "AckPlan",
     "AnswerPlan",
     "ApologyPlan",
+    "ClarifyPlan",
     "Classification",
     "Discard",
     "EventIdSource",
     "OutboxConfig",
     "PostPlan",
     "StatusPlan",
+    "clarify_post_key",
     "classify_result",
     "intend",
     "next_wakeup",
@@ -214,13 +223,33 @@ class ApologyPlan(BaseModel):
     text: str = Field(min_length=MIN_TEXT_LENGTH, max_length=MAX_TEXT_LENGTH)
 
 
-type PostPlan = AckPlan | AnswerPlan | StatusPlan | ApologyPlan
-"""One post the release policy has decided on, in the four shapes it can take.
+class ClarifyPlan(BaseModel):
+    """Ask one member what they meant, or tell them the question has been dropped.
+
+    It names no request and no revision, because a clarification is about a burst rather than
+    about work: the whole reason to ask is that no request could be named. Its key is built from
+    ``source_event_id`` alone, which is the clarification event this post announces — the
+    ``ClarificationAsked`` for a question, the ``ClarificationExpired`` for the notice that it has
+    run out.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source_event_id: EventIdField
+
+    reply_to: MessageIdField
+
+    text: str = Field(min_length=MIN_TEXT_LENGTH, max_length=MAX_TEXT_LENGTH)
+
+
+type PostPlan = AckPlan | AnswerPlan | StatusPlan | ApologyPlan | ClarifyPlan
+"""One post the release policy has decided on, in the five shapes it can take.
 
 The union carries no discriminator field. These values are never serialised — they are produced by
-``plan`` and consumed by the outbox in the same process — so nothing needs to tell them apart from
-their fields, and ``isinstance`` narrows them for pyright. Adding a tag would be a second place a
-plan's kind is written down, which is the drift the shared post key already avoids.
+``plan`` or by the actor's own clarification step and consumed by the outbox in the same process —
+so nothing needs to tell them apart from their fields, and ``isinstance`` narrows them for pyright.
+Adding a tag would be a second place a plan's kind is written down, which is the drift the shared
+post key already avoids.
 """
 
 
@@ -278,6 +307,38 @@ def post_key_for(
     return post_key
 
 
+CLARIFY_KEY_PREFIX = "clarify:"
+"""What a clarification's post key begins with, so no other key can collide with one.
+
+Every other key begins with a request id, and a clarification has no request, so the prefix is
+what keeps the two families apart rather than a format anything reads back.
+"""
+
+
+def clarify_post_key(event_id: str) -> PostKey:
+    """Build the one key the post announcing one clarification event is sent under.
+
+    The key is the clarification event's own id and nothing else, because that event is what the
+    post announces and there is exactly one post per event. It is opaque: unlike ``post_key_for``
+    it carries no request and no revision, so there is nothing in it to read back, and splitting
+    it on a colon would hand a caller an event id where it expected a request.
+
+    Args:
+        event_id: The ``ClarificationAsked`` or ``ClarificationExpired`` this post announces.
+
+    Returns:
+        The validated post key.
+
+    Raises:
+        ValueError: If the assembled key is not a usable id.
+    """
+    assembled_key = f"{CLARIFY_KEY_PREFIX}{event_id}"
+
+    post_key = make_post_key(assembled_key)
+
+    return post_key
+
+
 PARAGRAPH_BREAK = "\n\n"
 
 LINE_BREAK = "\n"
@@ -296,6 +357,13 @@ APOLOGY_WITH_REASON = "Sorry, I couldn't finish this one ({reason}). Ask again a
 The reason is one of ``FailureReason``'s eight slugs, so "rate_limited" and "timeout" produce
 visibly different apologies: two requests that died for different causes should not read alike in
 the chat when the log already knows which was which.
+"""
+
+CLARIFY_EXPIRED_TEXT = "Dropping this one. Ask again any time."
+"""What the chat is told when nobody answered a clarifying question in time.
+
+The part brief's own words; ``SPEC.md`` names none. It says nothing about the question, because
+the post is a reply to the message that was asked about and the chat can read that for itself.
 """
 
 APOLOGY_WITHOUT_REASON = "Sorry, I couldn't finish this one. Ask again any time."
@@ -1077,6 +1145,10 @@ def plan(state: ChatState, now: datetime, config: OutboxConfig) -> tuple[PostPla
     status both require a request that has not finished, an answer requires READY, and an apology
     requires FAILED, so a cancel excludes a request from all four.
 
+    **A ``ClarifyPlan`` never comes from here.** A clarification is announced by the step that
+    decided it, because the notice that a question has run out would have to be read out of the
+    open question the expiry has just deleted.
+
     Args:
         state: The chat state to decide from.
         now: The time to decide at, taken from the injected clock by the caller. It must carry a
@@ -1309,19 +1381,15 @@ def next_wakeup(state: ChatState, now: datetime, config: OutboxConfig) -> dateti
     saying something about, and a clarifying question running out. Everything else the actor does
     is driven by an input, so this is the whole of what a timer is for.
 
-    **Each candidate is the first instant its work is possible, not the deadline it is measured
-    from**, and the two differ wherever the rule that releases the work compares strictly. That is
-    what keeps the actor off a treadmill: a wakeup at an instant that releases nothing would be a
-    tick that changes nothing and schedules the same instant again.
+    **Each candidate is the first instant its work is possible**, which for the two waits is one
+    resolution past the deadline they are measured from, because the rules that release them
+    compare strictly, and for a clarification is the deadline itself, because the actor expires a
+    question at ``expires_at`` inclusive. A wakeup that releases nothing would be a tick that
+    changes nothing and schedules the same instant again.
 
-    The ``> now`` filter is the second half of the same guarantee, and it is needed for the
-    clarification deadline in particular: nothing in this part expires a question, so a question
-    already past its expiry would otherwise be returned for ever.
-
-    ``now`` is not in this function's sketch in the part brief, which takes the state and the
-    config alone. It is here because a candidate the state still holds and no rule will ever clear
-    cannot be told from a live one without it, and returning such a candidate is the spin this
-    function exists to avoid.
+    The ``> now`` filter is the other half: no wakeup is ever set at or before the instant it
+    fires. ``now`` is a parameter rather than being left out, as the part brief's sketch has it,
+    because a candidate already past cannot be told from a live one without it.
 
     Args:
         state: The chat state to read.
@@ -1694,6 +1762,57 @@ def _intend_one_message(
     return message_event
 
 
+def _intend_clarification(
+    one_plan: ClarifyPlan,
+    state: ChatState,
+    ids: EventIdSource,
+    now: datetime,
+    causation_id: EventId | None,
+) -> PostIntended:
+    """Turn one clarification plan into the single message event that records it.
+
+    The event names no request and no revision, which ``PostIntended`` allows together but not
+    singly: a clarification is about a burst, and naming a request would claim it was about work
+    the chat has not created.
+
+    Args:
+        one_plan: The question, or the notice that it has run out.
+        state: The chat the message belongs to, which supplies the chat id.
+        ids: Where the event id comes from.
+        now: The time to stamp the event with.
+        causation_id: The event that caused this one, or None.
+
+    Returns:
+        The one ``PostIntended`` event the clarification posts under.
+    """
+    post_key = clarify_post_key(one_plan.source_event_id)
+
+    outgoing_post = OutgoingPost(
+        post_key=post_key,
+        chat_id=state.chat_id,
+        text=one_plan.text,
+        reply_to=one_plan.reply_to,
+    )
+
+    event_id = ids.new_event_id()
+
+    clarify_event = PostIntended(
+        event_id=event_id,
+        chat_id=state.chat_id,
+        at=now,
+        causation_id=causation_id,
+        post_key=post_key,
+        request_id=None,
+        revision=None,
+        part="clarify",
+        payload=outgoing_post,
+        chunk_index=FIRST_CHUNK_INDEX,
+        chunk_count=MIN_CHUNK_COUNT,
+    )
+
+    return clarify_event
+
+
 def intend(
     plans: Sequence[PostPlan],
     state: ChatState,
@@ -1750,6 +1869,13 @@ def intend(
             status_event = _intend_one_message(one_plan, "status", state, ids, now, causation_id)
 
             intended_events.append(status_event)
+
+            continue
+
+        if isinstance(one_plan, ClarifyPlan):
+            clarify_event = _intend_clarification(one_plan, state, ids, now, causation_id)
+
+            intended_events.append(clarify_event)
 
             continue
 

@@ -25,6 +25,7 @@ from chatagent.domain.requests import CostClass
 from chatagent.intake.classifier import (
     ClassifierConfig,
     ClassifierOutputError,
+    IntakeOutcome,
     build_classify_request,
     parse_classify_response,
     validate,
@@ -81,11 +82,14 @@ class ResolvedBurst:
     ``fell_back`` is the load-bearing field: a fallback decision is shaped exactly like a
     low-confidence ``new`` the model chose for itself, so without this flag a user's amendment
     quietly becoming a new question would leave no trace anyone could read.
+
+    ``decision`` is an outcome rather than a decision, because ``validate`` may answer with a
+    ``Clarify``. A fallback never is one, so a fallback is always a decision.
     """
 
     message_ids: tuple[MessageId, ...]
 
-    decision: IntakeDecision
+    decision: IntakeOutcome
 
     model_call_id: ModelCallId | None
 
@@ -244,7 +248,7 @@ class ModelIntakeRunner:
             hint: The request a reply resolved to, or None when nothing resolved.
 
         Returns:
-            The decision, the burst it is about, the call that produced it when one did, and
+            The outcome, the burst it is about, the call that produced it when one did, and
             whether this is a fallback rather than the model's own answer.
         """
         burst = _burst_of(state, message_ids)
@@ -302,11 +306,11 @@ class ModelIntakeRunner:
 
                 return unreadable
 
-            decision = validate(raw, state, burst, hint)
+            outcome = validate(raw, state, burst, hint)
 
             answered = ResolvedBurst(
                 message_ids=message_ids,
-                decision=decision,
+                decision=outcome,
                 model_call_id=model_call_id,
                 fell_back=False,
                 attempts=attempts_made,

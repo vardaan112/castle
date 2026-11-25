@@ -56,6 +56,9 @@ from chatagent.domain.events import (
     AmendRejected,
     BurstCollected,
     ChatterIgnored,
+    ClarificationAnswered,
+    ClarificationAsked,
+    ClarificationExpired,
     Event,
     FailureReason,
     IntakeDecided,
@@ -78,12 +81,15 @@ from chatagent.domain.ids import (
     EventId,
     MessageId,
     RequestId,
+    UserId,
     WorkerId,
     next_revision,
 )
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.policy import (
+    CLARIFY_EXPIRED_TEXT,
     WAKEUP_RESOLUTION,
+    ClarifyPlan,
     Discard,
     OutboxConfig,
     classify_result,
@@ -98,11 +104,13 @@ from chatagent.domain.requests import (
     RequestState,
     is_terminal,
 )
+from chatagent.intake.classifier import Clarify
 from chatagent.intake.rules import IntakeConfig, NeedsModel, apply_rules
 from chatagent.outbox.outbox import PermanentFailure
 from chatagent.ports.ids import IdGen
 
 __all__ = [
+    "DEFAULT_CLARIFY_TIMEOUT_S",
     "DEFAULT_MAX_ATTEMPTS",
     "DEFAULT_RESTART_THRESHOLD_S",
     "RETRYABLE_FAILURE_REASONS",
@@ -141,6 +149,15 @@ A platform that says ``retry_after`` is believed instead, because it knows when 
 again. The table is for the failures that say nothing: a doubling wait, starting at one second so
 that a provider having a bad moment is not asked again inside it, and ending well short of the
 patience of somebody waiting in a chat.
+"""
+
+DEFAULT_CLARIFY_TIMEOUT_S = 120.0
+"""How long a clarifying question waits for its answer before the bot stops waiting.
+
+The part brief's number; ``SPEC.md`` names none. It is long enough for a group chat to notice the
+question and short enough that an unanswered one does not sit in the state for the rest of the
+conversation, holding the sender's next burst into rule 3 as an answer to a question nobody
+remembers.
 """
 
 AMEND_IN_PLACE: AmendMode = "in_place"
@@ -197,6 +214,29 @@ class ActorConfig:
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
 
     restart_threshold_s: float = DEFAULT_RESTART_THRESHOLD_S
+
+    clarify_timeout_s: float = DEFAULT_CLARIFY_TIMEOUT_S
+
+    def __post_init__(self) -> None:
+        """Reject a clarification window that cannot be represented as a window at all.
+
+        ``ClarificationAsked`` requires ``expires_at`` to be strictly later than ``at``, so a
+        window that rounds to nothing at ``datetime``'s own microsecond resolution would be an
+        event the fold refuses and an actor that dies the first time it has to ask something. One
+        resolution is the smallest window that is really a window.
+
+        Raises:
+            ValueError: If clarify_timeout_s is under one microsecond.
+        """
+        window = timedelta(seconds=self.clarify_timeout_s)
+
+        if window < WAKEUP_RESOLUTION:
+            short_message = (
+                f"clarify_timeout_s must be at least {WAKEUP_RESOLUTION.total_seconds()} "
+                f"seconds, got {self.clarify_timeout_s}"
+            )
+
+            raise ValueError(short_message)
 
 
 @dataclass(frozen=True)
@@ -919,6 +959,175 @@ def _ignore_chatter(run: _Run, burst: tuple[ChatMessage, ...], now: datetime, id
         run.add_event(ignored)
 
 
+def _intend_clarification_post(
+    run: _Run,
+    source_event_id: EventId,
+    reply_to: MessageId,
+    text: str,
+    now: datetime,
+    config: ActorConfig,
+    ids: IdGen,
+) -> None:
+    """Write down the post that announces one clarification event, before anything is sent.
+
+    This goes through ``ClarifyPlan`` and ``intend`` rather than building a ``PostIntended`` here,
+    so the key and the payload are assembled in the one place that knows how a post is shaped.
+    It does not go through ``plan``, because neither of the two posts is owed by the state: the
+    question's is decided in the step that asks it and the notice's would have to be read out of
+    the open question the expiry just deleted.
+
+    Args:
+        run: The step being decided.
+        source_event_id: The clarification event this post announces, which keys it.
+        reply_to: The message the post quotes.
+        text: What the post says.
+        now: The time to stamp the event at.
+        config: The tunables, whose outbox half ``intend`` reads.
+        ids: Where the event id comes from.
+    """
+    one_plan = ClarifyPlan(source_event_id=source_event_id, reply_to=reply_to, text=text)
+
+    intended = intend((one_plan,), run.state, ids, now, run.caused_by(), config.outbox)
+
+    for one_event in intended:
+        run.add_event(one_event)
+
+
+def _ask_for_clarification(
+    run: _Run,
+    clarify: Clarify,
+    burst: tuple[ChatMessage, ...],
+    now: datetime,
+    config: ActorConfig,
+    ids: IdGen,
+) -> None:
+    """Put intake's question back to the sender, unless they already owe us an answer.
+
+    **One open question per user, and the first one stands.** A sender with a question outstanding
+    is refused rather than re-asked: the fold raises on a second one, and replacing the first
+    would leave their next message answering a question they were never shown. Two bursts from one
+    sender can be in the model at once, which is the only way this arm is reached.
+
+    Args:
+        run: The step being decided.
+        clarify: What intake wants to ask.
+        burst: The messages it could not read, whose last sender is asked.
+        now: The time to stamp the events at.
+        config: The tunables, which carry how long the question waits.
+        ids: Where the event ids come from.
+    """
+    sender = burst[-1].sender
+
+    sender_already_owes_an_answer = sender in run.state.open_questions
+
+    if sender_already_owes_an_answer:
+        return
+
+    quoted_message_id = burst[-1].message_id
+
+    window = timedelta(seconds=config.clarify_timeout_s)
+
+    expires_at = now + window
+
+    asked = ClarificationAsked(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        user_id=sender,
+        request_id=None,
+        message_ids=_message_ids_of(burst),
+        question=clarify.question_text,
+        expires_at=expires_at,
+    )
+
+    run.add_event(asked)
+
+    _intend_clarification_post(
+        run, asked.event_id, quoted_message_id, clarify.question_text, now, config, ids
+    )
+
+
+def _clarified_message_ids(
+    asked_about: tuple[MessageId, ...], burst: tuple[ChatMessage, ...]
+) -> tuple[MessageId, ...]:
+    """Return the burst intake is asked to read again: the original messages, then the answer.
+
+    The original messages come first so the request this produces takes the position of the
+    question rather than of the answer, which is what keeps the ack and the reply on the message
+    the member actually asked. A repeat is dropped, because ``BurstCollected`` refuses one.
+
+    Args:
+        asked_about: The messages the clarifying question was about.
+        burst: The messages that answered it.
+
+    Returns:
+        Their ids, originals first, each named once.
+    """
+    collected: list[MessageId] = []
+
+    for one_message_id in asked_about:
+        collected.append(one_message_id)
+
+    for one_message in burst:
+        message_is_a_repeat = one_message.message_id in collected
+
+        if message_is_a_repeat:
+            continue
+
+        collected.append(one_message.message_id)
+
+    message_ids = tuple(collected)
+
+    return message_ids
+
+
+def _apply_answer(
+    run: _Run,
+    decision: IntakeDecision,
+    burst: tuple[ChatMessage, ...],
+    now: datetime,
+    ids: IdGen,
+) -> None:
+    """Close the sender's open question and send the whole exchange back through intake.
+
+    Rule 3 is what reads a burst as an answer, and it fires only when the sender really owes one,
+    so the open question is normally there. It is looked up again rather than trusted, because the
+    model may also call a burst an ``answer``: from someone who owes nothing, that is a new
+    question and is created as one.
+
+    Args:
+        run: The step being decided.
+        decision: What intake concluded, which the new-question path reads.
+        burst: The messages that answered, whose last sender owns the answer.
+        now: The time to stamp the event at.
+        ids: Where the event and request ids come from.
+    """
+    sender = burst[-1].sender
+
+    open_question = run.state.open_questions.get(sender)
+
+    if open_question is None:
+        _create_fresh_request(run, decision, burst, now, ids)
+
+        return
+
+    answered = ClarificationAnswered(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        user_id=sender,
+        answer_message_id=burst[-1].message_id,
+    )
+
+    run.add_event(answered)
+
+    message_ids = _clarified_message_ids(open_question.message_ids, burst)
+
+    run.add_effect(RunIntakeModel(message_ids=message_ids, target_hint=open_question.request_id))
+
+
 def _apply_decision(
     run: _Run,
     decision: IntakeDecision,
@@ -929,9 +1138,9 @@ def _apply_decision(
 ) -> None:
     """Carry out whatever intake concluded about one burst.
 
-    ``answer`` is treated as a new question until part 5.4 gives clarifications their own route,
-    which is the part brief's instruction. It is the one kind that can arrive without a question,
-    and such a decision creates nothing.
+    ``answer`` has its own route: it closes the sender's open question and asks intake to read the
+    question and the answer together. From a sender who owes no answer it is a new question, which
+    is the one kind that can arrive without any question text, and such a decision creates nothing.
 
     Args:
         run: The step being decided.
@@ -955,6 +1164,11 @@ def _apply_decision(
 
     if kind == "amend":
         _apply_amendment(run, decision, burst, now, config, ids)
+
+        return
+
+    if kind == "answer":
+        _apply_answer(run, decision, burst, now, ids)
 
         return
 
@@ -1074,9 +1288,12 @@ def _on_intake_resolved(
     writes this branch as "source model" and leaves ``model_call_id`` nullable, and those two
     cannot both hold.
 
+    A ``Clarify`` records no ``IntakeDecided``: there is no decision to record, so
+    ``ClarificationAsked`` is what the log carries and what settles the burst.
+
     Args:
         run: The step being decided.
-        actor_input: The decision, the burst it is about and the call that produced it.
+        actor_input: What intake concluded, the burst it is about and the call that produced it.
         now: The time to stamp the events at.
         config: The tunables, which carry how old a run must be to be worth steering.
         ids: Where the event and request ids come from.
@@ -1086,6 +1303,13 @@ def _on_intake_resolved(
     message_count = len(burst)
 
     if message_count == 0:
+        return
+
+    outcome = actor_input.decision
+
+    if isinstance(outcome, Clarify):
+        _ask_for_clarification(run, outcome, burst, now, config, ids)
+
         return
 
     model_call_id = actor_input.model_call_id
@@ -1103,14 +1327,14 @@ def _on_intake_resolved(
         at=now,
         causation_id=run.caused_by(),
         message_ids=_message_ids_of(burst),
-        decision=actor_input.decision,
+        decision=outcome,
         source=source,
         model_call_id=model_call_id,
     )
 
     run.add_event(decided)
 
-    _apply_decision(run, actor_input.decision, burst, now, config, ids)
+    _apply_decision(run, outcome, burst, now, config, ids)
 
 
 def _on_slot_granted(run: _Run, actor_input: SlotGranted, now: datetime, ids: IdGen) -> None:
@@ -1476,6 +1700,125 @@ def _unblock_what_is_ready(run: _Run, now: datetime, ids: IdGen) -> None:
         )
 
 
+def _an_answer_is_still_in_flight(state: ChatState, user_id: UserId, asked_at: datetime) -> bool:
+    """Report whether this member has said something since the question that intake has not read.
+
+    A member's reply waits out their debounce window before intake ever sees it, and the wakeup
+    lands on the deadline itself, so the last moment of every window is one in which the answer
+    has arrived and has not been classified. Dropping the question then tells someone who did
+    answer that nobody did.
+
+    Args:
+        state: The chat state to read.
+        user_id: The member who was asked.
+        asked_at: When the question was put to them.
+
+    Returns:
+        True when the member has an unsettled message newer than the question.
+    """
+    for one_message in state.messages.values():
+        if one_message.sender != user_id:
+            continue
+
+        message_is_newer = one_message.received_at > asked_at
+
+        if not message_is_newer:
+            continue
+
+        message_has_settled = one_message.message_id in state.settled_messages
+
+        if message_has_settled:
+            continue
+
+        answer_is_coming = True
+
+        return answer_is_coming
+
+    nothing_is_coming = False
+
+    return nothing_is_coming
+
+
+def _users_with_an_expired_question(state: ChatState, now: datetime) -> tuple[UserId, ...]:
+    """Return the senders whose clarifying question has run out, in one fixed order.
+
+    The comparison is inclusive, which is what makes the timer productive: the wakeup
+    ``next_wakeup`` offers is ``expires_at`` itself, so a tick landing exactly on it has to expire
+    the question or it would wake, change nothing and have nothing left to set a timer for. A
+    member whose answer is still in flight is left alone, because the step that classifies it
+    closes the question itself.
+
+    The ids are sorted because ``open_questions`` is a mapping and two users expiring in the same
+    step would otherwise be logged in whatever order it iterates.
+
+    Args:
+        state: The chat state to read.
+        now: The time the deadlines are measured against.
+
+    Returns:
+        The user ids whose question is at or past its expiry with nothing coming, sorted.
+    """
+    collected: list[UserId] = []
+
+    for one_user_id in state.open_questions:
+        one_question = state.open_questions[one_user_id]
+
+        window_has_closed = now >= one_question.expires_at
+
+        if not window_has_closed:
+            continue
+
+        answer_is_coming = _an_answer_is_still_in_flight(state, one_user_id, one_question.asked_at)
+
+        if answer_is_coming:
+            continue
+
+        collected.append(one_user_id)
+
+    collected.sort()
+
+    expired_user_ids = tuple(collected)
+
+    return expired_user_ids
+
+
+def _expire_old_clarifications(run: _Run, now: datetime, config: ActorConfig, ids: IdGen) -> None:
+    """Stop waiting on every clarifying question whose window has closed, and say so in the chat.
+
+    **It runs on both sides of the input**, rather than in a ``Tick`` branch of its own. Before,
+    so an expiry due in this very step cannot swallow the question the input brings; after,
+    because the input may be what settled the answer that was holding a question open, and no
+    timer is left to wake for a deadline already past. Both passes are idempotent: the event
+    removes what it reads.
+
+    Args:
+        run: The step being decided.
+        now: The time the deadlines are measured against.
+        config: The tunables, whose outbox half ``intend`` reads.
+        ids: Where the event ids come from.
+    """
+    expired_user_ids = _users_with_an_expired_question(run.state, now)
+
+    for one_user_id in expired_user_ids:
+        one_question = run.state.open_questions[one_user_id]
+
+        last_asked_message_id = one_question.message_ids[-1]
+
+        expired = ClarificationExpired(
+            event_id=ids.new_event_id(),
+            chat_id=run.state.chat_id,
+            at=now,
+            causation_id=run.caused_by(),
+            user_id=one_user_id,
+        )
+
+        run.add_event(expired)
+
+        _intend_clarification_post(
+            run, expired.event_id, last_asked_message_id, CLARIFY_EXPIRED_TEXT, now, config, ids
+        )
+
+
 def _write_down_the_posts(run: _Run, now: datetime, config: ActorConfig, ids: IdGen) -> None:
     """Ask the release policy what should go out now and write every answer down before any send.
 
@@ -1543,13 +1886,13 @@ def _set_the_timer(run: _Run, now: datetime, config: ActorConfig) -> None:
 def _run_the_tail(
     run: _Run, now: datetime, config: ActorConfig, ids: IdGen, delivery_in_flight: bool
 ) -> None:
-    """Do the four things that follow every input, in the one order they are allowed in.
+    """Do the five things that follow every input, in the one order they are allowed in.
 
-    The order is the rule. Unblocking first means a dependency that finished in this very step
-    frees its dependents before the release policy is asked what to post, so nothing is held
+    The order is the rule. Unblocking and expiring first means work this step freed or deadlines
+    it let pass are settled before the release policy is asked what to post, so nothing is held
     against a state one event out of date. Planning before delivering means the posts this step
-    decided are in ``pending_posts`` when delivery is asked for. Setting the timer last means it is
-    measured against everything this step did, so a deadline this step satisfied is not woken for.
+    decided are in ``pending_posts`` when delivery is asked for. Setting the timer last means it
+    is measured against everything this step did.
 
     Args:
         run: The step being decided.
@@ -1559,6 +1902,8 @@ def _run_the_tail(
         delivery_in_flight: Whether a delivery for this chat is running right now.
     """
     _unblock_what_is_ready(run, now, ids)
+
+    _expire_old_clarifications(run, now, config, ids)
 
     _write_down_the_posts(run, now, config, ids)
 
@@ -1582,9 +1927,10 @@ def decide(
     the given state in the order returned, because each one is folded onto a running copy as it is
     decided and an event that would not apply raises here instead.
 
-    ``Tick`` is handled by having no branch of its own. It contributes nothing but the tail, which
-    every other input runs as well, and that is exactly what a timer has to say: nothing has
-    happened, so look again at what the passage of time alone has made possible.
+    ``Tick`` is handled by having no branch of its own. It contributes nothing but the expiry
+    pass and the tail, which every other input runs as well, and that is exactly what a timer has
+    to say: nothing has happened, so look again at what the passage of time alone has made
+    possible.
 
     Args:
         state: The chat as it stands, which this function only reads.
@@ -1604,6 +1950,8 @@ def decide(
             such as a result naming a revision the chat has not reached.
     """
     run = _Run(state)
+
+    _expire_old_clarifications(run, now, config, ids)
 
     if isinstance(actor_input, Incoming):
         _on_incoming(run, actor_input, now, ids)

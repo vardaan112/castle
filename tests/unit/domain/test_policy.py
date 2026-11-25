@@ -22,14 +22,14 @@ import copy
 import json
 import pathlib
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
-from chatagent.domain.chat_state import ChatState, empty, fold
+from chatagent.domain.chat_state import ChatState, OpenQuestion, empty, fold
 from chatagent.domain.events import (
     FIRST_CHUNK_INDEX,
     MAX_ANSWER_LENGTH,
@@ -42,6 +42,7 @@ from chatagent.domain.fields import canonical_json, evolve
 from chatagent.domain.ids import (
     FIRST_REVISION,
     make_chat_id,
+    make_event_id,
     make_message_id,
     make_request_id,
     make_revision,
@@ -51,6 +52,7 @@ from chatagent.domain.policy import (
     ACK_REVISION,
     APOLOGY_WITH_REASON,
     APOLOGY_WITHOUT_REASON,
+    CLARIFY_KEY_PREFIX,
     LINE_BREAK,
     MIN_MAX_POST_CHARS,
     PARAGRAPH_BREAK,
@@ -59,8 +61,10 @@ from chatagent.domain.policy import (
     AckPlan,
     AnswerPlan,
     ApologyPlan,
+    ClarifyPlan,
     OutboxConfig,
     StatusPlan,
+    clarify_post_key,
     plan,
     post_key_for,
 )
@@ -158,6 +162,77 @@ def test_a_negative_chunk_index_is_refused() -> None:
     """A negative index would build a key that looks unsplit while claiming to be a chunk."""
     with pytest.raises(ValueError, match="cannot be negative"):
         post_key_for(A_REQUEST, 1, "full", -1)
+
+
+ASKED_EVENT_ID = make_event_id("evt_000007")
+
+EXPIRED_EVENT_ID = make_event_id("evt_000008")
+
+EVERY_POST_PART_NAME = get_args(PostPart)
+
+EVERY_POST_PART: list[PostPart] = list(EVERY_POST_PART_NAME)
+
+DRAWN_REVISIONS = st.integers(min_value=1, max_value=9)
+
+DRAWN_CHUNK_INDEXES = st.integers(min_value=0, max_value=4)
+
+
+def test_a_clarification_is_keyed_by_the_event_it_announces_and_nothing_else() -> None:
+    """One event, one post, one key: there is no request or revision in it to disagree with."""
+    built_key = clarify_post_key(ASKED_EVENT_ID)
+
+    assert built_key == f"{CLARIFY_KEY_PREFIX}{ASKED_EVENT_ID}"
+
+    assert clarify_post_key(ASKED_EVENT_ID) == built_key
+
+
+def test_two_clarification_events_never_share_a_key() -> None:
+    """The question and the notice that drops it are two posts, so they must not collapse."""
+    asked_key = clarify_post_key(ASKED_EVENT_ID)
+
+    expired_key = clarify_post_key(EXPIRED_EVENT_ID)
+
+    assert asked_key != expired_key
+
+
+@given(
+    request_id=st.sampled_from(["req-7", "clarify", "evt_000007", f"{CLARIFY_KEY_PREFIX}x"]),
+    revision=DRAWN_REVISIONS,
+    part=st.sampled_from(EVERY_POST_PART),
+    chunk_index=DRAWN_CHUNK_INDEXES,
+)
+def test_no_request_can_produce_a_key_a_clarification_could_also_produce(
+    request_id: str, revision: int, part: PostPart, chunk_index: int
+) -> None:
+    """The two key families must not meet, because the gateway drops a repeated key.
+
+    The request ids drawn include the prefix itself and an event-shaped id, so a request named
+    after a clarification is covered rather than assumed away.
+    """
+    request_key = post_key_for(request_id, revision, part, chunk_index)
+
+    assert request_key != clarify_post_key(ASKED_EVENT_ID)
+
+    assert request_key != clarify_post_key(EXPIRED_EVENT_ID)
+
+
+def test_a_clarification_key_is_not_a_request_key_taken_apart() -> None:
+    """Splitting one on a colon hands a caller an event id where a request id is expected.
+
+    This is the whole reason the key is documented as opaque: ``request_id`` is a field of
+    ``PostIntended`` and is ``None`` for a clarification, which is the typed answer.
+    """
+    built_key = clarify_post_key(ASKED_EVENT_ID)
+
+    key_segments = built_key.split(":")
+
+    leading_segment = key_segments[0]
+
+    expected_segment = CLARIFY_KEY_PREFIX.rstrip(":")
+
+    assert leading_segment != ASKED_EVENT_ID
+
+    assert leading_segment == expected_segment
 
 
 def test_the_config_defaults_are_the_policy_the_spec_names() -> None:
@@ -2255,6 +2330,10 @@ def test_plan_never_plans_anything_for_a_cancelled_request(
     plans = plan(state, now, config)
 
     for one_plan in plans:
+        assert not isinstance(one_plan, ClarifyPlan), (
+            f"plan released a clarification, which it never does: {one_plan}"
+        )
+
         planned_request = state.requests[one_plan.request_id]
 
         assert planned_request.state != RequestState.CANCELLED
@@ -2434,3 +2513,22 @@ def test_an_answer_exactly_at_the_limit_is_one_unmarked_post() -> None:
     assert len(one_character_longer) == 2
 
     assert one_character_longer[0] == "x" * (SMALLEST_LIMIT - len(" (1/2)")) + " (1/2)"
+
+
+def test_plan_never_releases_a_clarification_even_with_a_question_open() -> None:
+    """A clarification is announced by the step that decides it, never by the release policy."""
+    open_question = OpenQuestion(
+        request_id=None,
+        message_ids=(AN_ORIGIN,),
+        asked_at=BASE_TIME,
+        expires_at=BASE_TIME + timedelta(seconds=120.0),
+    )
+
+    state = evolve(empty(CHAT_ID), open_questions={"alice": open_question})
+
+    released = plan(state, BASE_TIME, OutboxConfig())
+
+    for one_plan in released:
+        assert not isinstance(one_plan, ClarifyPlan), f"plan released a clarification: {one_plan}"
+
+    assert released == ()

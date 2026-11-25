@@ -44,14 +44,17 @@ from chatagent.domain.ids import (
 from chatagent.domain.messages import OutgoingPost, Reaction
 from chatagent.domain.policy import (
     ACK_REVISION,
+    CLARIFY_EXPIRED_TEXT,
     Accept,
     AckPlan,
     AnswerPlan,
     ApologyPlan,
+    ClarifyPlan,
     Discard,
     OutboxConfig,
     PostPlan,
     StatusPlan,
+    clarify_post_key,
     classify_result,
     intend,
     post_key_for,
@@ -627,6 +630,110 @@ def test_an_apology_plan_is_intended_as_one_message_keyed_at_its_own_part() -> N
     assert apology_event.payload.text == "Sorry, I could not answer that one."
 
 
+def test_a_clarify_plan_is_intended_as_one_message_naming_no_request() -> None:
+    """A clarification is about a burst, so the event names neither request nor revision."""
+    chat_state = running_state(revision=CURRENT_REVISION, active_workers=LIVE_WORKERS)
+
+    clarify_plan = ClarifyPlan(
+        source_event_id=CAUSATION_ID,
+        reply_to=ORIGIN_MESSAGE_ID,
+        text="Which one do you mean?",
+    )
+
+    ids = CountingIds()
+
+    intended = intend([clarify_plan], chat_state, ids, BASE_TIME, CAUSATION_ID, CONFIG)
+
+    assert len(intended) == 1
+
+    clarify_event = intended[0]
+
+    assert clarify_event.part == "clarify"
+
+    assert clarify_event.request_id is None
+
+    assert clarify_event.revision is None
+
+    assert clarify_event.post_key == clarify_post_key(CAUSATION_ID)
+
+    assert isinstance(clarify_event.payload, OutgoingPost)
+
+    assert clarify_event.payload.text == "Which one do you mean?"
+
+    assert clarify_event.payload.reply_to == ORIGIN_MESSAGE_ID
+
+
+def test_a_clarify_plan_is_never_split_into_chunks() -> None:
+    """Only a full answer may be split, and the event carries the numbering that says so."""
+    chat_state = running_state(revision=CURRENT_REVISION, active_workers=LIVE_WORKERS)
+
+    clarify_plan = ClarifyPlan(
+        source_event_id=CAUSATION_ID,
+        reply_to=ORIGIN_MESSAGE_ID,
+        text=CLARIFY_EXPIRED_TEXT,
+    )
+
+    ids = CountingIds()
+
+    intended = intend([clarify_plan], chat_state, ids, BASE_TIME, CAUSATION_ID, CONFIG)
+
+    assert intended[0].chunk_index == FIRST_CHUNK_INDEX
+
+    assert intended[0].chunk_count == MIN_CHUNK_COUNT
+
+
+def test_two_clarifications_of_one_chat_are_keyed_apart() -> None:
+    """The expiry notice and the question it drops are two posts, so they are two keys."""
+    chat_state = running_state(revision=CURRENT_REVISION, active_workers=LIVE_WORKERS)
+
+    asked_plan = ClarifyPlan(
+        source_event_id=make_event_id("evt_asked"),
+        reply_to=ORIGIN_MESSAGE_ID,
+        text="Which one do you mean?",
+    )
+
+    expired_plan = ClarifyPlan(
+        source_event_id=make_event_id("evt_expired"),
+        reply_to=ORIGIN_MESSAGE_ID,
+        text=CLARIFY_EXPIRED_TEXT,
+    )
+
+    ids = CountingIds()
+
+    intended = intend([asked_plan, expired_plan], chat_state, ids, BASE_TIME, CAUSATION_ID, CONFIG)
+
+    assert intended[0].post_key != intended[1].post_key
+
+
+def test_a_clarification_applies_to_a_chat_without_moving_any_request() -> None:
+    """It answers no request, so the fold must take it without the state machine seeing one."""
+    chat_state = running_state(revision=CURRENT_REVISION, active_workers=LIVE_WORKERS)
+
+    clarify_plan = ClarifyPlan(
+        source_event_id=CAUSATION_ID,
+        reply_to=ORIGIN_MESSAGE_ID,
+        text="Which one do you mean?",
+    )
+
+    ids = CountingIds()
+
+    intended = intend([clarify_plan], chat_state, ids, BASE_TIME, CAUSATION_ID, CONFIG)
+
+    applied = chat_state.apply(intended[0])
+
+    assert applied.requests[REQUEST_ID].state == RequestState.RUNNING
+
+    assert applied.post_requests[intended[0].post_key] is None
+
+    assert intended[0].post_key in applied.pending_posts
+
+
+def test_a_clarify_plan_with_no_text_is_refused() -> None:
+    """A post with nothing in it would fail at the gateway, where it no longer names its cause."""
+    with pytest.raises(ValueError, match="at least 1 character"):
+        ClarifyPlan(source_event_id=CAUSATION_ID, reply_to=ORIGIN_MESSAGE_ID, text="")
+
+
 def test_an_answer_is_intended_as_one_event_per_chunk_in_chunk_order() -> None:
     """Every chunk of one answer is intended in the same batch, chunk zero first."""
     chat_state = running_state(revision=CURRENT_REVISION, active_workers=LIVE_WORKERS)
@@ -728,13 +835,18 @@ def test_every_intended_event_carries_the_chat_and_key_its_payload_carries() -> 
             reply_to=ORIGIN_MESSAGE_ID,
             text="Sorry",
         ),
+        ClarifyPlan(
+            source_event_id=CAUSATION_ID,
+            reply_to=ORIGIN_MESSAGE_ID,
+            text="Which one do you mean?",
+        ),
     ]
 
     ids = CountingIds()
 
     intended = intend(plans, chat_state, ids, BASE_TIME, CAUSATION_ID, CONFIG)
 
-    assert len(intended) == 5
+    assert len(intended) == 6
 
     for one_event in intended:
         assert one_event.chat_id == CHAT_ID

@@ -7,6 +7,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from chatagent.actor.decide import (
+    DEFAULT_CLARIFY_TIMEOUT_S,
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_RESTART_THRESHOLD_S,
     RETRY_BACKOFF_SECONDS,
@@ -46,6 +47,9 @@ from chatagent.domain.events import (
     FIRST_CHUNK_INDEX,
     AmendRejected,
     BurstCollected,
+    ClarificationAnswered,
+    ClarificationAsked,
+    ClarificationExpired,
     Event,
     FailureReason,
     IntakeDecided,
@@ -70,8 +74,14 @@ from chatagent.domain.ids import (
     make_worker_id,
 )
 from chatagent.domain.messages import OutgoingPost
-from chatagent.domain.policy import WAKEUP_RESOLUTION, OutboxConfig
+from chatagent.domain.policy import (
+    CLARIFY_EXPIRED_TEXT,
+    WAKEUP_RESOLUTION,
+    OutboxConfig,
+    clarify_post_key,
+)
 from chatagent.domain.requests import RequestSpec, RequestState
+from chatagent.intake.classifier import Clarify
 from chatagent.intake.rules import IntakeConfig
 from chatagent.outbox.outbox import DeliveryOutcome, PermanentFailure, RetryAfter
 from chatagent.workers.tools import ToolCallRecord
@@ -515,8 +525,8 @@ def test_a_dependency_that_is_not_earlier_is_dropped() -> None:
     folds_cleanly(state, step)
 
 
-def test_an_answer_decision_is_treated_as_a_new_question() -> None:
-    """Clarification routing arrives in part 5.4; until then the words still get answered."""
+def test_an_answer_decision_from_a_sender_who_owes_nothing_is_treated_as_a_new_question() -> None:
+    """An answer needs a question to answer, and this chat has asked none, so it is a question."""
     scenario = chat_with_messages(2, ALICE)
 
     step = run(scenario.state, resolved(scenario, decision("answer")))
@@ -3295,3 +3305,853 @@ def test_the_stale_result_strategy_really_leaves_a_stale_answer_behind(
     assert len(full_answers) == 1, "the chat did not end up answering exactly once"
 
     assert full_answers[0].revision == 2
+
+
+CLARIFY_TIMEOUT_S = 90.0
+"""The window these tests configure, deliberately not the default.
+
+Equal to ``DEFAULT_CLARIFY_TIMEOUT_S`` it would not show that the field is read at all, so an
+implementation that ignored the config and used the module constant would pass every one of them.
+"""
+
+CLARIFY_CONFIG = ActorConfig(
+    intake=IntakeConfig(),
+    outbox=OutboxConfig(ack_wait_s=ACK_WAIT_S, status_after_s=5.0),
+    max_attempts=DEFAULT_MAX_ATTEMPTS,
+    clarify_timeout_s=CLARIFY_TIMEOUT_S,
+)
+
+A_CLARIFYING_QUESTION = "Which one do you mean?"
+
+ANOTHER_CLARIFYING_QUESTION = "Which of your questions do you mean?"
+
+ANSWER_MESSAGE_ID = "msg-answer"
+
+BOBS_MESSAGE_ID = "msg-bob"
+
+MAX_SPIN_STEPS = 20
+
+EXPECTED_SPIN_STEPS = 2
+
+
+@dataclass
+class ClarifyChat:
+    """A chat part way through a clarification, and the id generator its next step must use.
+
+    The generator is held because a clarification's post key is its own event's id: ``run`` builds
+    a fresh generator per call, so two steps that each took the first id would collide on a key the
+    fold refuses. That is the harness, not the chat — one actor has one generator for its life.
+    """
+
+    state: ChatState
+
+    scenario: Scenario
+
+    ids: SeededIdGen
+
+
+def advance(chat: ClarifyChat, actor_input: ActorInput, offset_s: float = 0.0) -> Step:
+    """Decide one input against a chat, fold what it decided back in, and hand back the step."""
+    now = START + timedelta(seconds=offset_s)
+
+    step = decide(chat.state, actor_input, now, CLARIFY_CONFIG, chat.ids, NO_DELIVERY_RUNNING)
+
+    chat.state = folds_cleanly(chat.state, step)
+
+    return step
+
+
+def clarify_of(question_text: str, message_id: str) -> IntakeResolved:
+    """Return the classifier answering that it could not tell what one message meant."""
+    input_value = IntakeResolved(
+        message_ids=(make_message_id(message_id),),
+        decision=Clarify(question_text=question_text),
+        model_call_id=make_model_call_id("mc_0001_00000000"),
+    )
+
+    return input_value
+
+
+def clarify_posts(step: Step) -> list[PostIntended]:
+    """Return every clarification post the step wrote down, in order."""
+    found: list[PostIntended] = []
+
+    for one_event in step.events:
+        if isinstance(one_event, PostIntended) and one_event.part == "clarify":
+            found.append(one_event)
+
+    return found
+
+
+def asked_clarifications(step: Step) -> list[ClarificationAsked]:
+    """Return every question the step put to a member, in order."""
+    found: list[ClarificationAsked] = []
+
+    for one_event in step.events:
+        if isinstance(one_event, ClarificationAsked):
+            found.append(one_event)
+
+    return found
+
+
+def chat_with_an_open_question() -> ClarifyChat:
+    """Return a chat in which alice has been asked about her second message and not answered.
+
+    It is reached by deciding the clarification rather than by scripting the state, so the open
+    question and its post are exactly what the actor would really have written down.
+    """
+    scenario = chat_with_messages(2, ALICE)
+
+    chat = ClarifyChat(state=scenario.state, scenario=scenario, ids=SeededIdGen(SEED))
+
+    advance(chat, clarify_of(A_CLARIFYING_QUESTION, scenario.message_ids[1]))
+
+    return chat
+
+
+def test_a_clarify_resolution_asks_the_sender_and_records_no_intake_decision() -> None:
+    """There is no decision to record, so the log carries the question in its place."""
+    scenario = chat_with_messages(2, ALICE)
+
+    chat = ClarifyChat(state=scenario.state, scenario=scenario, ids=SeededIdGen(SEED))
+
+    step = advance(chat, clarify_of(A_CLARIFYING_QUESTION, scenario.message_ids[1]))
+
+    assert event_types(step) == ["ClarificationAsked", "PostIntended"]
+
+    asked = asked_clarifications(step)[0]
+
+    assert asked.user_id == ALICE
+
+    assert asked.request_id is None
+
+    assert asked.message_ids == (chat.scenario.message_ids[1],)
+
+    assert asked.question == A_CLARIFYING_QUESTION
+
+    assert asked.expires_at == START + timedelta(seconds=CLARIFY_TIMEOUT_S)
+
+
+def test_the_question_is_posted_quoting_the_message_it_is_about() -> None:
+    """A clarification with no quote reads as a non sequitur in a chat with four threads in it."""
+    scenario = chat_with_messages(2, ALICE)
+
+    chat = ClarifyChat(state=scenario.state, scenario=scenario, ids=SeededIdGen(SEED))
+
+    step = advance(chat, clarify_of(A_CLARIFYING_QUESTION, scenario.message_ids[1]))
+
+    asked = asked_clarifications(step)[0]
+
+    posted = clarify_posts(step)
+
+    assert len(posted) == 1
+
+    assert posted[0].post_key == clarify_post_key(asked.event_id)
+
+    assert posted[0].request_id is None
+
+    assert posted[0].revision is None
+
+    payload = posted[0].payload
+
+    assert isinstance(payload, OutgoingPost)
+
+    assert payload.text == A_CLARIFYING_QUESTION
+
+    assert payload.reply_to == scenario.message_ids[1]
+
+    assert posted[0].post_key in chat.state.pending_posts
+
+
+def test_asking_settles_the_messages_it_is_about() -> None:
+    """Nothing else ever would if the question ran out, and a later ack would wait for ever."""
+    chat = chat_with_an_open_question()
+
+    assert chat.scenario.message_ids[1] in chat.state.settled_messages
+
+    assert chat.scenario.message_ids[0] not in chat.state.settled_messages
+
+
+def test_a_second_question_to_a_member_who_owes_an_answer_is_refused() -> None:
+    """One open question per member.
+
+    Two bursts from one sender can be in the model at once, which is the only way this arm is
+    reached. The second is dropped: the fold raises on a second question, so a step that decided
+    one would kill the chat.
+    """
+    chat = chat_with_an_open_question()
+
+    second = IntakeResolved(
+        message_ids=(chat.scenario.message_ids[0],),
+        decision=Clarify(question_text=ANOTHER_CLARIFYING_QUESTION),
+        model_call_id=make_model_call_id("mc_0001_00000001"),
+    )
+
+    step = advance(chat, second)
+
+    assert asked_clarifications(step) == []
+
+    assert clarify_posts(step) == []
+
+    assert len(chat.state.open_questions) == 1
+
+
+def test_the_first_question_stands_rather_than_being_replaced() -> None:
+    """Refused and replaced are different behaviours, and only one of them is right.
+
+    The second question is about a different message, so a replacement would show up in the open
+    question's own ``message_ids``: equality to what was already there is what tells them apart.
+    """
+    chat = chat_with_an_open_question()
+
+    before = chat.state.open_questions[make_user_id(ALICE)]
+
+    second = IntakeResolved(
+        message_ids=(chat.scenario.message_ids[0],),
+        decision=Clarify(question_text=ANOTHER_CLARIFYING_QUESTION),
+        model_call_id=None,
+    )
+
+    advance(chat, second)
+
+    after = chat.state.open_questions[make_user_id(ALICE)]
+
+    assert after == before
+
+    assert after.message_ids == (chat.scenario.message_ids[1],)
+
+
+def two_open_questions() -> ClarifyChat:
+    """Return a chat in which bob and then alice have each been asked something.
+
+    Bob is asked first on purpose: ``open_questions`` keeps insertion order, so a chat that asked
+    alice first could not tell an expiry order that is sorted from one that is merely the order
+    the questions were asked in.
+    """
+    scenario = chat_with_messages(2, ALICE)
+
+    chat = ClarifyChat(state=scenario.state, scenario=scenario, ids=SeededIdGen(SEED))
+
+    bobs_message = make_inbound_message(
+        message_id=BOBS_MESSAGE_ID,
+        chat_id=CHAT_ID,
+        sender=BOB,
+        text="that one",
+        reply_to=None,
+        received_at=START,
+    )
+
+    advance(chat, Incoming(message=bobs_message))
+
+    advance(chat, clarify_of(A_CLARIFYING_QUESTION, BOBS_MESSAGE_ID))
+
+    advance(chat, clarify_of(A_CLARIFYING_QUESTION, scenario.message_ids[1]))
+
+    return chat
+
+
+def test_a_question_to_another_member_is_asked_while_one_is_open() -> None:
+    """The cap is one per member, not one per chat: two people can each be mid-question."""
+    chat = two_open_questions()
+
+    assert len(chat.state.open_questions) == 2
+
+    assert make_user_id(BOB) in chat.state.open_questions
+
+    assert make_user_id(ALICE) in chat.state.open_questions
+
+    asked_in_order: list[str] = []
+
+    for one_user_id in chat.state.open_questions:
+        asked_in_order.append(one_user_id)
+
+    assert asked_in_order == [BOB, ALICE], "the fixture no longer asks bob first"
+
+
+def test_a_clarify_timeout_of_zero_is_refused_at_construction() -> None:
+    """A window that is not a window would be an event the fold refuses and an actor that dies."""
+    with pytest.raises(ValueError, match="clarify_timeout_s must be at least"):
+        ActorConfig(intake=IntakeConfig(), outbox=OutboxConfig(), clarify_timeout_s=0.0)
+
+
+def test_a_clarify_timeout_under_one_microsecond_is_refused() -> None:
+    """``timedelta`` rounds it to nothing, so the window would close the instant it opened."""
+    with pytest.raises(ValueError, match="clarify_timeout_s must be at least"):
+        ActorConfig(intake=IntakeConfig(), outbox=OutboxConfig(), clarify_timeout_s=1e-7)
+
+
+def test_a_clarify_timeout_of_one_microsecond_is_accepted() -> None:
+    """The floor is inclusive, which is what distinguishes it from a stricter comparison."""
+    config = ActorConfig(
+        intake=IntakeConfig(),
+        outbox=OutboxConfig(),
+        clarify_timeout_s=WAKEUP_RESOLUTION.total_seconds(),
+    )
+
+    assert config.clarify_timeout_s == WAKEUP_RESOLUTION.total_seconds()
+
+
+def test_the_default_clarify_timeout_is_the_number_the_part_names() -> None:
+    """A default that drifts changes how long every chat waits, so it is pinned here."""
+    assert DEFAULT_CLARIFY_TIMEOUT_S == 120.0
+
+    assert CONFIG.clarify_timeout_s == DEFAULT_CLARIFY_TIMEOUT_S
+
+    assert CLARIFY_TIMEOUT_S != DEFAULT_CLARIFY_TIMEOUT_S, (
+        "the tests above would not notice an implementation that ignored the config"
+    )
+
+
+def answered_chat() -> tuple[ClarifyChat, Step]:
+    """Return the chat after alice has answered her question, and the step that read the answer."""
+    chat = chat_with_an_open_question()
+
+    answer_message = make_inbound_message(
+        message_id=ANSWER_MESSAGE_ID,
+        chat_id=CHAT_ID,
+        sender=ALICE,
+        text="the NVDA one",
+        reply_to=None,
+        received_at=START,
+    )
+
+    advance(chat, Incoming(message=answer_message))
+
+    closed = BurstClosed(
+        user_id=make_user_id(ALICE), message_ids=(make_message_id(ANSWER_MESSAGE_ID),)
+    )
+
+    step = advance(chat, closed)
+
+    return chat, step
+
+
+def test_an_answer_to_an_open_question_closes_it_and_reruns_intake_over_both() -> None:
+    """Spec part 5.4's answer path: the question closes and the whole exchange is read again."""
+    chat, step = answered_chat()
+
+    assert event_types(step) == ["BurstCollected", "IntakeDecided", "ClarificationAnswered"]
+
+    reruns = effects_of(step, RunIntakeModel)
+
+    assert len(reruns) == 1
+
+    assert reruns[0].message_ids == (
+        chat.scenario.message_ids[1],
+        make_message_id(ANSWER_MESSAGE_ID),
+    )
+
+    assert reruns[0].target_hint is None
+
+    assert chat.state.open_questions == {}
+
+    assert chat.state.request_order == ()
+
+
+def test_the_answer_event_names_the_message_that_answered() -> None:
+    """A reader of the log has to be able to see which message closed the question."""
+    _chat, step = answered_chat()
+
+    answered: list[ClarificationAnswered] = []
+
+    for one_event in step.events:
+        if isinstance(one_event, ClarificationAnswered):
+            answered.append(one_event)
+
+    assert len(answered) == 1
+
+    assert answered[0].user_id == ALICE
+
+    assert answered[0].answer_message_id == ANSWER_MESSAGE_ID
+
+
+def test_an_answer_decision_from_a_sender_who_owes_nothing_reruns_nothing() -> None:
+    """Only an open question makes a burst an answer, and this chat has asked none."""
+    scenario = chat_with_messages(2, ALICE)
+
+    step = run(scenario.state, resolved(scenario, decision("answer")), config=CLARIFY_CONFIG)
+
+    assert effects_of(step, RunIntakeModel) == []
+
+    assert "ClarificationAnswered" not in event_types(step)
+
+
+def test_a_question_at_its_expiry_is_dropped_and_the_chat_is_told() -> None:
+    """Spec part 5.4's timeout path, and the one thing that makes the wakeup productive."""
+    chat = chat_with_an_open_question()
+
+    step = advance(chat, Tick(), offset_s=CLARIFY_TIMEOUT_S)
+
+    assert event_types(step) == ["ClarificationExpired", "PostIntended"]
+
+    posted = clarify_posts(step)
+
+    assert len(posted) == 1
+
+    payload = posted[0].payload
+
+    assert isinstance(payload, OutgoingPost)
+
+    assert payload.text == CLARIFY_EXPIRED_TEXT
+
+    assert payload.reply_to == chat.scenario.message_ids[1]
+
+    assert chat.state.open_questions == {}
+
+
+def test_the_expiry_notice_is_keyed_apart_from_the_question_it_drops() -> None:
+    """Two posts need two keys, or the gateway would drop the notice as a repeat."""
+    chat = chat_with_an_open_question()
+
+    asked_keys: list[PostKey] = []
+
+    for one_key in chat.state.pending_posts:
+        asked_keys.append(one_key)
+
+    step = advance(chat, Tick(), offset_s=CLARIFY_TIMEOUT_S)
+
+    notice_key = clarify_posts(step)[0].post_key
+
+    assert notice_key not in asked_keys
+
+
+def test_the_notice_quotes_the_last_message_of_the_burst_that_was_queried() -> None:
+    """The question was a reply to the last of the burst, so the notice that drops it is too."""
+    scenario = chat_with_messages(2, ALICE)
+
+    chat = ClarifyChat(state=scenario.state, scenario=scenario, ids=SeededIdGen(SEED))
+
+    both_messages = IntakeResolved(
+        message_ids=scenario.message_ids,
+        decision=Clarify(question_text=A_CLARIFYING_QUESTION),
+        model_call_id=None,
+    )
+
+    asking = advance(chat, both_messages)
+
+    asked = asked_clarifications(asking)[0]
+
+    assert asked.message_ids == scenario.message_ids
+
+    question_payload = clarify_posts(asking)[0].payload
+
+    assert isinstance(question_payload, OutgoingPost)
+
+    assert question_payload.reply_to == scenario.message_ids[1]
+
+    step = advance(chat, Tick(), offset_s=CLARIFY_TIMEOUT_S)
+
+    notice_payload = clarify_posts(step)[0].payload
+
+    assert isinstance(notice_payload, OutgoingPost)
+
+    assert notice_payload.reply_to == scenario.message_ids[1]
+
+
+def test_a_question_just_before_its_expiry_is_left_alone() -> None:
+    """The window is half open, so the last instant inside it still belongs to the member."""
+    chat = chat_with_an_open_question()
+
+    just_inside = CLARIFY_TIMEOUT_S - WAKEUP_RESOLUTION.total_seconds()
+
+    step = advance(chat, Tick(), offset_s=just_inside)
+
+    assert event_types(step) == []
+
+    wakeups = effects_of(step, WakeAt)
+
+    assert len(wakeups) == 1
+
+    assert wakeups[0].when == START + timedelta(seconds=CLARIFY_TIMEOUT_S)
+
+
+def test_an_expired_question_is_never_dropped_twice() -> None:
+    """The expiry removes what it reads, so a later tick finds nothing left to announce."""
+    chat = chat_with_an_open_question()
+
+    advance(chat, Tick(), offset_s=CLARIFY_TIMEOUT_S)
+
+    second_step = advance(chat, Tick(), offset_s=CLARIFY_TIMEOUT_S * 2)
+
+    assert event_types(second_step) == []
+
+    assert effects_of(second_step, WakeAt) == []
+
+
+def test_two_members_questions_expire_together_in_one_fixed_order() -> None:
+    """``open_questions`` is a mapping, so without a sort the log order would vary by run."""
+    chat = two_open_questions()
+
+    step = advance(chat, Tick(), offset_s=CLARIFY_TIMEOUT_S * 2)
+
+    expired_users: list[str] = []
+
+    for one_event in step.events:
+        if isinstance(one_event, ClarificationExpired):
+            expired_users.append(one_event.user_id)
+
+    assert expired_users == [ALICE, BOB]
+
+    notices = clarify_posts(step)
+
+    assert len(notices) == 2
+
+    assert notices[0].post_key != notices[1].post_key
+
+    assert chat.state.open_questions == {}
+
+
+def test_waking_for_a_clarification_terminates_rather_than_spinning() -> None:
+    """Waking at exactly the instant the last step asked for has to terminate.
+
+    Three things together: the loop stops, every wakeup is strictly after the step that set it,
+    and the step that stops the loop is the one that announced the expiry.
+    """
+    chat = chat_with_an_open_question()
+
+    now = START
+
+    steps_taken = 0
+
+    expiries_announced = 0
+
+    while steps_taken < MAX_SPIN_STEPS:
+        offset_s = (now - START).total_seconds()
+
+        step = advance(chat, Tick(), offset_s=offset_s)
+
+        steps_taken = steps_taken + 1
+
+        for one_event in step.events:
+            if isinstance(one_event, ClarificationExpired):
+                expiries_announced = expiries_announced + 1
+
+        wakeups = effects_of(step, WakeAt)
+
+        if len(wakeups) == 0:
+            break
+
+        assert wakeups[0].when > now, (
+            f"step {steps_taken} asked to wake at {wakeups[0].when}, not after {now}"
+        )
+
+        now = wakeups[0].when
+
+    assert expiries_announced == 1
+
+    assert steps_taken == EXPECTED_SPIN_STEPS, (
+        f"the chat took {steps_taken} steps to run one question out"
+    )
+
+
+ANSWER_INSIDE_THE_WINDOW_S = CLARIFY_TIMEOUT_S - 0.1
+
+BURST_CLOSES_AT_S = CLARIFY_TIMEOUT_S + 0.5
+
+STOP_MESSAGE_ID = "msg-stop"
+
+QUESTION_PLATFORM_MESSAGE_ID = "plat-question"
+
+UNKNOWN_MESSAGE_ID = "msg-nope"
+
+
+def test_a_clarify_naming_no_known_message_asks_nothing() -> None:
+    """The empty-burst guard covers this arm too, which would raise rather than return.
+
+    ``_ask_for_clarification`` reads the burst's last message twice, so a burst the chat holds
+    none of would be an ``IndexError`` the actor does not catch.
+    """
+    scenario = chat_with_messages(1, ALICE)
+
+    unknown = IntakeResolved(
+        message_ids=(make_message_id(UNKNOWN_MESSAGE_ID),),
+        decision=Clarify(question_text=A_CLARIFYING_QUESTION),
+        model_call_id=None,
+    )
+
+    step = run(scenario.state, unknown, config=CLARIFY_CONFIG)
+
+    assert event_types(step) == []
+
+    assert effect_types(step) == []
+
+
+def test_an_answer_still_inside_its_burst_window_is_not_dropped_by_the_expiry() -> None:
+    """A member who answered before the deadline must not be told the question was dropped.
+
+    The debounce holds her answer for her window, and the wakeup lands on the deadline itself, so
+    the tick falls between her message arriving and intake ever seeing it.
+    """
+    chat = chat_with_an_open_question()
+
+    answer_message = make_inbound_message(
+        message_id=ANSWER_MESSAGE_ID,
+        chat_id=CHAT_ID,
+        sender=ALICE,
+        text="the NVDA one",
+        reply_to=None,
+        received_at=START + timedelta(seconds=ANSWER_INSIDE_THE_WINDOW_S),
+    )
+
+    advance(chat, Incoming(message=answer_message), offset_s=ANSWER_INSIDE_THE_WINDOW_S)
+
+    expiring = advance(chat, Tick(), offset_s=CLARIFY_TIMEOUT_S)
+
+    assert event_types(expiring) == [], "the question was dropped while the answer was in flight"
+
+    closed = BurstClosed(
+        user_id=make_user_id(ALICE), message_ids=(make_message_id(ANSWER_MESSAGE_ID),)
+    )
+
+    step = advance(chat, closed, offset_s=BURST_CLOSES_AT_S)
+
+    assert "ClarificationAnswered" in event_types(step)
+
+    assert len(effects_of(step, RunIntakeModel)) == 1
+
+
+def test_a_question_expires_once_the_message_that_held_it_has_settled() -> None:
+    """The hold is on an answer intake has not read, not on the member having ever spoken.
+
+    The tail's pass is what expires it in the same step the message settles: the head's pass ran
+    before the decision that settled it, and no timer is left for a deadline already past.
+    """
+    chat = chat_with_an_open_question()
+
+    stop_message = make_inbound_message(
+        message_id=STOP_MESSAGE_ID,
+        chat_id=CHAT_ID,
+        sender=ALICE,
+        text="lunch at one?",
+        reply_to=None,
+        received_at=START + timedelta(seconds=5.0),
+    )
+
+    advance(chat, Incoming(message=stop_message), offset_s=5.0)
+
+    held = advance(chat, Tick(), offset_s=CLARIFY_TIMEOUT_S)
+
+    assert event_types(held) == []
+
+    settling = IntakeResolved(
+        message_ids=(make_message_id(STOP_MESSAGE_ID),),
+        decision=decision("chatter", question=""),
+        model_call_id=None,
+    )
+
+    step = advance(chat, settling, offset_s=CLARIFY_TIMEOUT_S)
+
+    assert event_types(step) == [
+        "IntakeDecided",
+        "ChatterIgnored",
+        "ClarificationExpired",
+        "PostIntended",
+    ]
+
+    assert chat.state.open_questions == {}
+
+
+def test_another_members_unsettled_message_does_not_hold_the_question_open() -> None:
+    """The hold is per member: bob saying something is not alice answering."""
+    chat = chat_with_an_open_question()
+
+    bobs_message = make_inbound_message(
+        message_id=BOBS_MESSAGE_ID,
+        chat_id=CHAT_ID,
+        sender=BOB,
+        text="unrelated",
+        reply_to=None,
+        received_at=START + timedelta(seconds=5.0),
+    )
+
+    advance(chat, Incoming(message=bobs_message), offset_s=5.0)
+
+    step = advance(chat, Tick(), offset_s=CLARIFY_TIMEOUT_S)
+
+    assert "ClarificationExpired" in event_types(step)
+
+
+def test_a_message_older_than_the_question_does_not_hold_it_open() -> None:
+    """``msg-0`` arrived before the question and was never settled, which is not an answer."""
+    chat = chat_with_an_open_question()
+
+    assert chat.scenario.message_ids[0] not in chat.state.settled_messages
+
+    step = advance(chat, Tick(), offset_s=CLARIFY_TIMEOUT_S)
+
+    assert "ClarificationExpired" in event_types(step)
+
+
+def test_an_expiry_due_in_the_same_step_does_not_swallow_an_arriving_question() -> None:
+    """The expiry pass runs before the input, so the second question is asked rather than lost.
+
+    Two bursts from one sender can be in the classifier at once, and the second can come back
+    after the first question's window has closed.
+    """
+    chat = chat_with_an_open_question()
+
+    second_message = make_inbound_message(
+        message_id=ANSWER_MESSAGE_ID,
+        chat_id=CHAT_ID,
+        sender=ALICE,
+        text="the other one",
+        reply_to=None,
+        received_at=START,
+    )
+
+    advance(chat, Incoming(message=second_message))
+
+    settling = IntakeResolved(
+        message_ids=(make_message_id(ANSWER_MESSAGE_ID),),
+        decision=Clarify(question_text=ANOTHER_CLARIFYING_QUESTION),
+        model_call_id=None,
+    )
+
+    step = advance(chat, settling, offset_s=CLARIFY_TIMEOUT_S)
+
+    assert event_types(step) == [
+        "ClarificationExpired",
+        "PostIntended",
+        "ClarificationAsked",
+        "PostIntended",
+    ]
+
+    standing = chat.state.open_questions[make_user_id(ALICE)]
+
+    assert standing.message_ids == (make_message_id(ANSWER_MESSAGE_ID),)
+
+
+def chat_whose_question_was_posted() -> ClarifyChat:
+    """Return the chat of ``chat_with_an_open_question`` after the platform took its post."""
+    chat = chat_with_an_open_question()
+
+    pending = chat.state.pending_in_order
+
+    assert len(pending) == 1
+
+    confirmed = make_post_confirmed(
+        event_id="cfm-clarify",
+        chat_id=CHAT_ID,
+        at=START,
+        causation_id=pending[0].event_id,
+        post_key=pending[0].post_key,
+        platform_message_id=QUESTION_PLATFORM_MESSAGE_ID,
+    )
+
+    outcome = DeliveryOutcome(confirmations=(confirmed,), halted_by=None)
+
+    advance(chat, DeliveryFinished(outcome=outcome))
+
+    return chat
+
+
+def test_an_answer_that_replies_to_the_question_post_still_closes_the_question() -> None:
+    """Replying to the bot is how a chat answers, and rule 1 must not read it as an amendment.
+
+    It works because the question's post names no request, so the reply resolves to nothing and
+    falls through to rule 3.
+    """
+    chat = chat_whose_question_was_posted()
+
+    question_key = chat.state.bot_messages[make_message_id(QUESTION_PLATFORM_MESSAGE_ID)]
+
+    assert chat.state.post_requests[question_key] is None
+
+    answer_message = make_inbound_message(
+        message_id=ANSWER_MESSAGE_ID,
+        chat_id=CHAT_ID,
+        sender=ALICE,
+        text="the NVDA one",
+        reply_to=QUESTION_PLATFORM_MESSAGE_ID,
+        received_at=START,
+    )
+
+    advance(chat, Incoming(message=answer_message))
+
+    closed = BurstClosed(
+        user_id=make_user_id(ALICE), message_ids=(make_message_id(ANSWER_MESSAGE_ID),)
+    )
+
+    step = advance(chat, closed)
+
+    assert "ClarificationAnswered" in event_types(step)
+
+    reruns = effects_of(step, RunIntakeModel)
+
+    assert len(reruns) == 1
+
+    assert reruns[0].message_ids == (
+        chat.scenario.message_ids[1],
+        make_message_id(ANSWER_MESSAGE_ID),
+    )
+
+    assert chat.state.open_questions == {}
+
+
+def test_a_rerun_names_a_message_once_even_when_the_answer_burst_repeats_it() -> None:
+    """``BurstCollected`` refuses a repeated id, so the two id lists are merged rather than joined.
+
+    A window that re-collected the message the question was about would otherwise produce a burst
+    naming it twice, which is an append the fold would refuse.
+    """
+    chat = chat_with_an_open_question()
+
+    answer_message = make_inbound_message(
+        message_id=ANSWER_MESSAGE_ID,
+        chat_id=CHAT_ID,
+        sender=ALICE,
+        text="the NVDA one",
+        reply_to=None,
+        received_at=START,
+    )
+
+    advance(chat, Incoming(message=answer_message))
+
+    queried_id = chat.scenario.message_ids[1]
+
+    closed = BurstClosed(
+        user_id=make_user_id(ALICE),
+        message_ids=(queried_id, make_message_id(ANSWER_MESSAGE_ID)),
+    )
+
+    step = advance(chat, closed)
+
+    reruns = effects_of(step, RunIntakeModel)
+
+    assert len(reruns) == 1
+
+    assert reruns[0].message_ids == (queried_id, make_message_id(ANSWER_MESSAGE_ID))
+
+
+def test_a_stop_phrase_from_a_member_who_owes_an_answer_leaves_the_question_open() -> None:
+    """Rule 2 cancels rather than answers, so the question is still outstanding afterwards.
+
+    The notice therefore reaches her a whole window after she said she was done, which is the
+    cost of rule 2 running before rule 3; ``KNOWN_LIMITS.md`` carries the row.
+    """
+    chat = chat_with_an_open_question()
+
+    stop_message = make_inbound_message(
+        message_id=STOP_MESSAGE_ID,
+        chat_id=CHAT_ID,
+        sender=ALICE,
+        text="nvm",
+        reply_to=None,
+        received_at=START + timedelta(seconds=5.0),
+    )
+
+    advance(chat, Incoming(message=stop_message), offset_s=5.0)
+
+    closed = BurstClosed(
+        user_id=make_user_id(ALICE), message_ids=(make_message_id(STOP_MESSAGE_ID),)
+    )
+
+    stopping = advance(chat, closed, offset_s=5.6)
+
+    assert "ClarificationAnswered" not in event_types(stopping)
+
+    assert make_user_id(ALICE) in chat.state.open_questions
+
+    step = advance(chat, Tick(), offset_s=CLARIFY_TIMEOUT_S)
+
+    assert event_types(step) == ["ClarificationExpired", "PostIntended"]

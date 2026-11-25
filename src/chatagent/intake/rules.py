@@ -16,6 +16,7 @@ from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import CostClass, Ticker, is_terminal
 
 __all__ = [
+    "BARE_REFERENCE_PHRASES",
     "DEFAULT_BOT_HANDLE",
     "DEFAULT_BURST_WINDOW_MS",
     "DEFAULT_MAX_BURST_MESSAGES",
@@ -29,6 +30,7 @@ __all__ = [
     "RuleOutcome",
     "apply_rules",
     "normalised_text",
+    "text_is_a_bare_reference",
     "text_is_a_stop_phrase",
 ]
 
@@ -45,6 +47,20 @@ DEFAULT_STOP_PHRASES = (
     "cancel that",
     "forget it",
 )
+
+BARE_REFERENCE_PHRASES: tuple[str, ...] = (
+    "that one",
+    "it",
+    "this",
+    "that",
+    "the other one",
+)
+"""The texts that point at something without naming it, which a clarification is the answer to.
+
+Compared against the whole normalised text, never searched for inside it, for the same reason
+``DEFAULT_STOP_PHRASES`` is: "what's the price of it and NVDA?" is a question, not a reference,
+and a substring test would hijack it.
+"""
 
 DEFAULT_BURST_WINDOW_MS = 600
 
@@ -204,6 +220,32 @@ def text_is_a_stop_phrase(raw: str, config: IntakeConfig) -> bool:
     normalised = normalised_text(raw)
 
     for one_phrase in config.stop_phrases:
+        if normalised == one_phrase:
+            phrase_matched = True
+
+            return phrase_matched
+
+    nothing_matched = False
+
+    return nothing_matched
+
+
+def text_is_a_bare_reference(raw: str) -> bool:
+    """Report whether the whole of one text is a reference that names nothing.
+
+    Equality against the normalised text is the whole safety argument, exactly as it is for a stop
+    phrase: a pronoun inside a longer sentence leaves normalised text longer than any phrase, so
+    "what's the price of it and NVDA?" matches nothing and is answered rather than queried.
+
+    Args:
+        raw: The text to judge, which for a burst is all of its messages joined.
+
+    Returns:
+        True when the normalised text equals one of the bare reference phrases.
+    """
+    normalised = normalised_text(raw)
+
+    for one_phrase in BARE_REFERENCE_PHRASES:
         if normalised == one_phrase:
             phrase_matched = True
 

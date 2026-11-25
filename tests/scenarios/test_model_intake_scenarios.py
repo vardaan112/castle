@@ -1,4 +1,4 @@
-"""The four scenarios of part 5.2: one chat whose intake really builds and parses a model call.
+"""The six scenarios of parts 5.2 and 5.4: one chat whose intake really builds and parses a call.
 
 Each one is a scripted timeline, a scripted classifier answer, a golden transcript, the invariants
 held over the log, and the handful of assertions its name promises. The golden is the part a person
@@ -11,7 +11,19 @@ schema, the parser and the validation in the path are part 5.1's own.
 
 import pytest
 
-from chatagent.domain.events import ChatterIgnored, IntakeDecided, RequestAmended, RequestCreated
+from chatagent.domain.decisions import IntakeDecision
+from chatagent.domain.events import (
+    ChatterIgnored,
+    ClarificationAnswered,
+    ClarificationAsked,
+    ClarificationExpired,
+    IntakeDecided,
+    PostIntended,
+    RequestAmended,
+    RequestCreated,
+)
+from chatagent.domain.messages import OutgoingPost
+from chatagent.domain.policy import CLARIFY_EXPIRED_TEXT, clarify_post_key
 from chatagent.domain.requests import RequestState
 from tests.scenarios.model_intake import (
     ModelScenario,
@@ -20,6 +32,7 @@ from tests.scenarios.model_intake import (
     check_model_golden,
     run_model_scenario,
 )
+from tests.scenarios.runner import MAX_DRAIN_ROUNDS
 from tests.scenarios.scenario import At
 
 NVDA_PRICE = "what's the price of NVDA?"
@@ -33,6 +46,24 @@ LUNCH = "lunch at one?"
 NEVER_MIND = "actually never mind that one"
 
 DEEP_NVDA = "do a deep dive on NVDA margins"
+
+QQQ_TODAY = "how did QQQ do today"
+
+BARE_REFERENCE = "that one"
+
+NAMED_THE_ONE = "margins for the QQQ one"
+
+CLARIFIED_QUESTION = "deep dive on QQQ margins"
+
+CLARIFY_TIMEOUT_S = 120.0
+
+EXPECTED_TIMEOUT_DRAIN_ROUNDS = 120
+"""How many one-second drain rounds the timed-out chat needs: the window, and no more.
+
+The round that reaches the expiry is the round that leaves the clock with nothing scheduled, so
+there is no further round to notice it. A chat that reset the same timer would spend every one of
+``MAX_DRAIN_ROUNDS`` instead.
+"""
 
 FIRST_LIVE = 0
 
@@ -163,11 +194,86 @@ What it does not show: the ledger telling a fallback apart from a low-confidence
 chose, which it cannot; ``KNOWN_LIMITS.md`` carries that row.
 """
 
+CLARIFY_THEN_ANSWER = ModelScenario(
+    name="clarify_then_answer",
+    steps=(
+        At(t_seconds=0.0, user="alice", text=QQQ_TODAY, label="q1"),
+        At(t_seconds=5.0, user="alice", text=BARE_REFERENCE, label="pointing"),
+        At(t_seconds=10.0, user="alice", text=NAMED_THE_ONE, label="answer"),
+    ),
+    answers=(
+        ScriptedAnswer(
+            when_text_holds=NAMED_THE_ONE,
+            kind="new",
+            target=None,
+            standalone_question=CLARIFIED_QUESTION,
+            tickers=("QQQ",),
+            depends_on=(),
+            cost_class="medium",
+            confidence="high",
+        ),
+        ScriptedAnswer(
+            when_text_holds=BARE_REFERENCE,
+            kind="new",
+            target=None,
+            standalone_question=BARE_REFERENCE,
+            tickers=(),
+            depends_on=(),
+            cost_class="quick",
+            confidence="high",
+        ),
+        ScriptedAnswer(
+            when_text_holds=QQQ_TODAY,
+            kind="new",
+            target=None,
+            standalone_question=QQQ_TODAY,
+            tickers=("QQQ",),
+            depends_on=(),
+            cost_class="quick",
+            confidence="high",
+        ),
+    ),
+)
+"""Alice says only "that one", is asked which, and answers.
+
+What it shows: validation turns the bare reference into a question rather than a request, the
+answer closes the question and intake runs again over both messages, and the request that comes
+out of that quotes the message she pointed with rather than the one she clarified it with.
+What it does not show: the ambiguity arm, which needs two live requests of one sender's; the unit
+tests cover it. The model is scripted to call the bare reference a confident ``new``, so what
+asks the question is validation and nothing else.
+"""
+
+CLARIFY_TIMEOUT = ModelScenario(
+    name="clarify_timeout",
+    steps=(At(t_seconds=0.0, user="alice", text=BARE_REFERENCE, label="pointing"),),
+    answers=(
+        ScriptedAnswer(
+            when_text_holds=BARE_REFERENCE,
+            kind="new",
+            target=None,
+            standalone_question=BARE_REFERENCE,
+            tickers=(),
+            depends_on=(),
+            cost_class="quick",
+            confidence="high",
+        ),
+    ),
+)
+"""Alice says only "that one" and never comes back.
+
+What it shows: the question runs out at its own expiry, the chat is told once, and the chat then
+goes quiet — which is what makes the wakeup the actor set productive rather than a treadmill.
+What it does not show: anything about the answer path, which the scenario above is for.
+"""
+
 EVERY_SCENARIO = (
     AMEND_BY_REPLY_MODEL,
     CHATTER_MODEL,
     LOW_CONFIDENCE_CANCEL_BECOMES_NEW,
     MODEL_FALLBACK_BECOMES_NEW,
+    CLARIFY_THEN_ANSWER,
+    CLARIFY_TIMEOUT,
 )
 
 
@@ -252,18 +358,25 @@ async def test_every_decision_in_these_scenarios_came_from_the_model() -> None:
     """The point of this suite is that the classify call is really in the path.
 
     A decision the model answered is recorded with its call id, which is what makes
-    ``IntakeDecided.source`` say ``model``; a fallback has no answer and so records neither.
+    ``IntakeDecided.source`` say ``model``; a fallback has no answer and so records neither, and a
+    clarification records no decision at all, which ``KNOWN_LIMITS.md`` carries a row for.
     """
     for one_scenario in EVERY_SCENARIO:
         run = await run_model_scenario(one_scenario)
 
         decisions = decisions_of(run)
 
-        assert len(decisions) > 0, f"{one_scenario.name} recorded no intake decision"
+        clarified_count = len(run.intake.clarifications)
+
+        settled_count = len(decisions) + clarified_count
+
+        assert settled_count > 0, f"{one_scenario.name} settled no burst at all"
 
         assert len(run.classifier.calls) > 0, f"{one_scenario.name} made no classify call"
 
-        answered_count = len(run.intake.resolutions) - len(run.intake.fallbacks)
+        answered_count = (
+            len(run.intake.resolutions) - len(run.intake.fallbacks) - len(run.intake.clarifications)
+        )
 
         model_sourced: list[IntakeDecided] = []
 
@@ -347,14 +460,153 @@ async def test_a_fallback_reaches_the_chat_and_is_recorded() -> None:
 
     assert fallbacks[0].model_call_id is None
 
-    assert fallbacks[0].decision.kind == "new"
+    fallen_back = fallbacks[0].decision
 
-    assert fallbacks[0].decision.confidence == "low"
+    assert isinstance(fallen_back, IntakeDecision), "a fallback is never a clarification"
 
-    assert fallbacks[0].decision.standalone_question == NVDA_PRICE
+    assert fallen_back.kind == "new"
+
+    assert fallen_back.confidence == "low"
+
+    assert fallen_back.standalone_question == NVDA_PRICE
 
     created = events_of_type(run, RequestCreated)
 
     assert len(created) == 1
 
     assert created[0].request.spec.question == NVDA_PRICE
+
+
+def clarify_posts_of(run: ModelScenarioRun) -> tuple[PostIntended, ...]:
+    """Return every clarification post one run wrote down, in log order."""
+    collected: list[PostIntended] = []
+
+    for one_event in run.events:
+        if isinstance(one_event, PostIntended) and one_event.part == "clarify":
+            collected.append(one_event)
+
+    clarifications = tuple(collected)
+
+    return clarifications
+
+
+async def test_clarify_then_answer_asks_once_and_answers_the_clarified_question() -> None:
+    """A bare reference is queried, the answer closes it, and one request comes out of both."""
+    run = await play(CLARIFY_THEN_ANSWER)
+
+    asked = events_of_type(run, ClarificationAsked)
+
+    assert len(asked) == 1
+
+    assert asked[0].user_id == "alice"
+
+    assert asked[0].request_id is None
+
+    pointing_id = run.labels["pointing"]
+
+    assert asked[0].message_ids == (pointing_id,)
+
+    answered = events_of_type(run, ClarificationAnswered)
+
+    assert len(answered) == 1
+
+    assert answered[0].answer_message_id == run.labels["answer"]
+
+    assert events_of_type(run, ClarificationExpired) == ()
+
+    assert run.state.open_questions == {}
+
+
+async def test_the_clarified_request_quotes_the_message_that_was_queried() -> None:
+    """Intake reran over the question and the answer, and the question came first."""
+    run = await play(CLARIFY_THEN_ANSWER)
+
+    created = events_of_type(run, RequestCreated)
+
+    assert len(created) == 2
+
+    clarified = created[1].request
+
+    assert clarified.spec.question == CLARIFIED_QUESTION
+
+    assert clarified.origin_message_id == run.labels["pointing"]
+
+    assert run.state.requests[clarified.request_id].state == RequestState.POSTED
+
+
+async def test_the_question_post_is_keyed_by_the_event_that_asked_it() -> None:
+    """The key is opaque and comes from the clarification event, not from any request."""
+    run = await play(CLARIFY_THEN_ANSWER)
+
+    asked = events_of_type(run, ClarificationAsked)
+
+    posts = clarify_posts_of(run)
+
+    assert len(posts) == 1
+
+    assert posts[0].post_key == clarify_post_key(asked[0].event_id)
+
+    assert posts[0].request_id is None
+
+    assert posts[0].revision is None
+
+
+async def test_clarify_timeout_drops_the_question_and_says_so_once() -> None:
+    """Nobody answered, so the question runs out at its own expiry and the chat is told."""
+    run = await play(CLARIFY_TIMEOUT)
+
+    asked = events_of_type(run, ClarificationAsked)
+
+    assert len(asked) == 1
+
+    expired = events_of_type(run, ClarificationExpired)
+
+    assert len(expired) == 1
+
+    assert expired[0].user_id == "alice"
+
+    elapsed = expired[0].at - asked[0].at
+
+    assert elapsed.total_seconds() == CLARIFY_TIMEOUT_S
+
+    assert events_of_type(run, ClarificationAnswered) == ()
+
+    assert run.state.open_questions == {}
+
+    assert run.state.request_order == ()
+
+
+async def test_the_timeout_notice_quotes_the_message_and_is_keyed_apart() -> None:
+    """Two posts, two keys: the notice must not be dropped as a repeat of the question."""
+    run = await play(CLARIFY_TIMEOUT)
+
+    posts = clarify_posts_of(run)
+
+    assert len(posts) == 2
+
+    notice = posts[1]
+
+    payload = notice.payload
+
+    assert isinstance(payload, OutgoingPost)
+
+    assert payload.text == CLARIFY_EXPIRED_TEXT
+
+    assert payload.reply_to == run.labels["pointing"]
+
+    assert notice.post_key != posts[0].post_key
+
+
+async def test_the_timed_out_chat_stops_asking_to_be_woken() -> None:
+    """The expiry is what makes the wakeup productive, so the chat goes quiet rather than spinning.
+
+    ``run_model_scenario`` drains until the clock has nothing scheduled, so a chat that kept
+    setting the same timer would spend every round up to ``MAX_DRAIN_ROUNDS``.
+    """
+    run = await play(CLARIFY_TIMEOUT)
+
+    assert run.clock.pending_count() == 0
+
+    assert run.drain_rounds < MAX_DRAIN_ROUNDS
+
+    assert run.drain_rounds == EXPECTED_TIMEOUT_DRAIN_ROUNDS
