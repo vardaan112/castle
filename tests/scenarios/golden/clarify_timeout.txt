@@ -1,0 +1,13 @@
+scenario: clarify_timeout
+
+-- chat --
+[09:00:00] msg_000001 alice: that one
+[09:00:00] msg_000002 bot [clarify:evt_0001_00000002] (reply to msg_000001 "that one"): Which one do you mean?
+[09:02:00] msg_000003 bot [clarify:evt_0001_00000005] (reply to msg_000001 "that one"): Dropping this one. Ask again any time.
+
+-- requests --
+
+
+-- log --
+[09:00:00] ClarificationAsked alice expires_at=+120s "Which one do you mean?"
+[09:02:00] ClarificationExpired alice
