@@ -4,7 +4,7 @@ import os
 import pathlib
 
 import pytest
-from hypothesis import settings
+from hypothesis import HealthCheck, settings
 
 DEFAULT_PROFILE_NAME = "default"
 
@@ -18,9 +18,33 @@ DEEP_MAX_EXAMPLES = 2000
 
 SLOW_GATE_MAX_EXAMPLES = 40
 
-settings.register_profile(DEFAULT_PROFILE_NAME, derandomize=True, max_examples=DEFAULT_MAX_EXAMPLES)
+LOAD_TOLERANT_HEALTH_CHECKS = [HealthCheck.too_slow]
+"""Health checks silenced because they measure the machine rather than the code.
 
-settings.register_profile(DEEP_PROFILE_NAME, derandomize=False, max_examples=DEEP_MAX_EXAMPLES)
+``make check`` runs pytest under ``-n auto``, which saturates every core by design, so Hypothesis'
+``too_slow`` check — "input generation is slow", judged in wall-clock seconds — starts failing the
+slowest history property purely because eleven workers are competing for CPU. It fires on a loaded
+laptop and not on an idle one, which makes it a flake rather than a finding. Nothing about the
+property's own assertions is relaxed: only Hypothesis' advisory about how long generation took.
+
+This is deliberately set on the profiles rather than on one test, because any property that
+generates a whole chat history can reach it, and a per-test ``@settings`` would be one more place
+for a future budget to be hardcoded.
+"""
+
+settings.register_profile(
+    DEFAULT_PROFILE_NAME,
+    derandomize=True,
+    max_examples=DEFAULT_MAX_EXAMPLES,
+    suppress_health_check=LOAD_TOLERANT_HEALTH_CHECKS,
+)
+
+settings.register_profile(
+    DEEP_PROFILE_NAME,
+    derandomize=False,
+    max_examples=DEEP_MAX_EXAMPLES,
+    suppress_health_check=LOAD_TOLERANT_HEALTH_CHECKS,
+)
 
 REQUESTED_PROFILE_NAME = os.environ.get(PROFILE_ENVIRONMENT_VARIABLE, DEFAULT_PROFILE_NAME)
 

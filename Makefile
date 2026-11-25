@@ -18,7 +18,7 @@ imports:
 	uv run lint-imports
 
 test:
-	uv run pytest
+	uv run pytest -n auto
 
 coverage:
 	uv run coverage report --include='*/chatagent/domain/*' --fail-under=100
