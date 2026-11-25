@@ -1826,10 +1826,11 @@ QUEUEING_COST_CLASSES = ("quick", "deep")
 def draw_queueing_case(draw: st.DrawFn) -> tuple[ChatState, ActorInput, float]:
     """Draw a state and an input that between them really do put a request into QUEUED.
 
-    The broad strategy almost never does. Measured over its own 40-example budget, every example
-    left the queue exactly as it found it, so the property that reads the move compared two empty
-    sets and could not fail. This strategy draws only the three routes into QUEUED that this part
-    can take, which is what gives that property something to judge.
+    The broad strategy almost never does: every example it drew left the queue exactly as it found
+    it, so the property reading that move compared two empty sets and could not fail. This draws
+    the four routes into QUEUED this part can take — a request created, an amendment restarting
+    one, a retry after a failure, and a dependency finishing — which is what gives the property
+    something to judge.
     """
     route = draw(st.sampled_from(["created", "restarted", "retried", "unblocked"]))
 

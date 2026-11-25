@@ -1092,10 +1092,11 @@ async def test_a_burst_closed_twice_while_it_is_classified_runs_one_classifier()
 async def test_an_amendment_releases_the_old_slot_before_asking_for_the_new_one() -> None:
     """The effects of one step run in the order the step returned them, not in any other.
 
-    An amendment to running work emits a cancellation and then a slot request. Run the other way
-    round, the chat asks for a slot while still holding the one it is about to give back, so a
-    chat at its cap would deadlock against itself. Nothing else in the suite notices the order:
-    reversing the effect loop leaves every other test green.
+    The spec's step is "run the effects in order" and nothing else in the suite notices: reversing
+    the loop leaves every other test green. With either shipped slot manager the consequence of
+    reversing is benign, because a request made while a chat is at its cap stays queued and is
+    granted on the release, so this pins the ordering as the discipline it is and as insurance
+    against a manager that is less forgiving.
     """
     parts = build_parts()
 
