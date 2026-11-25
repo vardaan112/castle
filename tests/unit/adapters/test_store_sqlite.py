@@ -32,6 +32,7 @@ from chatagent.domain.fields import canonical_json
 from chatagent.domain.ids import ChatId, make_chat_id
 from chatagent.ports.event_store import (
     ConcurrencyError,
+    CorruptEventError,
     DuplicateEventError,
     EventStore,
     EventStoreError,
@@ -1595,3 +1596,47 @@ async def test_closing_the_store_twice_is_allowed(tmp_path: pathlib.Path) -> Non
         after_reopen = await reopened.read(CHAT_ID)
 
     assert stored_event_ids(after_reopen) == ["a-0"]
+
+
+async def test_a_row_this_adapter_cannot_decode_is_an_event_store_error(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A row the store did not write must still refuse inside the port's error hierarchy.
+
+    A durable store can be handed back bytes it did not write — a file edited by hand, a partial
+    write from an older schema, a row another process inserted. The port promises that every
+    refusal is an ``EventStoreError``, and before this the read let ``pydantic``'s own
+    ``ValidationError`` out raw: measured, ``isinstance(error, EventStoreError)`` was False. That
+    makes crash recovery, written as ``except EventStoreError``, the one caller that crashes on the
+    one failure it exists to survive.
+    """
+    database_path = database_file(tmp_path)
+
+    async with open_store_on(database_path):
+        pass
+
+    raw_connection = sqlite3.connect(database_path)
+
+    raw_connection.execute(
+        "INSERT INTO events (chat_id, version, event_id, type, at, payload_json) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        ("chat-corrupt", 1, "ev-1", "MessageReceived", "2026-01-01T00:00:00.000000Z", "{}"),
+    )
+
+    raw_connection.commit()
+
+    raw_connection.close()
+
+    async with open_store_on(database_path) as store:
+        with pytest.raises(CorruptEventError) as raised:
+            await store.read(make_chat_id("chat-corrupt"))
+
+    error = raised.value
+
+    assert isinstance(error, EventStoreError)
+
+    assert error.chat_id == "chat-corrupt"
+
+    assert error.version == 1
+
+    assert "could not be decoded" in str(error)

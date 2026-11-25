@@ -72,7 +72,7 @@ class IdGen(Protocol):
         """Return a fresh event id, prefixed ``evt_``.
 
         Returns:
-            An id no generator in this process has returned before, which sorts as a string after
+            An id **this generator** has not returned before, which sorts as a string after
             every event id this generator has already returned.
         """
         ...
@@ -81,7 +81,7 @@ class IdGen(Protocol):
         """Return a fresh request id, prefixed ``req_``.
 
         Returns:
-            An id no generator in this process has returned before, which sorts as a string after
+            An id **this generator** has not returned before, which sorts as a string after
             every request id this generator has already returned.
         """
         ...
@@ -93,7 +93,7 @@ class IdGen(Protocol):
         this module's docstring is unsound the moment one is.
 
         Returns:
-            An id no generator in this process has returned before, which sorts as a string after
+            An id **this generator** has not returned before, which sorts as a string after
             every worker id this generator has already returned.
         """
         ...
@@ -102,7 +102,7 @@ class IdGen(Protocol):
         """Return a fresh model-call id, prefixed ``mc_``.
 
         Returns:
-            An id no generator in this process has returned before, which sorts as a string after
+            An id **this generator** has not returned before, which sorts as a string after
             every model-call id this generator has already returned.
         """
         ...

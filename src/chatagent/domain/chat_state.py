@@ -1229,8 +1229,15 @@ def _settled_messages_changes(
     A message is settled once intake has said what it is: either a decision names it, or it was
     chatter the bot deliberately stayed quiet about. The release policy needs this to decide when
     an ack may go out, because an ack may only overtake an earlier message that has been settled
-    or has waited long enough — and "waited long enough" needs a moment to measure from, which is
-    the event's own time rather than the clock the policy is called with.
+    **or** has waited long enough.
+
+    The release rule reads only **membership** here, not the time: "waited long enough" is measured
+    from the message's own ``received_at``, because that is when the wait started. An earlier
+    version of this docstring said the stored time was what the wait is measured from, which was
+    never true — shifting every value in this mapping by ten thousand days changes no release
+    decision. The time is kept because it is the only record of *when* intake finished with a
+    message, which the log otherwise does not hold per message, and because a rule that wants it
+    should find it already there rather than reconstruct it from a scan of the log.
 
     The time stored is the event's ``at``, so a fold is a pure function of the log: replaying the
     same events gives the same settled times whenever the replay happens.

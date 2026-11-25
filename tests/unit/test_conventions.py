@@ -4,6 +4,7 @@ import ast
 import importlib
 import pathlib
 import pkgutil
+import re
 import tomllib
 from typing import Any, NamedTuple
 
@@ -1580,6 +1581,8 @@ def test_every_pydantic_model_in_the_package_is_frozen() -> None:
 
 SCANNED_TEST_DIRECTORY_NAMES = ["sim", "scenarios", "golden"]
 
+MIN_LITERAL_FRAGMENT = 6
+
 SCANNED_TEST_FILE_NAMES = [
     "builders.py",
     "histories.py",
@@ -1996,3 +1999,104 @@ def test_every_coverage_gate_pattern_matches_a_file_that_exists() -> None:
     )
 
     assert unmatched == [], failure_message
+
+
+def read_active_decision_literals() -> list[tuple[int, str]]:
+    """Return every double-quoted literal an Active decision row claims the code posts.
+
+    Only rows whose status is Active are read: a Superseded row is a record of what used to be
+    true and is meant to disagree with the tree.
+
+    Returns:
+        One ``(line number, literal)`` pair per quoted literal found in an Active row.
+    """
+    this_file = pathlib.Path(__file__).resolve()
+
+    repo_root = this_file.parents[2]
+
+    decisions_path = repo_root / "DECISIONS.md"
+
+    decisions_text = decisions_path.read_text(encoding="utf-8")
+
+    found: list[tuple[int, str]] = []
+
+    line_number = 0
+
+    for one_line in decisions_text.splitlines():
+        line_number = line_number + 1
+
+        if not one_line.startswith("|"):
+            continue
+
+        if not one_line.rstrip().endswith("| Active |"):
+            continue
+
+        for one_match in re.finditer(r'`"([^"`]{12,})"`', one_line):
+            found.append((line_number, one_match.group(1)))
+
+    return found
+
+
+def test_every_literal_an_active_decision_quotes_is_in_the_tree() -> None:
+    """Hold the decision log's quoted user-facing strings to the strings the code actually uses.
+
+    This is the cheapest guard against the failure this project finds most often: a fix lands in
+    the code while the prose describing the old behaviour is left standing somewhere else. The
+    Stage B exit audit found exactly one such row — an Active row still quoting the apology text
+    that part 3.1's sweep had replaced — and swept this class exhaustively to show it was bounded
+    rather than the tip of an iceberg.
+
+    A literal is only checked when its row is **Active**: a Superseded row exists precisely to
+    record what used to be true, so disagreeing with the tree is its job. Literals shorter than a
+    dozen characters are skipped, because a short quoted fragment is usually a field name or a
+    status word rather than something a user reads.
+
+    A row may quote a **template** — `"On it: {question}"` — where the code holds the prefix and
+    interpolates the rest, so a literal that does not appear whole is split on its placeholders and
+    each substantial segment is looked for instead. That is what makes the check report drift in
+    what the user reads rather than drift in how a row chose to write it down.
+    """
+    quoted_literals = read_active_decision_literals()
+
+    assert len(quoted_literals) > 0, (
+        "no Active decision row quotes a literal; has the format changed?"
+    )
+
+    this_file = pathlib.Path(__file__).resolve()
+
+    repo_root = this_file.parents[2]
+
+    searched_text = ""
+
+    for one_root_name in ["src", "tests"]:
+        for one_path in (repo_root / one_root_name).rglob("*.py"):
+            searched_text = searched_text + one_path.read_text(encoding="utf-8")
+
+    missing: list[str] = []
+
+    for one_line_number, one_literal in quoted_literals:
+        if one_literal in searched_text:
+            continue
+
+        segments = re.split(r"\{[^}]*\}", one_literal)
+
+        every_segment_is_present = True
+
+        for one_segment in segments:
+            if len(one_segment) < MIN_LITERAL_FRAGMENT:
+                continue
+
+            if one_segment not in searched_text:
+                every_segment_is_present = False
+
+        if every_segment_is_present:
+            continue
+
+        missing.append(f"DECISIONS.md:{one_line_number} quotes {one_literal!r}")
+
+    failure_message = (
+        f"these Active decision rows quote a user-facing literal that appears nowhere under "
+        f"src/ or tests/, so either the code moved on or the row should be Superseded: {missing}"
+    )
+
+    assert missing == [], failure_message

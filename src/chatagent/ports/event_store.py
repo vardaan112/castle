@@ -43,6 +43,7 @@ __all__ = [
     "NEW_CHAT_VERSION",
     "ChatMismatchError",
     "ConcurrencyError",
+    "CorruptEventError",
     "DuplicateEventError",
     "EventStore",
     "EventStoreError",
@@ -67,15 +68,54 @@ class StoredEvent(BaseModel):
 
 
 class EventStoreError(Exception):
-    """The base class of every refusal an event store raises."""
+    """The base class of every refusal an event store raises.
+
+    Every one, including a row an adapter cannot decode: a caller recovering from a failed read
+    may write ``except EventStoreError`` and be sure it has caught everything the port can throw.
+    That promise is why ``CorruptEventError`` exists — a durable store can be handed back bytes it
+    did not write, and letting a validation error out raw would mean the one caller that most needs
+    to handle it, crash recovery, is the one the port surprises.
+    """
+
+
+class CorruptEventError(EventStoreError):
+    """A stored row this adapter could not decode into the event it claims to be.
+
+    A durable store can be handed back bytes it did not write: a file edited by hand, a partial
+    write from an older schema, a row another process inserted. The port promises that every
+    refusal is an ``EventStoreError``, so the adapter converts the decode failure rather than
+    letting it out raw — otherwise crash recovery, written as ``except EventStoreError``, would be
+    the one caller that crashes on the one failure it exists to survive.
+
+    The chat and version are carried so a caller can say which row it choked on, rather than only
+    that something in the chat was unreadable.
+    """
+
+    def __init__(self, chat_id: str, version: int, cause: str) -> None:
+        """Record which row failed to decode and what the decoder said about it.
+
+        Args:
+            chat_id: The chat the unreadable row belongs to.
+            version: The version the unreadable row sits at.
+            cause: What the decoder reported, for the log.
+        """
+        self.chat_id = chat_id
+
+        self.version = version
+
+        self.cause = cause
+
+        message = f"event {version} of chat {chat_id} could not be decoded: {cause}"
+
+        super().__init__(message)
 
 
 class ConcurrencyError(EventStoreError):
     """An append whose expected version is not the version the chat is actually at.
 
-    The expected and the actual version are both readable under two names. ``expected_version``
-    and ``actual_version`` match the parameter ``append`` takes; ``expected`` and ``actual`` are
-    the shorter spelling, and each pair holds the same number.
+    ``expected_version`` and ``actual_version`` match the parameter ``append`` takes. There are no
+    shorter aliases: a previous version of this docstring documented ``expected`` and ``actual``,
+    which were removed and which raise ``AttributeError``.
     """
 
     expected_version: int
