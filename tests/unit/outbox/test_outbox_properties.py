@@ -21,12 +21,19 @@ not take. ``test_the_fold_accepts_every_event_the_outbox_produced`` is that line
 can see the revision fence at all: a fence that waves a stale result through emits nothing and
 changes no state, so not one of the nine would notice.
 
+**The forced generators, and the survey over them.** Four generators force a shape the uniform
+walk reaches rarely or never: the spine, the contended spine, the held-ack spine and the
+one-requester spine. ``test_every_property_reaches_its_case_under_the_default_tunables`` counts how
+often each property reaches the case it is named for, at the gate's own budget, and fails below a
+measured floor, so a property cannot quietly go vacuous again.
+
 **What the properties take as given.** A request that is READY has every dependency terminal and
 holds an answer at its own revision, both because the fold enforces it rather than because the
 outbox arranges it. Property 4 is therefore a guard against a future change to the state machine
 rather than a check with teeth today; its own docstring says so.
 """
 
+import asyncio
 from collections.abc import Callable
 from typing import cast
 
@@ -41,6 +48,7 @@ from chatagent.domain.events import (
     Event,
     PostConfirmed,
     PostIntended,
+    RequestCancelled,
     ResultReady,
 )
 from chatagent.domain.ids import ChatId, MessageId, RequestId, Seq, WorkerId
@@ -51,7 +59,9 @@ from chatagent.domain.policy import (
     DEFAULT_MAX_POST_CHARS,
     DEFAULT_MIN_POST_GAP_MS,
     DEFAULT_STATUS_AFTER_SECONDS,
+    AnswerPlan,
     OutboxConfig,
+    plan,
 )
 from chatagent.domain.requests import RequestState, is_terminal
 from chatagent.ports.gateway import TransientSendError
@@ -88,12 +98,20 @@ from tests.histories import (
     unused_origin_messages,
 )
 from tests.outbox_harness import (
+    HARNESS_START,
     HarnessRun,
     HarnessStep,
     default_policy,
     drive,
     new_harness,
     run_history,
+)
+from tests.outbox_spines import (
+    DEPENDENCY_RELEASE_CASES,
+    HELD_ACK_CANCELLED_REQUEST_INDEXES,
+    POSTLESS_HELD_ACK_HISTORIES,
+    POSTLESS_ONE_REQUESTER_HISTORIES,
+    DependencyCase,
 )
 
 ANSWER_PARTS = ["full", "fast"]
@@ -110,6 +128,10 @@ RETRY_SEED = 2
 BACKLOG_SEED = 3
 
 TWO_ACKS_AT_ONCE = 2
+
+TWO_ANSWERS_AT_ONCE = 2
+
+ONE_ANSWER_PAIR = 1
 
 ONE_STALE_RESULT = 1
 
@@ -425,9 +447,18 @@ def draw_postless_contended_history(draw: st.DrawFn) -> ChatHistory:
 POSTLESS_CONTENDED_HISTORIES: SearchStrategy[ChatHistory] = draw_postless_contended_history()
 
 HARNESS_HISTORIES: SearchStrategy[ChatHistory] = st.one_of(
-    POSTLESS_CHAT_HISTORIES, POSTLESS_SPINE_HISTORIES, POSTLESS_CONTENDED_HISTORIES
+    POSTLESS_CHAT_HISTORIES,
+    POSTLESS_SPINE_HISTORIES,
+    POSTLESS_CONTENDED_HISTORIES,
+    POSTLESS_HELD_ACK_HISTORIES,
 )
-"""What the nine properties run over: the uniform postless walk and the two forced spines."""
+"""What the nine properties run over: the uniform postless walk and the three forced spines.
+
+``one_of`` spreads the budget evenly, so each strategy gets about a quarter of the gate's forty
+examples and the floors in ``test_every_property_reaches_its_case_under_the_default_tunables`` are
+measured over this mix rather than over any one branch. A fifth branch would thin every floor,
+which is the cost of adding one.
+"""
 
 
 @slow_property
@@ -1044,14 +1075,19 @@ async def test_property_4_an_answer_waits_for_every_dependency_to_finish(
     policy does, and dropping the dependency check from the policy would not make this fail.
 
     It is kept because it is cheap and because it guards the state machine rather than the outbox:
-    if a later part makes READY reachable another way, this is what notices.
+    if a later part makes READY reachable another way, this is what notices. The claim that it
+    cannot fail is measured rather than argued: across 160 runs of the four generators, no step
+    reached a READY request holding a current answer behind a dependency that was still live.
 
-    The version of this property with teeth is the one `SPEC.md` section 9 writes, which holds a
-    request while any dependency is "not POSTED" rather than "not terminal". A dependency that was
-    cancelled or failed is terminal and was never posted, and the forced spine reaches exactly that
-    shape on purpose, so replacing ``is_terminal`` below with a POSTED comparison makes this a real
-    check the moment part 3.1 settles which of the two rules it implements.
-    ``chat_state.unblockable`` records the same contradiction and leaves it to this part.
+    The version with teeth is ``test_property_4_holds_an_answer_while_any_dependency_is_still_live``
+    at the foot of this file, which draws the state instead of folding one and does fail when the
+    guard is dropped from ``_answer_plans``.
+
+    ``is_terminal`` rather than a POSTED comparison is deliberate and is part 3.1's decision:
+    `SPEC.md` section 9 rule 3 says "not POSTED", and a dependency that was cancelled or failed is
+    terminal and will never be posted, so holding its dependent on POSTED alone would hold it for
+    ever. ``policy._every_dependency_is_terminal`` and ``chat_state.unblockable`` both record that
+    reading, and the forced spine reaches that exact shape — a dependency that FAILED — on purpose.
     """
     run = await run_default(history)
 
@@ -1222,19 +1258,14 @@ def check_acks_came_out_in_arrival_order(run: HarnessRun) -> None:
 @slow_property
 @given(HARNESS_HISTORIES)
 async def test_property_5_acks_appear_in_ascending_seq(history: ChatHistory) -> None:
-    """Property 5: acks come out in arrival order, except where arrival order was not yet known.
+    """Property 5: acks are released in ascending seq among the requests that existed.
 
-    **The literal wording cannot hold, and a run of this harness proves it.** Intake runs as one
-    task per burst, so two decisions can come back in the other order and a request can be created
-    out of ``seq`` order; part 1.6 removed the generator's rule against that on purpose. A measured
-    history created a request from the message at ``seq`` 1 at step 3 and one from ``seq`` 0 at step
-    6. The first was acked at step 3, when the second request did not exist, so the two acks are in
-    the transcript as 1 then 0. No release policy can mend that: the ack was correct when it was
-    sent, and nothing can unsend it. Waiting does not help either, since the earlier *message* was
-    never settled, so the wait only delays the first ack by ``ack_wait_s`` and leaves the order the
-    same.
+    That sentence is the ack ruling, and it is weaker than `SPEC.md` section 9 rule 1's "strictly
+    by ``seq``" because the literal form is unachievable: intake runs one task per burst, so a
+    request can be created at a lower ``seq`` than one already acked, and an ack that has reached
+    the chat cannot be unsent. Waiting does not mend it either, because the ack wait expires.
 
-    So the property checked here is the achievable one, and it keeps the teeth of the original:
+    The ruling is checked here as two claims, which keep the teeth of the original:
 
     * no two acks acknowledge the same ``seq``, which is a request acked twice. This is the check
       that catches an ack keyed at the current revision instead of ``ACK_REVISION``: the second ack
@@ -1243,8 +1274,6 @@ async def test_property_5_acks_appear_in_ascending_seq(history: ChatHistory) -> 
       have existed when the earlier ack was intended. An out-of-order ack between two requests the
       policy could both see is the real bug, and it still fails here.
 
-    `SPEC.md` section 9 rule 1 and C0's ``settled_messages`` are the two halves of the rule the
-    outbox can actually keep, and this is the strongest statement of it the transcript can support.
     A transcript is append-only, so reading the finished one is the same claim as reading every
     prefix of it; the failure names the step each ack was intended on, which is more useful than
     the step it became visible on.
@@ -1300,18 +1329,15 @@ async def test_property_6_a_request_is_acked_before_it_is_answered(history: Chat
             assert ack_line < answer_line, order_failure
 
 
-@slow_property
-@given(HARNESS_HISTORIES)
-async def test_property_7_each_requesters_answers_keep_their_own_order(
-    history: ChatHistory,
-) -> None:
-    """Property 7: with ``order_per_requester`` on, one person's answers come out as they asked.
+def check_each_requesters_answers_keep_their_order(run: HarnessRun) -> None:
+    """Fail naming both requests when one person's answers came out in the wrong order.
 
-    Only the first chunk of an answer counts. A long answer posts as several entries at one
-    revision, and the later ones continue a position in the order rather than taking a new one.
+    Shared by property 7 and by the one-requester test, which is where the shape that can break
+    the rule — two answers for one person — is forced rather than hoped for.
+
+    Args:
+        run: The finished run, driven with ``order_per_requester`` on.
     """
-    run = await run_ordered(history)
-
     for one_step in run.steps:
         last_seq: dict[str, Seq] = {}
 
@@ -1353,6 +1379,50 @@ async def test_property_7_each_requesters_answers_keep_their_own_order(
             last_seq[requester_text] = request.seq
 
             last_request[requester_text] = str(request_id)
+
+
+@slow_property
+@given(HARNESS_HISTORIES)
+async def test_property_7_each_requesters_answers_keep_their_own_order(
+    history: ChatHistory,
+) -> None:
+    """Property 7: with ``order_per_requester`` on, one person's answers come out as they asked.
+
+    Only the first chunk of an answer counts. A long answer posts as several entries at one
+    revision, and the later ones continue a position in the order rather than taking a new one.
+
+    Over this mix the shape that can break the rule is reached in about two runs in three, because
+    it needs two of one person's requests to reach READY; the one-requester spine below forces it
+    in every example, and that test is where this property's teeth are.
+    """
+    run = await run_ordered(history)
+
+    check_each_requesters_answers_keep_their_order(run)
+
+
+@slow_property
+@given(POSTLESS_ONE_REQUESTER_HISTORIES)
+async def test_property_7_holds_when_one_person_is_answered_twice(
+    history: ChatHistory,
+) -> None:
+    """Property 7 again, over the one shape that can break it, forced every example.
+
+    The first assertion is on the test itself, as in the backlog test: if the spine stops putting
+    two of one person's answers in one transcript, the check below it goes quiet rather than
+    failing, and a check that cannot fail is what this file exists to avoid.
+    """
+    run = await run_ordered(history)
+
+    pair_count = count_answer_pairs_for_one_requester(run)
+
+    vacuity_failure = (
+        f"no step of this run held two answers for one requester, so the shape property 7 is "
+        f"about did not arise and the check below it proves nothing; chat {run.chat_id}"
+    )
+
+    assert pair_count >= ONE_ANSWER_PAIR, vacuity_failure
+
+    check_each_requesters_answers_keep_their_order(run)
 
 
 @slow_property
@@ -1668,3 +1738,535 @@ async def test_the_result_fence_accepts_only_the_result_the_fold_made_current(
         )
 
         assert held_result == source_event, fence_failure
+
+
+def acks_intended_before(run: HarnessRun, step_index: int) -> set[str]:
+    """Return the requests this run had already acked before one step.
+
+    Args:
+        run: The finished run.
+        step_index: The step to look back from, which is not itself read.
+
+    Returns:
+        The id of every request an earlier step intended an ack for, as text.
+    """
+    acked: set[str] = set()
+
+    for one_step in run.steps:
+        if one_step.index >= step_index:
+            continue
+
+        for one_intention in one_step.intentions:
+            if one_intention.part != ACK_PART:
+                continue
+
+            request_id = request_id_for_intention(one_step.state_at_decision, one_intention)
+
+            if request_id is None:
+                continue
+
+            acked.add(str(request_id))
+
+    return acked
+
+
+def cancels_that_beat_their_own_ack(run: HarnessRun) -> list[str]:
+    """Return the requests this run cancelled while their ack was still owed.
+
+    This is the situation property 3 is really about: a request the chat has not acked yet, and
+    which the policy must now never ack, because it is CANCELLED. A request whose ack went out
+    before the cancel arrived cannot catch the bug property 3 exists for.
+
+    Args:
+        run: The finished run.
+
+    Returns:
+        One id per cancel that landed before its own ack, as text, in step order.
+    """
+    found: list[str] = []
+
+    for one_step in run.steps:
+        source_event = one_step.source_event
+
+        if not isinstance(source_event, RequestCancelled):
+            continue
+
+        if one_step.source_drop_reason is not None:
+            continue
+
+        request_text = str(source_event.request_id)
+
+        already_acked = acks_intended_before(run, one_step.index)
+
+        if request_text in already_acked:
+            continue
+
+        found.append(request_text)
+
+    return found
+
+
+@slow_property
+@given(POSTLESS_HELD_ACK_HISTORIES)
+async def test_the_held_ack_spine_cancels_two_requests_before_their_acks_go_out(
+    history: ChatHistory,
+) -> None:
+    """The held-ack spine is only worth running if it really holds the acks it claims to.
+
+    Two cancels per example, one from QUEUED and one from WAITING, both landing while the request's
+    own ack is still owed. The whole spine depends on arithmetic that nothing else pins: the walk
+    stamps its steps one second apart and ``ack_wait_s`` defaults to three, so a request created
+    two steps after an unsettled message is held and a cancel the step after still beats the ack.
+    Should either number change, this fails and says so, rather than leaving property 3 quietly
+    vacuous again.
+    """
+    run = await run_default(history)
+
+    beaten_acks = cancels_that_beat_their_own_ack(run)
+
+    expected_count = len(HELD_ACK_CANCELLED_REQUEST_INDEXES)
+
+    vacuity_failure = (
+        f"the held-ack spine cancelled {len(beaten_acks)} requests before their acks went out, "
+        f"not {expected_count}, so the case property 3 needs did not arise; chat {run.chat_id}"
+    )
+
+    assert len(beaten_acks) == expected_count, vacuity_failure
+
+    cancelled_states: set[RequestState] = set()
+
+    for one_id in run.final_state.request_order:
+        one_request = run.final_state.requests[one_id]
+
+        if str(one_id) in beaten_acks:
+            cancelled_states.add(one_request.state)
+
+    state_failure = f"the spine's two beaten acks ended in {sorted(cancelled_states)}"
+
+    assert cancelled_states == {RequestState.CANCELLED}, state_failure
+
+    check_nothing_was_intended_for_a_cancelled_request(run)
+
+    check_acks_came_out_in_arrival_order(run)
+
+
+def answer_plans_for(case: DependencyCase) -> list[AnswerPlan]:
+    """Return the answers the release policy plans in one constructed state.
+
+    Args:
+        case: The state to put to ``plan``, and what the rule owes it.
+
+    Returns:
+        Every answer plan the policy produced for the dependent request.
+    """
+    plans = plan(case.state, HARNESS_START, default_config())
+
+    found: list[AnswerPlan] = []
+
+    for one_plan in plans:
+        if not isinstance(one_plan, AnswerPlan):
+            continue
+
+        if one_plan.request_id != case.dependent_request_id:
+            continue
+
+        found.append(one_plan)
+
+    return found
+
+
+@given(DEPENDENCY_RELEASE_CASES)
+def test_property_4_holds_an_answer_while_any_dependency_is_still_live(
+    case: DependencyCase,
+) -> None:
+    """Property 4 with teeth: the release policy's own dependency guard, over drawn states.
+
+    The history-level property 4 above cannot fail, and the reason is worth stating once more
+    here: ``ChatState`` refuses a ``RequestUnblocked`` whose dependencies have not finished, and no
+    transition leads out of a terminal state, so every READY request a fold can produce has
+    terminal dependencies already. Dropping the guard from ``_answer_plans`` changes nothing the
+    harness can see, which was measured: over 160 runs of the four generators, no step reached a
+    READY request holding a current answer behind a live dependency.
+
+    So this property draws the state instead of folding it, exactly as
+    ``tests/unit/domain/test_policy.py`` draws its own and for the reason that file records. It
+    asserts both directions, because the guard has two ways to be wrong: an answer released while
+    something it waits for is live, and an answer held behind a dependency that has finished and
+    will therefore never finish again.
+    """
+    found_plans = answer_plans_for(case)
+
+    answer_was_planned = len(found_plans) > 0
+
+    released_failure = (
+        f"property 4 (an answer waits for every dependency) broke: {case.description} and the "
+        f"policy planned {len(found_plans)} answer(s) for {case.dependent_request_id}, although "
+        f"not every dependency has finished"
+    )
+
+    held_failure = (
+        f"property 4 (an answer waits for every dependency) broke the other way: "
+        f"{case.description} and the policy planned no answer for "
+        f"{case.dependent_request_id}, although every dependency has finished"
+    )
+
+    if case.answer_is_due:
+        assert answer_was_planned, held_failure
+
+    if not case.answer_is_due:
+        assert not answer_was_planned, released_failure
+
+
+TWO_INTENTIONS = 2
+
+P1_TWO_POSTS = "property 1: runs that intended two posts, so a repeated key could show"
+
+P2_ANSWERS = "property 2: answers intended, each at a revision this checks"
+
+P3_BEATEN_ACKS = "property 3: requests cancelled while their own ack was still owed"
+
+P4_DEPENDENT_ANSWERS = "property 4: answers intended for a request that has dependencies"
+
+P5_TWO_ACKS = "property 5: runs that released two acks, so an order exists to check"
+
+P6_ACK_AND_ANSWER = "property 6: steps whose transcript holds one request's ack and its answer"
+
+P7_ORDERED_PAIRS = "property 7: steps whose transcript holds two answers for one requester"
+
+P8_CHATTER = "property 8: runs holding a message settled as chatter that began no request"
+
+P9_APOLOGIES = "property 9: requests that failed and were apologised for"
+
+FENCE_CLASSIFIED = "the fence: results the fence was asked about"
+
+FOLD_EVENTS = "the fold: events the outbox produced for the fold to accept"
+
+SURVEYED_STRATEGIES = [
+    POSTLESS_CHAT_HISTORIES,
+    POSTLESS_SPINE_HISTORIES,
+    POSTLESS_CONTENDED_HISTORIES,
+    POSTLESS_HELD_ACK_HISTORIES,
+    POSTLESS_ONE_REQUESTER_HISTORIES,
+]
+"""The generators the vacuity survey counts over: each one separately, at the gate's own budget.
+
+Surveying each in turn rather than ``HARNESS_HISTORIES`` is the whole reason the floors below are
+numbers anyone can rely on. ``one_of`` does not split a budget evenly: measured over ten
+randomised samples of forty examples, the forced spine's share of the mix ranged from 1 example to
+20, so a floor taken over the mix has to survive a run in which one generator appears once, which
+makes every floor 1 and says nothing. Per generator the same counts varied by about a quarter.
+
+What this therefore pins is that **every generator still reaches every property's case**. It is
+not a claim about any one run of a property over the mix, and the three tests that force a shape
+in every example — the held-ack, backlog and one-requester tests — are what pin that.
+"""
+
+DEFAULT_TUNABLE_FLOORS = {
+    P1_TWO_POSTS: 100,
+    P2_ANSWERS: 110,
+    P3_BEATEN_ACKS: 60,
+    P4_DEPENDENT_ANSWERS: 30,
+    P5_TWO_ACKS: 90,
+    P6_ACK_AND_ANSWER: 650,
+    P8_CHATTER: 28,
+    P9_APOLOGIES: 28,
+    FENCE_CLASSIFIED: 150,
+    FOLD_EVENTS: 550,
+}
+"""How often each property must reach its own case across the five generators, at least.
+
+Every floor is a measured minimum cut back by about a third, never a wish. Over eight randomised
+samples of the five generators at the gate's forty examples each, the smallest totals seen were:
+142 runs intending two posts, 161 answers, 80 beaten acks, 40 dependent answers, 131 runs with two
+acks, 963 ack-and-answer steps, 41 chatter runs, 40 apologies, 216 classified results and 792
+outbox events.
+
+The margin is not timidity. A derandomized property's examples come from ``function_digest``,
+which hashes the test's own **source text**, so editing a docstring in this file redraws every
+example this survey draws, and a floor at the measured value would fail on a typo fix.
+
+Two counts came out the same in all eight samples, and both are arithmetic rather than luck:
+``P3_BEATEN_ACKS`` is two per example of the held-ack spine and nothing else produces one, and
+``P4_DEPENDENT_ANSWERS`` is one per example of the forced spine and nothing else produces one.
+
+No floor is zero. ``P3_BEATEN_ACKS`` was zero for all three generators that existed before this
+part, which is what the held-ack spine was written for. Property 4's floor counts the answers the
+*history* property evaluates rather than the bug it can catch: that bug is unreachable by any
+fold, and ``test_property_4_holds_an_answer_while_any_dependency_is_still_live`` is what catches
+it.
+"""
+
+ORDERED_TUNABLE_FLOORS = {P7_ORDERED_PAIRS: 90}
+"""Property 7's floor, counted under ``order_per_requester`` because only that run has it on.
+
+The smallest of eight randomised samples was 129 steps, most of them from the one-requester spine,
+whose four messages cannot come from three senders without repeating one. Before that spine the
+same count over the mix was zero in four of twelve samples.
+"""
+
+
+def new_case_counters(floor_table: dict[str, int]) -> dict[str, int]:
+    """Return a counter at zero for every case one floor table names.
+
+    Args:
+        floor_table: The floors this survey is about to measure against.
+
+    Returns:
+        One counter per floor, all at zero.
+    """
+    counters: dict[str, int] = {}
+
+    for one_name in floor_table:
+        counters[one_name] = 0
+
+    return counters
+
+
+def add_to_counter(counters: dict[str, int], name: str, amount: int) -> None:
+    """Add to one counter of a survey.
+
+    Args:
+        counters: The counters being filled.
+        name: Which case was reached.
+        amount: How many times it was reached.
+    """
+    previous = counters[name]
+
+    counters[name] = previous + amount
+
+
+def count_ack_and_answer_steps(run: HarnessRun) -> int:
+    """Return how many steps hold both an ack and an answer for one request in the transcript.
+
+    This reads the transcript the way property 6 reads it, cumulatively, because that is the lens
+    whose count says whether property 6 had anything to order.
+
+    Args:
+        run: The finished run.
+
+    Returns:
+        One per request that is both acked and answered, summed over every step.
+    """
+    found = 0
+
+    for one_step in run.steps:
+        ack_requests: set[str] = set()
+
+        answer_requests: set[str] = set()
+
+        for _position, one_intention in posts_in_transcript(run, one_step):
+            request_id = request_id_for_intention(one_step.state_after, one_intention)
+
+            if request_id is None:
+                continue
+
+            if one_intention.part == ACK_PART:
+                ack_requests.add(str(request_id))
+
+            if intention_is_an_answer(one_intention):
+                answer_requests.add(str(request_id))
+
+        shared = ack_requests & answer_requests
+
+        found = found + len(shared)
+
+    return found
+
+
+def count_answer_pairs_for_one_requester(run: HarnessRun) -> int:
+    """Return how many steps hold two first-chunk answers for one requester in the transcript.
+
+    Args:
+        run: The finished run, driven with ``order_per_requester`` on.
+
+    Returns:
+        One per requester who is twice answered in one step's transcript, summed over the steps.
+    """
+    found = 0
+
+    for one_step in run.steps:
+        answers_per_requester: dict[str, int] = {}
+
+        for _position, one_intention in posts_in_transcript(run, one_step):
+            if not intention_is_an_answer(one_intention):
+                continue
+
+            if one_intention.chunk_index != FIRST_CHUNK_INDEX:
+                continue
+
+            request_id = one_intention.request_id
+
+            if request_id is None:
+                continue
+
+            one_request = one_step.state_after.requests.get(request_id)
+
+            if one_request is None:
+                continue
+
+            requester_text = str(one_request.requester)
+
+            previous = answers_per_requester.get(requester_text, 0)
+
+            answers_per_requester[requester_text] = previous + 1
+
+        for one_requester in answers_per_requester:
+            if answers_per_requester[one_requester] >= TWO_ANSWERS_AT_ONCE:
+                found = found + 1
+
+    return found
+
+
+def count_default_cases(run: HarnessRun, history: ChatHistory, counters: dict[str, int]) -> None:
+    """Fill one survey's counters from one run under the C0 default tunables.
+
+    Args:
+        run: The finished run.
+        history: The history it was driven from, which property 8 reads chatter out of.
+        counters: The counters being filled.
+    """
+    intention_count = len(run.intentions)
+
+    add_to_counter(counters, FOLD_EVENTS, intention_count)
+
+    if intention_count >= TWO_INTENTIONS:
+        add_to_counter(counters, P1_TWO_POSTS, 1)
+
+    beaten_acks = cancels_that_beat_their_own_ack(run)
+
+    add_to_counter(counters, P3_BEATEN_ACKS, len(beaten_acks))
+
+    ack_count = 0
+
+    for one_step in run.steps:
+        result_was_fenced = isinstance(one_step.source_event, ResultReady)
+
+        if result_was_fenced and one_step.classification is not None:
+            add_to_counter(counters, FENCE_CLASSIFIED, 1)
+
+        for one_intention in one_step.intentions:
+            if one_intention.part == ACK_PART:
+                ack_count = ack_count + 1
+
+            if one_intention.part == APOLOGY_PART:
+                add_to_counter(counters, P9_APOLOGIES, 1)
+
+            if not intention_is_an_answer(one_intention):
+                continue
+
+            add_to_counter(counters, P2_ANSWERS, 1)
+
+            request_id = one_intention.request_id
+
+            if request_id is None:
+                continue
+
+            one_request = one_step.state_at_decision.requests.get(request_id)
+
+            if one_request is None:
+                continue
+
+            if len(one_request.depends_on) > 0:
+                add_to_counter(counters, P4_DEPENDENT_ANSWERS, 1)
+
+    if ack_count >= TWO_ACKS_AT_ONCE:
+        add_to_counter(counters, P5_TWO_ACKS, 1)
+
+    add_to_counter(counters, P6_ACK_AND_ANSWER, count_ack_and_answer_steps(run))
+
+    chatter_ids: set[MessageId] = set()
+
+    for one_event in history.events:
+        if isinstance(one_event, ChatterIgnored):
+            chatter_ids.add(one_event.message_id)
+
+    origin_ids: set[MessageId] = set()
+
+    for one_id in run.final_state.request_order:
+        origin_ids.add(run.final_state.requests[one_id].origin_message_id)
+
+    chatter_only_ids = chatter_ids - origin_ids
+
+    if len(chatter_only_ids) > 0:
+        add_to_counter(counters, P8_CHATTER, 1)
+
+
+def count_ordered_cases(run: HarnessRun, counters: dict[str, int]) -> None:
+    """Fill the ordered survey's counter from one run with per-requester ordering on.
+
+    Args:
+        run: The finished run.
+        counters: The counters being filled.
+    """
+    pair_count = count_answer_pairs_for_one_requester(run)
+
+    add_to_counter(counters, P7_ORDERED_PAIRS, pair_count)
+
+
+def check_every_floor_was_met(counters: dict[str, int], floor_table: dict[str, int]) -> None:
+    """Fail naming every case a survey did not reach often enough.
+
+    Args:
+        counters: What the survey counted.
+        floor_table: The floor each case must clear.
+    """
+    shortfalls: list[str] = []
+
+    for one_name in floor_table:
+        one_floor = floor_table[one_name]
+
+        one_count = counters[one_name]
+
+        if one_count < one_floor:
+            shortfalls.append(f"{one_name}: {one_count} of a required {one_floor}")
+
+    failure_message = (
+        f"these properties did not reach their own case often enough over the gate's budget, so "
+        f"they are passing on examples that cannot break them: {shortfalls}"
+    )
+
+    assert shortfalls == [], failure_message
+
+
+def test_every_property_reaches_its_case_under_the_default_tunables() -> None:
+    """Count what each property's examples really reach, and fail below a measured floor.
+
+    A property that never meets the situation it is named for passes for the wrong reason, and
+    nothing else in this file can tell. Every count is taken at the budget the properties run at,
+    so a weight change, a token change or a generator that stops forcing its shape fails here with
+    the number it fell to rather than quietly making eight properties vacuous.
+
+    One pass per generator serves all ten counts, because driving the harness is what costs.
+    """
+    counters = new_case_counters(DEFAULT_TUNABLE_FLOORS)
+
+    for one_strategy in SURVEYED_STRATEGIES:
+
+        @slow_property
+        @given(one_strategy)
+        def survey(history: ChatHistory) -> None:
+            run = asyncio.run(run_default(history))
+
+            count_default_cases(run, history, counters)
+
+        run_property(survey)
+
+    check_every_floor_was_met(counters, DEFAULT_TUNABLE_FLOORS)
+
+
+def test_property_7_reaches_two_answers_for_one_requester() -> None:
+    """Property 7's own survey, because only its run turns per-requester ordering on."""
+    counters = new_case_counters(ORDERED_TUNABLE_FLOORS)
+
+    for one_strategy in SURVEYED_STRATEGIES:
+
+        @slow_property
+        @given(one_strategy)
+        def survey(history: ChatHistory) -> None:
+            run = asyncio.run(run_ordered(history))
+
+            count_ordered_cases(run, counters)
+
+        run_property(survey)
+
+    check_every_floor_was_met(counters, ORDERED_TUNABLE_FLOORS)

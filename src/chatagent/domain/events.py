@@ -7,10 +7,10 @@ after the fact.
 
 ``EventBase`` holds those four fields and is deliberately not a member of the union: it has no
 ``type`` field, so it cannot be parsed as an ``Event`` and cannot be appended. Only the
-twenty-one concrete subclasses below are, each declaring ``type`` as a one-value ``Literal``
+twenty-two concrete subclasses below are, each declaring ``type`` as a one-value ``Literal``
 equal to its own class
 name. That literal is the discriminator, so ``parse_event`` reads the ``type`` key first and
-validates against exactly one class instead of trying all twenty-one and reporting the union's
+validates against exactly one class instead of trying all twenty-two and reporting the union's
 errors together.
 
 The validators here check one event against itself, never against history. That a result arrives

@@ -78,7 +78,6 @@ in it checks that a resumed state's ``version`` agrees with the first event it i
 """
 
 from collections.abc import Iterable, Mapping
-from datetime import datetime
 from typing import TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -301,6 +300,11 @@ class ChatState(BaseModel):
     post is confirmed, which is the point of it: ``pending_posts`` loses the entry at that moment,
     and the question "which request did this message of ours answer" is asked long afterwards,
     when somebody replies to it.
+
+    ``failed_posts`` holds the reason each permanently refused key was given up on. A key is in
+    at most one of pending, confirmed and failed, because both of the events that move it out of
+    pending require it to be pending, and the release policy treats all three as decided, so a
+    refused post is never planned again under the same key.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -331,7 +335,7 @@ class ChatState(BaseModel):
 
     bot_messages: dict[MessageIdField, PostKeyField]
 
-    settled_messages: dict[MessageIdField, UtcDatetime]
+    settled_messages: frozenset[MessageIdField]
 
     failure_reasons: dict[RequestIdField, FailureReason]
 
@@ -466,7 +470,7 @@ class _StateChanges(TypedDict, total=False):
     confirmed_posts: dict[PostKey, MessageId]
     post_requests: dict[PostKey, RequestId | None]
     bot_messages: dict[MessageId, PostKey]
-    settled_messages: dict[MessageId, datetime]
+    settled_messages: frozenset[MessageId]
     failure_reasons: dict[RequestId, FailureReason]
     failed_posts: dict[PostKey, str]
 
@@ -1274,34 +1278,19 @@ def _settled_messages_changes(
     """Return the changes that record which messages intake has finished deciding about.
 
     A message is settled once intake has said what it is: either a decision names it, or it was
-    chatter the bot deliberately stayed quiet about. The release policy needs this to decide when
-    an ack may go out, because an ack may only overtake an earlier message that has been settled
-    **or** has waited long enough.
+    chatter the bot deliberately stayed quiet about. The release policy reads membership and
+    nothing else — an ack may only overtake an earlier message that is in here, or one that has
+    waited longer than ``ack_wait_s``, measured from that message's own ``received_at``.
 
-    The release rule reads only **membership** here, not the time: "waited long enough" is measured
-    from the message's own ``received_at``, because that is when the wait started. An earlier
-    version of this docstring said the stored time was what the wait is measured from, which was
-    never true — shifting every value in this mapping by ten thousand days changes no release
-    decision. The time is kept because it is the only record of *when* intake finished with a
-    message, which the log otherwise does not hold per message, and because a rule that wants it
-    should find it already there rather than reconstruct it from a scan of the log.
-
-    The time stored is the event's ``at``, so a fold is a pure function of the log: replaying the
-    same events gives the same settled times whenever the replay happens.
-
-    A decision settles every message in its burst at once, which is what makes a burst a burst. An
-    id already settled keeps its first time, because intake deciding twice about one message does
-    not make it settle later; the mapping is written with the earlier entry kept.
+    A decision settles every message in its burst at once, which is what makes a burst a burst.
 
     Args:
         state: The state before the event.
         event: The decision, or the deliberate silence, that settles one or more messages.
 
     Returns:
-        The new settled-message times.
+        The new set of settled message ids.
     """
-    settled_times = _mapping_copy(state.settled_messages)
-
     settling_ids: tuple[MessageId, ...] = ()
 
     event_is_a_decision = isinstance(event, IntakeDecided)
@@ -1312,15 +1301,17 @@ def _settled_messages_changes(
     if not event_is_a_decision:
         settling_ids = (event.message_id,)
 
+    settled_ids: list[MessageId] = []
+
+    for one_message_id in state.settled_messages:
+        settled_ids.append(one_message_id)
+
     for one_message_id in settling_ids:
-        already_settled = one_message_id in settled_times
+        settled_ids.append(one_message_id)
 
-        if already_settled:
-            continue
+    new_settled_messages = frozenset(settled_ids)
 
-        settled_times[one_message_id] = event.at
-
-    changes: _StateChanges = {"settled_messages": settled_times}
+    changes: _StateChanges = {"settled_messages": new_settled_messages}
 
     return changes
 
@@ -1356,7 +1347,7 @@ def empty(chat_id: ChatId) -> ChatState:
 
     no_bot_messages: dict[MessageId, PostKey] = {}
 
-    no_settled_messages: dict[MessageId, datetime] = {}
+    no_settled_messages: frozenset[MessageId] = frozenset()
 
     no_failure_reasons: dict[RequestId, FailureReason] = {}
 

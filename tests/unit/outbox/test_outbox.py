@@ -51,6 +51,7 @@ from chatagent.ports.gateway import RejectedSendError, TransientSendError
 from tests.builders import (
     make_outbox_config,
     make_outgoing_post,
+    make_post_failed,
     make_post_intended,
     make_reaction,
 )
@@ -876,6 +877,87 @@ async def test_cancelling_a_delivery_part_way_through_posts_nothing_twice() -> N
     assert len(outcome.confirmations) == 3
 
     assert outcome.halted_by is None
+
+
+async def test_delivery_moves_past_a_refused_key_once_the_actor_has_written_it_off() -> None:
+    """``PostFailed`` is what unwedges the queue, and both halves are measured here.
+
+    Delivery stops at a permanent rejection and leaves the key pending, so until something takes
+    that key out of ``pending_posts`` every later post is stuck behind a send that will be
+    refused again. The first resumed delivery below is that state: it re-sends the refused key,
+    halts on it a second time and never reaches the third post. Folding ``PostFailed`` the way
+    the actor would is what lets the next delivery send the third post and finish.
+    """
+    clock = FakeClock(BASE_TIME)
+
+    recorder = RecordingClock(clock)
+
+    gateway = MemoryGateway(clock)
+
+    ids = SeededIdGen(ID_SEED)
+
+    posts = [
+        status_post(number=1, text="first", reply_to=None),
+        status_post(number=2, text="second", reply_to=None),
+        status_post(number=3, text="third", reply_to=None),
+    ]
+
+    chat_state = pending_state(posts)
+
+    refused_key = posts[1].post_key
+
+    first_payload = posts[0].payload
+
+    assert isinstance(first_payload, OutgoingPost)
+
+    await gateway.post(first_payload)
+
+    gateway.fail_next(ONE_FAILURE, RejectedSendError(REJECTION_REASON))
+
+    first_outcome = await deliver(chat_state, gateway, recorder, ids, GATE_CONFIG)
+
+    assert first_outcome.halted_by == PermanentFailure(
+        post_key=refused_key, reason=REJECTION_REASON
+    )
+
+    after_first = apply_confirmations(chat_state, first_outcome.confirmations)
+
+    assert refused_key in after_first.pending_posts
+
+    gateway.fail_next(ONE_FAILURE, RejectedSendError(REJECTION_REASON))
+
+    second_outcome = await deliver(after_first, gateway, recorder, ids, GATE_CONFIG)
+
+    assert second_outcome.confirmations == ()
+
+    assert second_outcome.halted_by == PermanentFailure(
+        post_key=refused_key, reason=REJECTION_REASON
+    )
+
+    assert posted_texts(gateway) == ["first"]
+
+    written_off = make_post_failed(
+        event_id="evt_failed_01",
+        chat_id=CHAT_ID,
+        at=BASE_TIME,
+        causation_id=posts[1].event_id,
+        post_key=refused_key,
+        reason=REJECTION_REASON,
+    )
+
+    after_failure = after_first.apply(written_off)
+
+    assert refused_key not in after_failure.pending_posts
+
+    third_outcome = await deliver(after_failure, gateway, recorder, ids, GATE_CONFIG)
+
+    assert third_outcome.halted_by is None
+
+    assert len(third_outcome.confirmations) == 1
+
+    assert third_outcome.confirmations[0].post_key == posts[2].post_key
+
+    assert posted_texts(gateway) == ["first", "third"]
 
 
 async def test_a_permanent_rejection_mid_batch_names_that_post_and_keeps_the_earlier_ones() -> None:

@@ -389,20 +389,48 @@ def test_an_older_revision_from_a_live_worker_is_stale() -> None:
     assert classification == Discard(reason="stale_revision", worker_id=None)
 
 
-def test_a_revision_newer_than_the_request_s_is_not_fenced_here() -> None:
-    """A future revision is a bug rather than a race, and is left for the state machine to raise.
+def test_a_revision_newer_than_the_request_s_raises_rather_than_classifying() -> None:
+    """A future revision is a caller bug, so it leaves by the same door as an unknown request.
 
-    ``transition`` refuses a ``ResultReady`` naming a revision past the current one outright, so
-    the actor appending this accepted result gets an ``IllegalTransition`` that names the
-    disagreement. Discarding it quietly here would turn that loud bug into a lost answer.
+    Telling a race from a bug is this function's job, and a worker that answers a revision the
+    chat has not reached is neither a race nor something the outbox may post. Returning
+    ``Accept`` left the loudness to the ``IllegalTransition`` the actor's own append would raise,
+    one step further from the mistake and only if the actor appended.
     """
     chat_state = running_state(revision=CURRENT_REVISION, active_workers=LIVE_WORKERS)
 
     future_result = build_result(revision=FUTURE_REVISION, worker_id=LIVE_WORKER)
 
+    with pytest.raises(ValueError, match="revision 4 while revision 3 is current"):
+        classify_result(chat_state, future_result)
+
+
+def test_a_cancelled_request_with_a_future_revision_is_still_a_discard() -> None:
+    """The cancel fence stays ahead of the revision check, as it is in the state machine too.
+
+    ``transition``'s own clauses answer a report from a worker the request no longer tracks
+    before they look at the revision, and cancelling a request clears its workers. Raising for a
+    cancelled request's late result would crash the actor on a step the machine treats as a
+    non-event.
+    """
+    chat_state = terminal_state(state=RequestState.CANCELLED, revision=CURRENT_REVISION)
+
+    future_result = build_result(revision=FUTURE_REVISION, worker_id=LIVE_WORKER)
+
     classification = classify_result(chat_state, future_result)
 
-    assert classification == Accept()
+    assert classification == Discard(reason="cancelled", worker_id=None)
+
+
+def test_an_untracked_worker_with_a_future_revision_is_still_a_hedge_loser() -> None:
+    """The lost-race fence stays ahead of the revision check as well, for the same reason."""
+    chat_state = running_state(revision=CURRENT_REVISION, active_workers=LIVE_WORKERS)
+
+    future_loser = build_result(revision=FUTURE_REVISION, worker_id=LOST_WORKER)
+
+    classification = classify_result(chat_state, future_loser)
+
+    assert classification == Discard(reason="hedge_loser", worker_id=LOST_WORKER)
 
 
 def test_a_cancelled_request_whose_worker_is_untracked_reads_as_cancelled() -> None:

@@ -46,6 +46,7 @@ __all__ = [
     "DEFAULT_MIN_POST_GAP_MS",
     "DEFAULT_STATUS_AFTER_SECONDS",
     "FIRST_CHUNK_INDEX",
+    "MIN_MAX_POST_CHARS",
     "NEVER_POSTING_STATES",
     "Accept",
     "AckPlan",
@@ -83,7 +84,15 @@ DEFAULT_ACK_EMOJI = "\N{EYES}"
 
 DEFAULT_MAX_POST_CHARS = MAX_TEXT_LENGTH
 
-MIN_MAX_POST_CHARS = 1
+MIN_MAX_POST_CHARS = 500
+"""The smallest post limit a config may carry, which is a floor on a chunk's body.
+
+A chunk spends part of its limit on its ``(i/n)`` marker, so a tiny limit buys a numbered post
+with almost nothing in it: a limit of nine leaves one character of body, which turns a
+thirty-character answer into thirty posts. Five hundred is below every platform this system
+targets and far above the widest marker any answer can need, so a body is always the greater part
+of a chunk.
+"""
 
 
 class OutboxConfig(BaseModel):
@@ -301,17 +310,23 @@ DEEP_COST_CLASS: CostClass = "deep"
 def _post_key_is_taken(state: ChatState, post_key: PostKey) -> bool:
     """Report whether a post under this key has already been decided.
 
-    Pending and confirmed are one answer here on purpose. A pending post is one the outbox has
-    written down and not yet had confirmed, and a confirmed one has reached the chat; planning
-    either again would be a second decision about one key, which is the duplicate the whole
-    keying scheme exists to make impossible.
+    Pending, confirmed and refused are one answer here on purpose. A pending post is one the
+    outbox has written down and not yet had confirmed, a confirmed one has reached the chat, and
+    a refused one is a key the platform will reject every time; planning any of them again would
+    be a second decision about one key, which is the duplicate the whole keying scheme exists to
+    make impossible.
+
+    Refused belongs in this answer because a ``PostFailed`` is what takes the key *out* of
+    ``pending_posts``, so that delivery stops retrying it and the posts behind it go out. Asking
+    only about pending and confirmed would read that as the post never having been decided, and
+    plan it again under the same key for the platform to refuse again.
 
     Args:
         state: The chat state to read.
         post_key: The key to look for.
 
     Returns:
-        True when the key is pending or confirmed, False when it is free.
+        True when the key is pending, confirmed or refused, False when it is free.
     """
     key_is_pending = post_key in state.pending_posts
 
@@ -322,7 +337,14 @@ def _post_key_is_taken(state: ChatState, post_key: PostKey) -> bool:
 
     key_is_confirmed = post_key in state.confirmed_posts
 
-    return key_is_confirmed
+    if key_is_confirmed:
+        already_sent = True
+
+        return already_sent
+
+    key_was_refused = post_key in state.failed_posts
+
+    return key_was_refused
 
 
 def _answer_has_been_intended(state: ChatState, request: Request) -> bool:
@@ -365,10 +387,11 @@ def _every_earlier_message_has_settled(
     """Report whether nothing ahead of this request is still waiting for intake to decide it.
 
     A message settles when intake says what it is, which is the moment the chat knows whether it
-    becomes a request that belongs ahead of this one. Acks are released strictly by ``seq``, so
-    acking this request while an earlier message is undecided risks acking out of order. The
-    timeout is the escape hatch: an intake that never came back must not stop the chat acking
-    anything ever again.
+    becomes a request that belongs ahead of this one. Waiting for that is how the ack order is
+    kept over the requests that do not exist yet: acking this request while an earlier message is
+    undecided risks a request arriving behind it at a lower ``seq``. The timeout is the escape
+    hatch: an intake that never came back must not stop the chat acking anything ever again, and
+    an ack released under it is exactly the inversion the ruling allows.
 
     Args:
         state: The chat state to read.
@@ -411,10 +434,16 @@ def _every_earlier_message_has_settled(
 def _ack_plans(state: ChatState, now: datetime, config: OutboxConfig) -> tuple[AckPlan, ...]:
     """Return the acks owed right now, in ascending seq.
 
-    The ``break`` is the "strictly by seq" half of spec section 9 rule 1 written where the rule
-    lives. The three skips above it are not holds: a terminal request, an answered one and an
-    already-acked one are each owed nothing, so they cannot delay a later ack. Only a request
-    whose own wait is unexpired stops the queue, and it stops everything behind it.
+    Acks are released in ascending ``seq`` among the requests that existed when each ack was
+    released. That is spec section 9 rule 1 as this system can keep it: ``request_order`` is in
+    ``seq`` order and every ack this call releases follows it, while a request intake creates
+    later at a lower ``seq`` is acked after one already out, because an ack that has reached the
+    chat cannot be unsent.
+
+    The ``break`` is where the ordering half lives. The three skips above it are not holds: a
+    terminal request, an answered one and an already-decided one are each owed nothing, so they
+    cannot delay a later ack. Only a request whose own wait is unexpired stops the queue, and it
+    stops everything behind it.
 
     Args:
         state: The chat state to read.
@@ -632,18 +661,14 @@ def _cut_point(text: str, budget: int) -> int:
 def _split_to_budget(text: str, budget: int) -> tuple[str, ...]:
     """Return the text cut into pieces of at most ``budget`` characters each.
 
-    The ``max`` is a stop, and it has no test, because no caller can reach it. ``_cut_point``
-    already returns at least one: a paragraph cut lands at least two characters in, a line cut at
-    least one, and a hard cut at the budget, which ``OutboxConfig`` bounds at one. But this loop
-    ends only because each pass shortens what is left, so a cut of zero would append empty pieces
-    for ever — inside a pure function the outbox calls after **every** event, which would hang that
-    chat with nothing written down and no error to log. Two off-by-ones in ``_cut_point`` were
-    tried and both produced exactly that, caught only as a test timeout. One character of
-    guaranteed progress turns the same mistake into a visibly bad split, which a test can see.
+    The ``max`` is a stop no caller can reach: ``_cut_point`` already returns at least one for
+    every budget ``MIN_MAX_POST_CHARS`` allows. It is here because this loop ends only by
+    shortening what is left, so a cut of zero would append empty pieces for ever inside a pure
+    function the outbox calls after every event. One character of guaranteed progress turns that
+    into a visibly bad split a test can see.
 
-    It is written as a ``max`` rather than an ``if`` on purpose: an ``if`` would add a branch that
-    nothing can exercise, and this repo's gate is 100% **branch** coverage on ``domain/``, so the
-    guard would have to be deleted again to pass it.
+    It is a ``max`` rather than an ``if`` because an ``if`` would add a branch nothing can
+    exercise, which the 100% branch bar on ``domain/`` would then refuse.
 
     Args:
         text: The text to split, which must not be empty.
@@ -692,8 +717,8 @@ def _longest_marker_length(chunk_count: int) -> int:
     return marker_length
 
 
-def _bodies_for_marked_chunks(text: str, limit: int) -> tuple[str, ...] | None:
-    """Return the chunk bodies that leave room for their own ``(i/n)`` markers, or None.
+def _bodies_for_marked_chunks(text: str, limit: int) -> tuple[str, ...]:
+    """Return the chunk bodies that leave room for their own ``(i/n)`` markers.
 
     The marker has to be counted inside the limit, and its width depends on how many chunks there
     turn out to be, which depends on the budget the marker leaves. So this is a fixed point, not a
@@ -705,16 +730,16 @@ def _bodies_for_marked_chunks(text: str, limit: int) -> tuple[str, ...] | None:
     Settling on ``actual <= assumed`` rather than on equality is safe because a narrower real
     marker than the one budgeted for only leaves a chunk shorter than the limit.
 
-    There are limits at which no numbering fits at all: ``max_post_chars`` goes down to one, and a
-    hundred chunks need a ten-character marker. Those return None, and the caller posts the text
-    unnumbered rather than over the limit.
+    A marker always fits: ``MIN_MAX_POST_CHARS`` is five hundred and the widest marker an answer
+    can need is the one for ``MAX_ANSWER_LENGTH`` chunks of one character, so the budget is never
+    spent.
 
     Args:
         text: The text to split, longer than the limit.
         limit: The most characters a chunk may hold, marker included.
 
     Returns:
-        The bodies to mark, or None when no marker can fit inside the limit.
+        The bodies to mark, in order.
     """
     assumed_count = MIN_MARKED_CHUNK_COUNT
 
@@ -722,13 +747,6 @@ def _bodies_for_marked_chunks(text: str, limit: int) -> tuple[str, ...] | None:
         marker_length = _longest_marker_length(assumed_count)
 
         body_budget = limit - marker_length
-
-        budget_is_usable = body_budget >= MIN_TEXT_LENGTH
-
-        if not budget_is_usable:
-            no_marker_fits = None
-
-            return no_marker_fits
 
         bodies = _split_to_budget(text, body_budget)
 
@@ -792,13 +810,6 @@ def _chunk_answer(text: str, limit: int) -> tuple[str, ...]:
         return single_chunk
 
     bodies = _bodies_for_marked_chunks(text, limit)
-
-    marker_cannot_fit = bodies is None
-
-    if marker_cannot_fit:
-        unmarked_chunks = _split_to_budget(text, limit)
-
-        return unmarked_chunks
 
     marked_chunks = _with_chunk_markers(bodies)
 
@@ -1180,13 +1191,11 @@ def classify_result(state: ChatState, result: ResultReady) -> Classification:
        limbs read the same way because they are the same fact seen from two sides: the winner's
        result released the losers' worker ids *and* moved the request out of RUNNING.
     4. Only then does the revision matter. A tracked worker on a live request that answers an older
-       revision is the amendment case, which is the one a reader should see as ``stale_revision``.
-
-    A revision *newer* than the request's is deliberately not fenced here and reaches ``Accept``:
-    it means the worker and the actor disagree about which revision is current, which is a bug
-    rather than a race, and ``state_machine.transition`` raises ``IllegalTransition`` on the
-    ``ResultReady`` the actor then appends. Fencing it quietly here would turn that loud bug into a
-    discarded result nobody investigates.
+       revision is the amendment case, which is the one a reader should see as ``stale_revision``,
+       while one that answers a *newer* revision raises. Telling a race from a bug is this
+       function's job, and a revision the chat has not reached is a caller bug exactly as an
+       unknown request is: both mean the caller and the log disagree, and neither is a result the
+       outbox may quietly throw away.
 
     Args:
         state: The chat as it stands before this result has been applied to it.
@@ -1197,7 +1206,8 @@ def classify_result(state: ChatState, result: ResultReady) -> Classification:
         lost race, the worker that lost it.
 
     Raises:
-        ValueError: If the result names a request this chat has never created.
+        ValueError: If the result names a request this chat has never created, or a revision later
+            than the one that request has reached.
     """
     request_id = result.request_id
 
@@ -1226,6 +1236,16 @@ def classify_result(state: ChatState, result: ResultReady) -> Classification:
         hedge_discard = Discard(reason="hedge_loser", worker_id=result.worker_id)
 
         return hedge_discard
+
+    revision_is_from_the_future = result.revision > request.revision
+
+    if revision_is_from_the_future:
+        future_message = (
+            f"classify_result was given a result for request {request_id} naming "
+            f"revision {result.revision} while revision {request.revision} is current"
+        )
+
+        raise ValueError(future_message)
 
     revision_is_stale = result.revision < request.revision
 

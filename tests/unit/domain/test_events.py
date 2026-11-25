@@ -1,4 +1,4 @@
-"""Table-driven tests for the 21 event types, their round trip and their cross-field rules."""
+"""Table-driven tests for the 22 event types, their round trip and their cross-field rules."""
 
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -680,7 +680,7 @@ UNKNOWN_LITERAL_CASES: list[tuple[type[BaseModel], ArgumentBuilder, str, str]] =
 
 
 def test_event_union_holds_exactly_the_expected_types() -> None:
-    """The union names exactly the 21 event types the requirement lists."""
+    """The union names exactly the 22 event types the requirement lists."""
     published_names = list(EVENT_TYPE_NAMES)
 
     missing_names: list[str] = []
@@ -797,9 +797,9 @@ EVENT_STRATEGY_CASES = build_event_strategy_cases()
 def test_generated_event_of_each_type_round_trips(
     type_name: str, event_strategy: SearchStrategy[Event], drawn: DataObject
 ) -> None:
-    """Every one of the 21 strategies draws its own type and round-trips.
+    """Every one of the 22 strategies draws its own type and round-trips.
 
-    The union strategy alone does not reach all 21 within one run's example budget, so each
+    The union strategy alone does not reach all 22 within one run's example budget, so each
     strategy is exercised on its own here.
     """
     event = drawn.draw(event_strategy)

@@ -32,6 +32,7 @@ from pydantic import ValidationError
 from chatagent.domain.chat_state import ChatState, empty, fold
 from chatagent.domain.events import (
     FIRST_CHUNK_INDEX,
+    MAX_ANSWER_LENGTH,
     MIN_CHUNK_COUNT,
     PostIntended,
     PostPart,
@@ -51,6 +52,7 @@ from chatagent.domain.policy import (
     APOLOGY_WITH_REASON,
     APOLOGY_WITHOUT_REASON,
     LINE_BREAK,
+    MIN_MAX_POST_CHARS,
     PARAGRAPH_BREAK,
     STATUS_UPDATED_PREFIX,
     STATUS_WORKING_PREFIX,
@@ -175,6 +177,27 @@ def test_the_config_defaults_are_the_policy_the_spec_names() -> None:
     assert config.max_post_chars == MAX_TEXT_LENGTH
 
 
+def test_the_post_limit_has_a_floor_a_real_platform_could_accept() -> None:
+    """A limit below ``MIN_MAX_POST_CHARS`` is refused, and the floor itself is accepted.
+
+    The floor is what keeps the chunker's output a readable post rather than one character and a
+    ``(n/m)`` marker, and it is pinned on both sides here because only the boundary distinguishes
+    ``ge`` from ``gt``.
+    """
+    with pytest.raises(ValidationError):
+        OutboxConfig(max_post_chars=MIN_MAX_POST_CHARS - 1)
+
+    at_the_floor = OutboxConfig(max_post_chars=MIN_MAX_POST_CHARS)
+
+    assert at_the_floor.max_post_chars == MIN_MAX_POST_CHARS
+
+    assert MIN_MAX_POST_CHARS == 500
+
+    default_config = OutboxConfig()
+
+    assert default_config.max_post_chars >= MIN_MAX_POST_CHARS
+
+
 def test_the_config_rejects_an_unknown_field() -> None:
     """``extra="forbid"`` is what stops a misspelled tunable from being silently ignored."""
     with pytest.raises(ValidationError):
@@ -286,6 +309,8 @@ AS_OF = datetime(2026, 5, 1, 8, 0, 0, tzinfo=UTC)
 
 A_QUESTION = "how did AAPL do?"
 
+REFUSAL_REASON = "the platform refused that text"
+
 AN_ANSWER = "It rose four percent."
 
 DEFAULT_CONFIG = OutboxConfig()
@@ -293,6 +318,8 @@ DEFAULT_CONFIG = OutboxConfig()
 PER_REQUESTER_CONFIG = evolve(DEFAULT_CONFIG, order_per_requester=True)
 
 GOLDEN_DIRECTORY = "golden"
+
+SMALLEST_LIMIT = MIN_MAX_POST_CHARS
 
 GOLDEN_ANSWER_LENGTH = 9000
 
@@ -452,6 +479,7 @@ def scripted_state(
     results: tuple[ResultReady, ...] = (),
     pending_posts: tuple[PostIntended, ...] = (),
     confirmed_keys: tuple[str, ...] = (),
+    failed_keys: tuple[str, ...] = (),
     settled_message_ids: tuple[str, ...] = (),
     failure_reasons: tuple[tuple[str, str], ...] = (),
 ) -> ChatState:
@@ -496,10 +524,12 @@ def scripted_state(
     for one_key in confirmed_keys:
         confirmed_index[one_key] = "bot-1"
 
-    settled_index: dict[str, datetime] = {}
+    failed_index: dict[str, str] = {}
 
-    for one_message_id in settled_message_ids:
-        settled_index[one_message_id] = BASE_TIME
+    for one_key in failed_keys:
+        failed_index[one_key] = REFUSAL_REASON
+
+    settled_index = frozenset(settled_message_ids)
 
     failure_index: dict[str, str] = {}
 
@@ -518,6 +548,7 @@ def scripted_state(
         results=result_index,
         pending_posts=pending_index,
         confirmed_posts=confirmed_index,
+        failed_posts=failed_index,
         settled_messages=settled_index,
         failure_reasons=failure_index,
     )
@@ -534,6 +565,7 @@ def one_request_chat(
     results: tuple[ResultReady, ...] = (),
     pending_posts: tuple[PostIntended, ...] = (),
     confirmed_keys: tuple[str, ...] = (),
+    failed_keys: tuple[str, ...] = (),
     failure_reasons: tuple[tuple[str, str], ...] = (),
 ) -> ChatState:
     """Return the simplest chat there is: one message at seq 0 and the request it created."""
@@ -555,6 +587,7 @@ def one_request_chat(
         results=results,
         pending_posts=pending_posts,
         confirmed_keys=confirmed_keys,
+        failed_keys=failed_keys,
         settled_message_ids=("m-0",),
         failure_reasons=failure_reasons,
     )
@@ -769,6 +802,42 @@ def test_an_ack_is_not_planned_again_once_its_key_is_confirmed() -> None:
     assert acks_in(plans) == []
 
 
+def test_an_ack_the_platform_refused_for_good_is_not_planned_again() -> None:
+    """A key the platform will refuse every time is as decided as one it accepted.
+
+    This is the half of ``PostFailed`` that lives in the planner. The fold takes the key out of
+    ``pending_posts``, which is what lets delivery move on, and a planner that asked only about
+    pending and confirmed keys would then see the ack as owed again: plan it, intend it under the
+    same key, have it refused again, and append that pair for ever.
+    """
+    ack_key = post_key_for("r-0", 1, "ack")
+
+    state = one_request_chat(state=RequestState.QUEUED, failed_keys=(ack_key,))
+
+    plans = plan(state, BASE_TIME, DEFAULT_CONFIG)
+
+    assert acks_in(plans) == []
+
+    assert plans == ()
+
+
+def test_an_apology_the_platform_refused_for_good_is_not_planned_again() -> None:
+    """The same rule on the other kind of post, which is the one a failed request cannot retry."""
+    apology_key = post_key_for("r-0", 1, "apology")
+
+    state = one_request_chat(
+        state=RequestState.FAILED,
+        failed_keys=(apology_key,),
+        failure_reasons=(("r-0", "timeout"),),
+    )
+
+    plans = plan(state, BASE_TIME, DEFAULT_CONFIG)
+
+    assert apologies_in(plans) == []
+
+    assert plans == ()
+
+
 def test_an_amended_request_is_not_acked_again() -> None:
     """The ack key is pinned at the first revision, so five edits still buy one reaction."""
     ack_key = post_key_for("r-0", FIRST_REVISION, "ack")
@@ -780,8 +849,53 @@ def test_an_amended_request_is_not_acked_again() -> None:
     assert acks_in(plans) == []
 
 
+def test_a_request_created_after_a_later_one_was_acked_is_still_acked() -> None:
+    """The ruling's second half: ascending seq is claimed only over the requests that existed.
+
+    Intake runs one task per burst, so a decision about an earlier message can come back after a
+    later message has already become a request and been acked. The ack that is already out cannot
+    be unsent, and the only alternative to acking this request late is never acking it at all.
+    So the inversion is allowed, and what is pinned here is that the planner neither refuses the
+    ack nor tries to reorder anything.
+    """
+    earlier_message = message_at(message_id="m-0", seq=0)
+
+    later_message = message_at(message_id="m-1", seq=1)
+
+    late_request = request_at(
+        request_id="r-0", origin_message_id="m-0", seq=0, state=RequestState.QUEUED
+    )
+
+    acked_request = request_at(
+        request_id="r-1", origin_message_id="m-1", seq=1, state=RequestState.QUEUED
+    )
+
+    later_ack_key = post_key_for("r-1", 1, "ack")
+
+    state = scripted_state(
+        messages=(earlier_message, later_message),
+        requests=(late_request, acked_request),
+        confirmed_keys=(later_ack_key,),
+        settled_message_ids=("m-0", "m-1"),
+    )
+
+    planned_acks = acks_in(plan(state, BASE_TIME, DEFAULT_CONFIG))
+
+    assert len(planned_acks) == 1
+
+    assert planned_acks[0].request_id == "r-0"
+
+    acked_seq = state.requests[planned_acks[0].request_id].seq
+
+    assert acked_seq < state.requests[make_request_id("r-1")].seq
+
+
 def test_acks_come_out_in_ascending_seq() -> None:
-    """Spec section 9 releases acks strictly by arrival order, whatever order the ids sort in."""
+    """Every ack a step releases is in arrival order, whatever order the ids sort in.
+
+    This is the half of the ack ruling the planner can keep on its own: ascending ``seq`` among
+    the requests that exist when the acks are released.
+    """
     first_message = message_at(message_id="m-9", seq=0)
 
     second_message = message_at(message_id="m-5", seq=1)
@@ -1375,7 +1489,7 @@ def bodies_without_markers(chunks: tuple[str, ...]) -> tuple[str, ...]:
 
 def test_a_short_answer_is_one_chunk_and_carries_no_marker() -> None:
     """A single post is not part of a batch, so numbering it would be noise."""
-    chunks = chunks_for(answer=AN_ANSWER, limit=100)
+    chunks = chunks_for(answer=AN_ANSWER, limit=SMALLEST_LIMIT)
 
     assert chunks == (AN_ANSWER,)
 
@@ -1383,34 +1497,38 @@ def test_a_short_answer_is_one_chunk_and_carries_no_marker() -> None:
 def test_the_chunk_marker_is_counted_inside_the_limit() -> None:
     """The suffix must not push a chunk over the limit, which a split-then-label does.
 
-    Eighteen characters at a limit of ten is the exact boundary: counting the six-character
-    suffix gives five bodies of four, four, four, four and two, so four chunks land on exactly
-    ten characters. Splitting first
-    and labelling afterwards gives two bodies of ten and eight and a first chunk of sixteen, so
-    the two implementations disagree on both the chunk count and the longest chunk.
+    The arithmetic is the same shape it was at a limit of ten, measured at the smallest limit a
+    config may now carry: counting the six-character suffix leaves bodies of 494, so four chunks
+    land on exactly the limit and the fifth is short. Splitting first and labelling afterwards
+    would give a first chunk of 506, so the two implementations disagree on both the chunk count
+    and the longest chunk.
     """
-    chunks = chunks_for(answer="x" * 18, limit=10)
+    body_budget = SMALLEST_LIMIT - len(" (5/5)")
+
+    chunks = chunks_for(answer="x" * (4 * body_budget + body_budget - 2), limit=SMALLEST_LIMIT)
 
     assert chunks == (
-        "xxxx (1/5)",
-        "xxxx (2/5)",
-        "xxxx (3/5)",
-        "xxxx (4/5)",
-        "xx (5/5)",
+        "x" * body_budget + " (1/5)",
+        "x" * body_budget + " (2/5)",
+        "x" * body_budget + " (3/5)",
+        "x" * body_budget + " (4/5)",
+        "x" * (body_budget - 2) + " (5/5)",
     )
 
-    assert len(chunks[0]) == 10
+    assert len(chunks[0]) == SMALLEST_LIMIT
 
 
 def test_a_marker_that_grows_a_digit_is_still_counted_inside_the_limit() -> None:
-    """Seventeen chunks need a wider suffix than two, and the budget has to follow it round.
+    """Eleven chunks need a wider suffix than two, and the budget has to follow it round.
 
-    Two hundred characters at a limit of twenty settles only after the assumed count has been
-    raised twice, and the chunks that carry a two-digit index land on exactly twenty characters.
+    This length settles only after the assumed count has been raised twice, because the first
+    round's ten bodies need a two-digit marker and that narrower budget then makes eleven. The
+    budget is held to the *widest* marker in the batch, so the chunk carrying the two-digit index
+    lands on exactly the limit and the one-digit ones come out a character short.
     """
-    chunks = chunks_for(answer="x" * 200, limit=20)
+    chunks = chunks_for(answer="x" * 4940, limit=SMALLEST_LIMIT)
 
-    assert len(chunks) == 17
+    assert len(chunks) == 11
 
     longest_chunk_length = 0
 
@@ -1418,13 +1536,13 @@ def test_a_marker_that_grows_a_digit_is_still_counted_inside_the_limit() -> None
         if len(one_chunk) > longest_chunk_length:
             longest_chunk_length = len(one_chunk)
 
-    assert longest_chunk_length == 20
+    assert longest_chunk_length == SMALLEST_LIMIT
 
-    assert chunks[0] == "x" * 12 + " (1/17)"
+    assert chunks[0] == "x" * 492 + " (1/11)"
 
-    assert chunks[9] == "x" * 12 + " (10/17)"
+    assert chunks[9] == "x" * 492 + " (10/11)"
 
-    assert chunks[16] == "x" * 8 + " (17/17)"
+    assert chunks[10] == "x" * 20 + " (11/11)"
 
 
 def test_a_split_at_paragraphs_keeps_each_break_with_the_chunk_before_it() -> None:
@@ -1435,14 +1553,14 @@ def test_a_split_at_paragraphs_keeps_each_break_with_the_chunk_before_it() -> No
     is the last newline before the break: the last line break and the end of the last paragraph
     are the same place, so this text cannot tell the two apart.
     """
-    answer = "a" * 10 + PARAGRAPH_BREAK + "b" * 10 + PARAGRAPH_BREAK + "c" * 10
+    answer = "a" * 250 + PARAGRAPH_BREAK + "b" * 250 + PARAGRAPH_BREAK + "c" * 250
 
-    chunks = chunks_for(answer=answer, limit=20)
+    chunks = chunks_for(answer=answer, limit=SMALLEST_LIMIT)
 
     assert chunks == (
-        "a" * 10 + PARAGRAPH_BREAK + " (1/3)",
-        "b" * 10 + PARAGRAPH_BREAK + " (2/3)",
-        "c" * 10 + " (3/3)",
+        "a" * 250 + PARAGRAPH_BREAK + " (1/3)",
+        "b" * 250 + PARAGRAPH_BREAK + " (2/3)",
+        "c" * 250 + " (3/3)",
     )
 
 
@@ -1453,63 +1571,67 @@ def test_a_split_prefers_a_paragraph_boundary_over_a_later_line_break() -> None:
     still inside the budget: the paragraph cut is then the shorter one, and a cut-at-the-last-
     newline rule would take the longer. A mutation that deleted the paragraph search entirely
     survived the paragraph test above for exactly this reason, so this text is built to separate
-    them: the budget is fifteen characters and holds the paragraph break at eight, four more
-    characters, and a lone newline at fourteen.
+    them: the budget is 494 characters and holds the paragraph break at 400, fifty more
+    characters, and a lone newline at 452.
     """
-    answer = "a" * 8 + PARAGRAPH_BREAK + "b" * 4 + LINE_BREAK + "c" * 20
+    answer = "a" * 400 + PARAGRAPH_BREAK + "b" * 50 + LINE_BREAK + "c" * 600
 
-    chunks = chunks_for(answer=answer, limit=21)
+    chunks = chunks_for(answer=answer, limit=SMALLEST_LIMIT)
 
     assert chunks == (
-        "a" * 8 + PARAGRAPH_BREAK + " (1/4)",
-        "b" * 4 + LINE_BREAK + " (2/4)",
-        "c" * 15 + " (3/4)",
-        "c" * 5 + " (4/4)",
+        "a" * 400 + PARAGRAPH_BREAK + " (1/4)",
+        "b" * 50 + LINE_BREAK + " (2/4)",
+        "c" * 494 + " (3/4)",
+        "c" * 106 + " (4/4)",
     )
 
 
 def test_a_split_falls_back_to_a_line_break() -> None:
     """With no paragraph inside the budget, the last line break is the next best cut."""
-    answer = "a" * 10 + LINE_BREAK + "b" * 10 + LINE_BREAK + "c" * 10
+    answer = "a" * 250 + LINE_BREAK + "b" * 250 + LINE_BREAK + "c" * 250
 
-    chunks = chunks_for(answer=answer, limit=20)
+    chunks = chunks_for(answer=answer, limit=SMALLEST_LIMIT)
 
     assert chunks == (
-        "a" * 10 + LINE_BREAK + " (1/3)",
-        "b" * 10 + LINE_BREAK + " (2/3)",
-        "c" * 10 + " (3/3)",
+        "a" * 250 + LINE_BREAK + " (1/3)",
+        "b" * 250 + LINE_BREAK + " (2/3)",
+        "c" * 250 + " (3/3)",
     )
 
 
 def test_a_split_falls_back_to_a_hard_cut() -> None:
     """Text with no break at all is still posted, cut at the budget rather than refused."""
-    chunks = chunks_for(answer="x" * 30, limit=20)
+    chunks = chunks_for(answer="x" * 1482, limit=SMALLEST_LIMIT)
 
     rejoined = "".join(bodies_without_markers(chunks))
 
-    assert rejoined == "x" * 30
+    assert rejoined == "x" * 1482
 
     assert len(chunks) == 3
 
 
-def test_a_limit_too_small_for_a_marker_drops_the_marker_not_the_limit() -> None:
-    """When no marker fits, the limit still holds and the text is still whole.
+def test_the_longest_answer_there_is_still_carries_its_numbering() -> None:
+    """At the smallest limit a config may carry, no answer is too long for a marker to fit.
 
-    ``max_post_chars`` is allowed down to one, and a marker for a hundred chunks needs ten
-    characters, so there are limits at which no numbering can be expressed. Overrunning the limit
-    would post something the platform refuses, and refusing to post would lose the answer, so the
-    numbering is what gives way.
+    The marker is counted inside the limit, so a small enough limit would have to give up the
+    numbering to stay under it. ``MIN_MAX_POST_CHARS`` is what makes that unreachable, and this
+    is the boundary: the longest answer the log can hold, split at the lowest limit a config can
+    ask for, still numbers every chunk and still fits.
     """
-    chunks = chunks_for(answer="x" * 100, limit=7)
+    longest_answer = "x" * MAX_ANSWER_LENGTH
 
-    assert len(chunks) == 15
+    chunks = chunks_for(answer=longest_answer, limit=SMALLEST_LIMIT)
 
-    assert every_chunk_is_marked(chunks) is False
+    assert every_chunk_is_marked(chunks) is True
 
     for one_chunk in chunks:
-        assert len(one_chunk) <= 7
+        assert len(one_chunk) <= SMALLEST_LIMIT
 
-    assert "".join(chunks) == "x" * 100
+    assert "".join(bodies_without_markers(chunks)) == longest_answer
+
+    widest_marker = f" ({len(chunks)}/{len(chunks)})"
+
+    assert len(widest_marker) < SMALLEST_LIMIT
 
 
 def test_a_post_limit_above_what_a_post_allows_is_capped() -> None:
@@ -1524,9 +1646,23 @@ def test_a_post_limit_above_what_a_post_allows_is_capped() -> None:
     assert len(chunks[0]) == MAX_TEXT_LENGTH
 
 
-CHUNKING_TEXTS = st.text(alphabet="ab\n", min_size=1, max_size=400)
+SHORT_CHUNKING_TEXTS = st.text(alphabet="ab\n", min_size=1, max_size=40)
 
-CHUNKING_LIMITS = st.integers(min_value=1, max_value=120)
+LONG_CHUNKING_TEXTS = st.text(alphabet="ab\n", min_size=MIN_MAX_POST_CHARS, max_size=5000)
+
+NUMBERED_CHUNKING_TEXTS = st.text(alphabet="ab\n", min_size=4940, max_size=5000)
+
+CHUNKING_TEXTS = st.one_of(SHORT_CHUNKING_TEXTS, LONG_CHUNKING_TEXTS, NUMBERED_CHUNKING_TEXTS)
+"""The answers the four chunking properties run over, drawn from three bands on purpose.
+
+``MIN_MAX_POST_CHARS`` refuses the limits part 1.6 drew from, and at a limit of 500 a plain
+``st.text(max_size=5000)`` is vacuous: measured at the gate's profile, the longest text it drew
+in 200 examples was 41 characters, so **no draw split at all**. The short band keeps the
+single-chunk case the marker property needs, the long band forces a split, and the third forces
+enough chunks for a two-digit marker, which the long band reached in no draw.
+"""
+
+CHUNKING_LIMITS = st.integers(min_value=MIN_MAX_POST_CHARS, max_value=MIN_MAX_POST_CHARS + 20)
 
 
 @given(CHUNKING_TEXTS, CHUNKING_LIMITS)
@@ -2026,7 +2162,7 @@ ANY_HISTORIES = st.one_of(CHAT_HISTORIES, BUSY_CHAT_HISTORIES)
 
 PLAN_OFFSETS = st.integers(min_value=-5, max_value=600)
 
-PLAN_POST_LIMITS = st.integers(min_value=1, max_value=MAX_TEXT_LENGTH)
+PLAN_POST_LIMITS = st.integers(min_value=MIN_MAX_POST_CHARS, max_value=MAX_TEXT_LENGTH)
 
 
 @slow_property
@@ -2076,7 +2212,11 @@ def test_plan_is_deterministic_on_any_state_a_history_can_reach(
 def test_plan_never_decides_a_key_that_is_already_taken_or_taken_twice(
     history: ChatHistory, offset_seconds: int, order_per_requester: bool
 ) -> None:
-    """Spec section 9's idempotency rests on this: one key, one post, decided once."""
+    """Spec section 9's idempotency rests on this: one key, one post, decided once.
+
+    A key the platform refused for good counts as decided, because ``PostFailed`` is what frees
+    it from ``pending_posts`` and nothing else would stop the planner deciding it again.
+    """
     state = fold(history.chat_id, history.events)
 
     now = HISTORY_START + timedelta(seconds=offset_seconds)
@@ -2092,6 +2232,8 @@ def test_plan_never_decides_a_key_that_is_already_taken_or_taken_twice(
             assert one_key not in state.pending_posts
 
             assert one_key not in state.confirmed_posts
+
+            assert one_key not in state.failed_posts
 
             assert one_key not in decided_keys
 
@@ -2123,7 +2265,12 @@ def test_plan_never_plans_anything_for_a_cancelled_request(
 def test_acks_are_always_planned_in_ascending_seq(
     history: ChatHistory, offset_seconds: int
 ) -> None:
-    """Spec section 9 rule 1 released strictly by seq, over every log the generators build."""
+    """The ack ruling over every log the generators build, not only the scripted states.
+
+    Every ack one call releases is in ascending ``seq``, which is the claim stated over the
+    requests a state holds. The inversion the ruling allows is between two *calls*, so no single
+    plan can show it and this property is not weakened by it.
+    """
     state = fold(history.chat_id, history.events)
 
     now = HISTORY_START + timedelta(seconds=offset_seconds)
@@ -2235,33 +2382,6 @@ def test_a_failed_request_with_no_recorded_reason_still_gets_an_apology() -> Non
     assert "(" not in planned_apologies[0].text
 
 
-def test_a_marker_still_fits_when_one_character_of_body_is_left() -> None:
-    """A budget of exactly one character is usable, so the numbering survives the tightest limit.
-
-    ``_bodies_for_marked_chunks`` gives up on the numbering when the budget the widest marker
-    leaves is below one character. Every existing case reaches that give-up through a *negative*
-    budget: a hundred chunks at a limit of seven need a ten-character marker. The boundary itself
-    was unpinned, so turning the guard into ``body_budget > MIN_TEXT_LENGTH`` passed the whole
-    suite while silently changing nine marked chunks into two unmarked ones.
-    """
-    chunks = chunks_for(answer="x" * 9, limit=7)
-
-    assert chunks == (
-        "x (1/9)",
-        "x (2/9)",
-        "x (3/9)",
-        "x (4/9)",
-        "x (5/9)",
-        "x (6/9)",
-        "x (7/9)",
-        "x (8/9)",
-        "x (9/9)",
-    )
-
-    for one_chunk in chunks:
-        assert len(one_chunk) == 7
-
-
 def test_a_requests_own_unsettled_message_does_not_hold_its_ack() -> None:
     """Only a message *ahead* of the request holds its ack, and its own is not ahead of it.
 
@@ -2303,14 +2423,14 @@ def test_an_answer_exactly_at_the_limit_is_one_unmarked_post() -> None:
     and neither is a lone marked chunk -- and every scripted case sits well short of the boundary
     or well past it.
     """
-    exact_answer = "x" * 40
+    exact_answer = "x" * SMALLEST_LIMIT
 
-    chunks = chunks_for(answer=exact_answer, limit=40)
+    chunks = chunks_for(answer=exact_answer, limit=SMALLEST_LIMIT)
 
     assert chunks == (exact_answer,)
 
-    one_character_longer = chunks_for(answer="x" * 41, limit=40)
+    one_character_longer = chunks_for(answer="x" * (SMALLEST_LIMIT + 1), limit=SMALLEST_LIMIT)
 
     assert len(one_character_longer) == 2
 
-    assert one_character_longer[0] == "x" * 34 + " (1/2)"
+    assert one_character_longer[0] == "x" * (SMALLEST_LIMIT - len(" (1/2)")) + " (1/2)"

@@ -46,6 +46,7 @@ from chatagent.domain.events import (
     IntakeDecided,
     MessageReceived,
     PostConfirmed,
+    PostFailed,
     PostIntended,
     RequestAmended,
     RequestCancelled,
@@ -87,6 +88,7 @@ from tests.builders import (
     make_message_received,
     make_outgoing_post,
     make_post_confirmed,
+    make_post_failed,
     make_post_intended,
     make_reaction,
     make_request,
@@ -143,6 +145,8 @@ WORKER_ID = "worker-1"
 FIRST_MESSAGE_ID = "m-0"
 
 FIRST_REQUEST_ID = "r-1"
+
+REFUSAL_REASON = "the platform refused that text"
 
 BASE_TIME = datetime(2026, 2, 1, tzinfo=UTC)
 
@@ -551,6 +555,21 @@ def build_post_confirmed(
         **arguments,
         post_key=post_key,
         platform_message_id=platform_message_id,
+    )
+
+    return event
+
+
+def build_post_failed(
+    index: int, post_key: str, reason: str = REFUSAL_REASON, chat_id: str = CHAT_ID
+) -> PostFailed:
+    """Return the event that gives up on one post the platform refused for good."""
+    arguments = build_base(index, chat_id)
+
+    event = make_post_failed(
+        **arguments,
+        post_key=post_key,
+        reason=reason,
     )
 
     return event
@@ -1449,28 +1468,143 @@ def test_request_for_platform_message_answers_none_for_a_post_that_answered_no_r
 
 
 def test_a_chat_state_round_trips_through_its_own_json_and_resumes() -> None:
-    """The snapshot hook: a reloaded state equals the original and carries on from its version."""
+    """The snapshot hook: a reloaded state equals the original and carries on from its version.
+
+    ``settled_messages`` is in here because it is the one index JSON cannot hold in its own
+    shape: a ``frozenset`` dumps as a list, so an empty one round-trips whatever the field's type
+    is and only a settled id proves the list comes back as a set.
+    """
     events = ingest_and_create()
 
-    events.append(build_post_intended(3, "p-ack"))
+    events.append(build_intake_decided(3))
+
+    events.append(build_post_intended(4, "p-ack"))
 
     state = folded(events)
+
+    assert state.settled_messages == frozenset([FIRST_MESSAGE_ID])
 
     dumped = state.model_dump_json()
 
     restored = ChatState.model_validate_json(dumped)
 
+    assert restored.settled_messages == frozenset([FIRST_MESSAGE_ID])
+
     assert restored == state
 
     assert restored.version == state.version
 
-    next_event = build_post_confirmed(4, "p-ack", "bot-1")
+    next_event = build_post_confirmed(5, "p-ack", "bot-1")
 
     resumed = restored.apply(next_event)
 
     directly = state.apply(next_event)
 
     assert resumed == directly
+
+
+def test_a_refused_post_leaves_the_pending_posts_with_its_reason_recorded() -> None:
+    """The whole point of the event: the key stops being pending and the log says why.
+
+    Delivery sends ``pending_posts`` oldest first and stops at a refusal, so a key the platform
+    will never accept blocks every post behind it until something takes it out of that index.
+    """
+    events = ingest_and_create()
+
+    events.append(build_post_intended(3, "p-ack"))
+
+    events.append(build_post_intended(4, "p-status", "status", FIRST_REQUEST_ID, 1))
+
+    state = folded(events)
+
+    failed = build_post_failed(5, "p-ack")
+
+    after = state.apply(failed)
+
+    assert "p-ack" not in after.pending_posts
+
+    assert after.failed_posts == {"p-ack": REFUSAL_REASON}
+
+    assert after.pending_in_order == (state.pending_posts[make_post_key("p-status")],)
+
+    assert after.version == 5
+
+
+def test_a_refused_post_does_not_move_the_request_it_was_for() -> None:
+    """A post that will never go out is not an answer that was never produced.
+
+    The refused post here is the request's own full answer, which is the case where moving the
+    request would be tempting: it is POSTED because the intention was appended, and the platform
+    refusing the send does not unsay that the answer was produced and decided on.
+    """
+    events = driven_to_posted()
+
+    state = folded(events)
+
+    request_before = state.requests[make_request_id(FIRST_REQUEST_ID)]
+
+    assert request_before.state == RequestState.POSTED
+
+    failed = build_post_failed(6, "p-full")
+
+    after = state.apply(failed)
+
+    assert after.requests[make_request_id(FIRST_REQUEST_ID)] == request_before
+
+    assert after.results == state.results
+
+    assert after.post_requests == state.post_requests
+
+
+def test_refusing_a_post_that_is_not_pending_is_a_state_error() -> None:
+    """There is nothing to give up on until a post has been intended."""
+    state = folded(ingest_and_create())
+
+    event = build_post_failed(3, "p-ack")
+
+    with pytest.raises(StateError):
+        state.apply(event)
+
+
+def test_refusing_the_same_post_twice_is_a_state_error() -> None:
+    """The second refusal is refused rather than absorbed, exactly as a second confirmation is.
+
+    Both events close one key, and the fold's rule for both is that the key must be open. An
+    actor cannot produce this pair: it appends ``PostFailed`` only for a key ``deliver`` reported
+    as permanently refused, and ``deliver`` only ever reports a key it found pending. So a second
+    one in the log means the log is corrupted, which is what ``StateError`` says. Absorbing it
+    would make ``failed_posts`` hold whichever reason came last for reasons nobody chose.
+    """
+    events = ingest_and_create()
+
+    events.append(build_post_intended(3, "p-ack"))
+
+    events.append(build_post_failed(4, "p-ack"))
+
+    state = folded(events)
+
+    repeated = build_post_failed(5, "p-ack", "a different excuse")
+
+    with pytest.raises(StateError):
+        state.apply(repeated)
+
+    assert state.failed_posts == {"p-ack": REFUSAL_REASON}
+
+
+def test_confirming_a_post_that_was_refused_is_a_state_error() -> None:
+    """The last corner of "a key is pending, confirmed or refused, and never two of those"."""
+    events = ingest_and_create()
+
+    events.append(build_post_intended(3, "p-ack"))
+
+    events.append(build_post_failed(4, "p-ack"))
+
+    state = folded(events)
+
+    late_confirmation = build_post_confirmed(5, "p-ack", "bot-1")
+
+    with pytest.raises(StateError):
+        state.apply(late_confirmation)
 
 
 def test_confirming_a_post_that_is_not_pending_is_a_state_error() -> None:
@@ -3697,12 +3831,12 @@ def test_an_empty_chat_has_settled_no_messages_and_holds_no_pending_posts() -> N
     """Both new indexes start empty, like every other index on an empty chat."""
     state = empty(make_chat_id(CHAT_ID))
 
-    assert state.settled_messages == {}
+    assert state.settled_messages == frozenset()
 
     assert state.pending_in_order == ()
 
 
-def test_a_decision_settles_every_message_in_its_burst_at_the_event_time() -> None:
+def test_a_decision_settles_every_message_in_its_burst() -> None:
     """A burst is settled as a unit, which is what makes it a burst rather than three messages."""
     state = empty(make_chat_id(CHAT_ID))
 
@@ -3716,10 +3850,30 @@ def test_a_decision_settles_every_message_in_its_burst_at_the_event_time() -> No
 
     state = state.apply(decision)
 
-    assert sorted(state.settled_messages) == [FIRST_MESSAGE_ID, "m-1", "m-2"]
+    assert state.settled_messages == frozenset([FIRST_MESSAGE_ID, "m-1", "m-2"])
 
-    for one_message_id in state.settled_messages:
-        assert state.settled_messages[one_message_id] == decision.at
+
+def test_settling_one_message_keeps_every_message_already_settled() -> None:
+    """The set accumulates, which nothing else in the suite pins.
+
+    Measured on the mapping this field used to be and again on the set: a handler that keeps only
+    the ids its own event names passes every other test in this file, in ``test_policy`` and in
+    the outbox properties. What it costs is an ack -- a message that settled in an earlier event
+    reads as undecided again, so every later request's ack is held for the full ``ack_wait_s``.
+    """
+    state = empty(make_chat_id(CHAT_ID))
+
+    state = state.apply(build_message_received(1, build_message(FIRST_MESSAGE_ID, 0)))
+
+    state = state.apply(build_message_received(2, build_message("m-1", 1)))
+
+    state = state.apply(build_chatter_ignored(3))
+
+    assert state.settled_messages == frozenset([FIRST_MESSAGE_ID])
+
+    state = state.apply(build_intake_decided_over(4, ("m-1",)))
+
+    assert state.settled_messages == frozenset([FIRST_MESSAGE_ID, "m-1"])
 
 
 def test_ignored_chatter_settles_the_message_it_names() -> None:
@@ -3732,11 +3886,16 @@ def test_ignored_chatter_settles_the_message_it_names() -> None:
 
     state = state.apply(ignored)
 
-    assert state.settled_messages == {FIRST_MESSAGE_ID: ignored.at}
+    assert state.settled_messages == frozenset([FIRST_MESSAGE_ID])
 
 
-def test_deciding_twice_about_one_message_keeps_the_first_time_it_settled() -> None:
-    """Intake deciding again does not make a message settle later than it did."""
+def test_deciding_twice_about_one_message_settles_it_once() -> None:
+    """Intake deciding again adds nothing: the set already holds the answer to the only question.
+
+    The field was a mapping of settled times until part B1, and its own handler had a rule for
+    this case, keeping the earlier time. Nothing ever read a time -- the release policy asks only
+    whether an id is in here -- so the case is now the set's own idempotence and the rule is gone.
+    """
     state = empty(make_chat_id(CHAT_ID))
 
     state = state.apply(build_message_received(1, build_message(FIRST_MESSAGE_ID, 0)))
@@ -3751,7 +3910,9 @@ def test_deciding_twice_about_one_message_keeps_the_first_time_it_settled() -> N
 
     assert second_decision.at > first_decision.at
 
-    assert state.settled_messages == {FIRST_MESSAGE_ID: first_decision.at}
+    assert state.settled_messages == frozenset([FIRST_MESSAGE_ID])
+
+    assert state.version == 3
 
 
 def test_a_collected_burst_settles_nothing_on_its_own() -> None:
@@ -3762,7 +3923,7 @@ def test_a_collected_burst_settles_nothing_on_its_own() -> None:
 
     state = state.apply(build_burst_collected(2))
 
-    assert state.settled_messages == {}
+    assert state.settled_messages == frozenset()
 
     assert state.version == 2
 

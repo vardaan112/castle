@@ -1,6 +1,7 @@
 """Enforces the repo conventions by parsing every source file with ast."""
 
 import ast
+import fnmatch
 import importlib
 import pathlib
 import pkgutil
@@ -40,6 +41,10 @@ OPAQUE_DYNAMIC_IMPORT_RULE = "dynamic import whose module name is not a string l
 MODEL_COPY_UPDATE_RULE = (
     "model_copy(update=...) does not re-validate the replaced fields, use domain.fields.evolve"
 )
+
+DATACLASS_DECORATOR_NAME = "dataclasses.dataclass"
+
+UNFROZEN_DATACLASS_RULE = "dataclass is not frozen, the code that passes it around assumes it is"
 
 DOMAIN_BANNED_DECORATORS = {
     "types.coroutine": "domain: no generator-based coroutine",
@@ -613,6 +618,118 @@ def collect_model_copy_update_violations(relative_path: str, tree: ast.Module) -
     return found_violations
 
 
+def dataclass_decorator_keywords(
+    decorator: ast.expr, alias_table: dict[str, str]
+) -> list[ast.keyword] | None:
+    """Return the keywords one ``@dataclass`` decorator was given, or None for any other decorator.
+
+    Both spellings reach here: a bare ``@dataclass`` carries no keywords, and ``@dataclass(...)``
+    carries its own. The name is resolved through the alias table, so ``import dataclasses as dc``
+    and ``from dataclasses import dataclass as frozen_record`` are both recognised.
+
+    Args:
+        decorator: One entry of a class's decorator list.
+        alias_table: The file's import aliases, as ``collect_import_aliases`` builds them.
+
+    Returns:
+        The decorator's keywords when it is ``dataclasses.dataclass``, and None otherwise.
+    """
+    named_node = decorator
+
+    given_keywords: list[ast.keyword] = []
+
+    if isinstance(decorator, ast.Call):
+        named_node = decorator.func
+
+        given_keywords = list(decorator.keywords)
+
+    decorator_chain = dotted_chain_for_node(named_node)
+
+    if decorator_chain is None:
+        return None
+
+    resolved_name = resolve_dotted_name(alias_table, decorator_chain)
+
+    if resolved_name != DATACLASS_DECORATOR_NAME:
+        return None
+
+    return given_keywords
+
+
+def keywords_declare_frozen(given_keywords: list[ast.keyword]) -> bool:
+    """Report whether a ``@dataclass`` decorator's keywords say ``frozen=True`` outright.
+
+    Anything the scanner cannot read as a literal True counts as not frozen, so
+    ``@dataclass(**options)`` and ``@dataclass(frozen=FLAG)`` both fail rather than pass quietly.
+
+    Args:
+        given_keywords: The keywords the decorator was called with.
+
+    Returns:
+        True only when one keyword is literally ``frozen=True``.
+    """
+    for one_keyword in given_keywords:
+        keyword_is_frozen = one_keyword.arg == "frozen"
+
+        if not keyword_is_frozen:
+            continue
+
+        given_value = one_keyword.value
+
+        if not isinstance(given_value, ast.Constant):
+            continue
+
+        if given_value.value is True:
+            return True
+
+    return False
+
+
+def collect_unfrozen_dataclass_violations(
+    relative_path: str, tree: ast.Module, alias_table: dict[str, str]
+) -> list[Violation]:
+    """Return a violation for every dataclass in one package file that is not declared frozen.
+
+    The repo's outcome values — ``Accept``, ``Discard``, ``RetryAfter``, ``PermanentFailure``,
+    ``DeliveryOutcome`` — are dataclasses rather than Pydantic models, so the frozen-model check
+    cannot see them, and the code that passes them around relies on their being immutable.
+
+    Args:
+        relative_path: The file's path relative to the source tree root.
+        tree: The file's parsed module.
+        alias_table: The file's import aliases.
+
+    Returns:
+        One violation per class whose ``@dataclass`` decorator does not say ``frozen=True``.
+    """
+    found_violations: list[Violation] = []
+
+    all_nodes = ast.walk(tree)
+
+    for node in all_nodes:
+        if not isinstance(node, ast.ClassDef):
+            continue
+
+        for one_decorator in node.decorator_list:
+            given_keywords = dataclass_decorator_keywords(one_decorator, alias_table)
+
+            if given_keywords is None:
+                continue
+
+            class_is_frozen = keywords_declare_frozen(given_keywords)
+
+            if class_is_frozen:
+                continue
+
+            rule_text = f"{UNFROZEN_DATACLASS_RULE}: {node.name}"
+
+            one_violation = Violation(relative_path, node.lineno, rule_text)
+
+            found_violations.append(one_violation)
+
+    return found_violations
+
+
 def collect_domain_decorator_violations(
     relative_path: str, tree: ast.Module, alias_table: dict[str, str]
 ) -> list[Violation]:
@@ -790,6 +907,12 @@ def scan_source_text(relative_path: str, source_text: str) -> list[Violation]:
         model_copy_violations = collect_model_copy_update_violations(relative_path, tree)
 
         found_violations.extend(model_copy_violations)
+
+        dataclass_violations = collect_unfrozen_dataclass_violations(
+            relative_path, tree, alias_table
+        )
+
+        found_violations.extend(dataclass_violations)
 
     file_is_adapter = path_is_in_adapters(relative_path)
 
@@ -1588,6 +1711,8 @@ SCANNED_TEST_FILE_NAMES = [
     "histories.py",
     "strategies.py",
     "outbox_harness.py",
+    "outbox_spines.py",
+    "orphan_tasks.py",
     "conftest.py",
 ]
 
@@ -1707,6 +1832,95 @@ def test_bare_model_copy_is_allowed() -> None:
     bare_violations = scan_source_text(WORKER_PATH, bare_text)
 
     assert bare_violations == []
+
+
+UNFROZEN_DATACLASS_SNIPPETS = [
+    "from dataclasses import dataclass\n\n\n@dataclass\nclass Outcome:\n    value: int\n",
+    "from dataclasses import dataclass\n\n\n@dataclass()\nclass Outcome:\n    value: int\n",
+    (
+        "from dataclasses import dataclass\n\n\n@dataclass(frozen=False)\n"
+        "class Outcome:\n    value: int\n"
+    ),
+    "import dataclasses\n\n\n@dataclasses.dataclass\nclass Outcome:\n    value: int\n",
+    (
+        "from dataclasses import dataclass as record\n\n\n@record(slots=True)\n"
+        "class Outcome:\n    value: int\n"
+    ),
+    (
+        "from dataclasses import dataclass\n\nOPTIONS = {}\n\n\n@dataclass(**OPTIONS)\n"
+        "class Outcome:\n    value: int\n"
+    ),
+]
+
+FROZEN_DATACLASS_SNIPPETS = [
+    (
+        "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\n"
+        "class Outcome:\n    value: int\n"
+    ),
+    (
+        "import dataclasses\n\n\n@dataclasses.dataclass(frozen=True, slots=True)\n"
+        "class Outcome:\n    value: int\n"
+    ),
+    (
+        "from dataclasses import dataclass as record\n\n\n@record(frozen=True)\n"
+        "class Outcome:\n    value: int\n"
+    ),
+    "from typing import NamedTuple\n\n\nclass Outcome(NamedTuple):\n    value: int\n",
+]
+
+
+@pytest.mark.parametrize("source_text", UNFROZEN_DATACLASS_SNIPPETS)
+def test_an_unfrozen_dataclass_is_caught(source_text: str) -> None:
+    """Every spelling of a mutable dataclass has to be named, not only the bare decorator."""
+    found_violations = scan_source_text(WORKER_PATH, source_text)
+
+    failure_message = f"this unfrozen dataclass was not caught: {source_text!r}"
+
+    assert len(found_violations) == 1, failure_message
+
+    reported_rule = found_violations[0].rule
+
+    assert reported_rule.startswith(UNFROZEN_DATACLASS_RULE)
+
+    assert reported_rule.endswith("Outcome")
+
+
+@pytest.mark.parametrize("source_text", FROZEN_DATACLASS_SNIPPETS)
+def test_a_frozen_dataclass_is_not_caught(source_text: str) -> None:
+    """A dataclass that says frozen=True, and a class that is no dataclass, both pass."""
+    found_violations = scan_source_text(WORKER_PATH, source_text)
+
+    failure_message = f"this class was wrongly reported: {source_text!r} gave {found_violations}"
+
+    assert found_violations == [], failure_message
+
+
+def test_an_unfrozen_dataclass_is_caught_in_an_adapter() -> None:
+    """The rule holds at the edge too, like the model_copy rule and unlike the clock bans.
+
+    ``scan_source_text`` returns early for an adapter, because an adapter is the one place a clock
+    or a uuid is allowed. Immutability has no such exemption: ``DeliveryOutcome`` and its three
+    siblings cross from ``outbox`` into the adapters, so a mutable one at the edge is the same
+    defect as a mutable one in the middle.
+    """
+    adapter_text = (
+        "from dataclasses import dataclass\n\n\n@dataclass\nclass Sent:\n    value: int\n"
+    )
+
+    found_violations = scan_source_text(ADAPTER_PATH, adapter_text)
+
+    failure_message = f"an unfrozen dataclass in an adapter was not caught: {found_violations}"
+
+    assert len(found_violations) == 1, failure_message
+
+
+def test_an_unfrozen_dataclass_outside_the_package_is_not_scanned() -> None:
+    """The rule is about ``src/``: a test helper's own dataclasses are not held to it here."""
+    helper_text = "from dataclasses import dataclass\n\n\n@dataclass\nclass Case:\n    value: int\n"
+
+    found_violations = scan_source_text("histories.py", helper_text)
+
+    assert found_violations == []
 
 
 def test_scanned_test_directories_have_no_violations() -> None:
@@ -2001,6 +2215,253 @@ def test_every_coverage_gate_pattern_matches_a_file_that_exists() -> None:
     assert unmatched == [], failure_message
 
 
+ADAPTERS_SOURCE_DIRECTORY = "src/chatagent/adapters"
+
+ADAPTER_COVERAGE_OMIT_REASONS = {
+    "gateway_web.py": (
+        "the WebSocket ChatGateway talks to a real platform, so it is tested by "
+        "tests/contracts/gateway_contract.py against MemoryGateway instead of by line coverage"
+    ),
+    "market_massive.py": (
+        "the Massive MarketData adapter calls a paid HTTP API, so its behaviour is pinned by the "
+        "market fake and by live-marked tests rather than by coverage of the real client"
+    ),
+    "model_anthropic.py": (
+        "the Anthropic ModelClient calls the network and costs money per run, so the recorded and "
+        "scripted model adapters carry the 100% bar in its place"
+    ),
+    "store_redpanda.py": (
+        "the Redpanda EventStore needs a broker, so the SQLite and memory stores carry the 100% "
+        "bar and tests/contracts/event_store_contract.py carries the behaviour"
+    ),
+}
+"""Why each adapter is outside the 100% bar, keyed by file name.
+
+The reasons live here rather than in ``KNOWN_LIMITS.md`` because this is the only form a test can
+hold in both directions: an omit added without a reason fails below, and a reason left behind for a
+file that is no longer omitted fails too. A prose row cannot do either, and would itself need a
+test to notice when it went stale.
+"""
+
+
+def read_coverage_omit_patterns() -> list[str]:
+    """Return every path pattern coverage is told to leave out of its measurement.
+
+    Returns:
+        One pattern per entry of ``[tool.coverage.run] omit`` in pyproject.toml.
+    """
+    source_root = find_source_tree_root()
+
+    repo_root = source_root.parent
+
+    config_path = repo_root / "pyproject.toml"
+
+    config_text = config_path.read_text(encoding="utf-8")
+
+    config_table = tomllib.loads(config_text)
+
+    coverage_run_table = config_table["tool"]["coverage"]["run"]
+
+    declared_patterns: list[str] = list(coverage_run_table["omit"])
+
+    return declared_patterns
+
+
+def find_adapter_source_paths() -> list[str]:
+    """Return every Python file under the adapters package, as a repo-relative posix path.
+
+    Returns:
+        One path per adapter module, sorted, with ``__pycache__`` left out.
+    """
+    source_root = find_source_tree_root()
+
+    repo_root = source_root.parent
+
+    adapters_root = repo_root / ADAPTERS_SOURCE_DIRECTORY
+
+    collected_paths: list[str] = []
+
+    for one_path in sorted(adapters_root.rglob("*.py")):
+        relative_path = one_path.relative_to(repo_root)
+
+        relative_parts = list(relative_path.parts)
+
+        if "__pycache__" in relative_parts:
+            continue
+
+        collected_paths.append(relative_path.as_posix())
+
+    return collected_paths
+
+
+def path_matches_any_pattern(relative_path: str, patterns: list[str]) -> bool:
+    """Report whether one file path matches any of the given coverage patterns.
+
+    Coverage matches its own patterns against absolute paths, and every pattern in use here begins
+    with ``*/``, so matching the repo-relative path with ``fnmatch`` gives the same answer.
+
+    Args:
+        relative_path: The file's repo-relative posix path.
+        patterns: The include or omit patterns to try.
+
+    Returns:
+        True as soon as one pattern matches.
+    """
+    for one_pattern in patterns:
+        pattern_matches = fnmatch.fnmatchcase(relative_path, one_pattern)
+
+        if pattern_matches:
+            return True
+
+    return False
+
+
+def classify_adapter_coverage(
+    adapter_paths: list[str], include_patterns: list[str], omit_patterns: list[str]
+) -> tuple[list[str], list[str]]:
+    """Split the adapters into the ones nothing mentions and the ones coverage is told to skip.
+
+    Args:
+        adapter_paths: Every adapter file, as repo-relative posix paths.
+        include_patterns: The patterns the Makefile's 100% gates include.
+        omit_patterns: The patterns pyproject.toml tells coverage to omit.
+
+    Returns:
+        The paths named by neither list, and the file names of those the omit list covers.
+    """
+    unlisted_paths: list[str] = []
+
+    omitted_names: list[str] = []
+
+    for one_path in adapter_paths:
+        file_name = one_path.rsplit("/", 1)[-1]
+
+        path_is_omitted = path_matches_any_pattern(one_path, omit_patterns)
+
+        if path_is_omitted:
+            omitted_names.append(file_name)
+
+            continue
+
+        path_is_included = path_matches_any_pattern(one_path, include_patterns)
+
+        if path_is_included:
+            continue
+
+        unlisted_paths.append(one_path)
+
+    return unlisted_paths, omitted_names
+
+
+def test_every_adapter_is_either_held_at_a_hundred_percent_or_omitted() -> None:
+    """Hold the adapters gate in the direction the include-pattern test cannot see.
+
+    The sibling test above asks whether every pattern in the list matches a file. This asks the
+    converse: whether every file is in a list. Dropping ``store_sqlite.py`` from the Makefile's
+    include list leaves both the coverage gate and the whole suite green, because what is left
+    still matches a file and nothing anywhere says which files were supposed to be there. That is
+    the same silent-slip failure ``CLAUDE.md`` warns about, one door along.
+
+    An adapter is allowed out of the 100% bar only by being in coverage's ``omit`` list with a
+    reason in ``ADAPTER_COVERAGE_OMIT_REASONS``, so a new network adapter has to say what covers it
+    instead.
+    """
+    adapter_paths = find_adapter_source_paths()
+
+    assert len(adapter_paths) > 0, "the adapters package holds no Python file; has it moved?"
+
+    include_patterns = read_coverage_include_patterns()
+
+    omit_patterns = read_coverage_omit_patterns()
+
+    unlisted_paths, omitted_names = classify_adapter_coverage(
+        adapter_paths, include_patterns, omit_patterns
+    )
+
+    unlisted_failure = (
+        f"these adapters are in neither a 100% coverage gate nor coverage's omit list, so nothing "
+        f"holds them to any bar: {unlisted_paths}"
+    )
+
+    assert unlisted_paths == [], unlisted_failure
+
+    unexplained_names: list[str] = []
+
+    for one_name in omitted_names:
+        if one_name not in ADAPTER_COVERAGE_OMIT_REASONS:
+            unexplained_names.append(one_name)
+
+    unexplained_failure = (
+        f"these adapters are omitted from coverage with no reason recorded, so nobody knows what "
+        f"covers them instead: {unexplained_names}. Add a row to ADAPTER_COVERAGE_OMIT_REASONS."
+    )
+
+    assert unexplained_names == [], unexplained_failure
+
+    stale_names: list[str] = []
+
+    for one_name in ADAPTER_COVERAGE_OMIT_REASONS:
+        if one_name not in omitted_names:
+            stale_names.append(one_name)
+
+    stale_failure = (
+        f"these reasons explain an omission that is no longer in pyproject.toml, so the table is "
+        f"describing a tree that has moved on: {stale_names}"
+    )
+
+    assert stale_names == [], stale_failure
+
+
+def test_the_adapter_coverage_check_catches_an_adapter_nobody_listed() -> None:
+    """A planted adapter in neither list has to be named, or the test above proves nothing."""
+    planted_paths = [
+        "src/chatagent/adapters/clock_fake.py",
+        "src/chatagent/adapters/planted_unlisted.py",
+    ]
+
+    include_patterns = ["*/adapters/clock_fake.py"]
+
+    omit_patterns = ["*/chatagent/adapters/gateway_web.py"]
+
+    unlisted_paths, omitted_names = classify_adapter_coverage(
+        planted_paths, include_patterns, omit_patterns
+    )
+
+    assert unlisted_paths == ["src/chatagent/adapters/planted_unlisted.py"]
+
+    assert omitted_names == []
+
+
+def test_the_adapter_coverage_check_reads_an_omission_as_covered() -> None:
+    """An omitted adapter is not unlisted: it is reported for a reason instead."""
+    planted_paths = ["src/chatagent/adapters/gateway_web.py"]
+
+    include_patterns = ["*/adapters/clock_fake.py"]
+
+    omit_patterns = ["*/chatagent/adapters/gateway_web.py"]
+
+    unlisted_paths, omitted_names = classify_adapter_coverage(
+        planted_paths, include_patterns, omit_patterns
+    )
+
+    assert unlisted_paths == []
+
+    assert omitted_names == ["gateway_web.py"]
+
+
+def test_the_adapter_coverage_check_matches_a_whole_package_glob() -> None:
+    """A gate that includes the whole package covers every file in it, not none of them."""
+    planted_paths = ["src/chatagent/adapters/store_sqlite.py"]
+
+    include_patterns = ["*/chatagent/adapters/*"]
+
+    unlisted_paths, omitted_names = classify_adapter_coverage(planted_paths, include_patterns, [])
+
+    assert unlisted_paths == []
+
+    assert omitted_names == []
+
+
 def read_active_decision_literals() -> list[tuple[int, str]]:
     """Return every double-quoted literal an Active decision row claims the code posts.
 
@@ -2110,6 +2571,8 @@ LEDGER_NAMES_NOT_IN_THE_TREE: dict[str, str] = {
     "CapWords": "a PEP 8 naming style, not a symbol",
     "Error": "the suffix ruff's N818 asks for, not a class this repo defines",
     "collect_ignore": "pytest's own hook, named as one way a guardrail suite could be emptied",
+    "pytest_plugins": "pytest's own config key, named by the row explaining why it was not used",
+    "pytest_runtest_teardown(trylast=True)": "pytest's own hook, named as the exit for a limit",
     "PytestDeprecationWarning": "pytest's class, named by the row that configured the warning away",
     "Union[...]": "typing's spelling, recorded as the one this repo rejected",
     "types.UnionType": "a standard library type the row reasons about",

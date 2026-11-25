@@ -6,6 +6,10 @@ import pathlib
 import pytest
 from hypothesis import HealthCheck, settings
 
+from tests.orphan_tasks import fail_on_unretrieved_task_exception
+
+__all__ = ["fail_on_unretrieved_task_exception"]
+
 DEFAULT_PROFILE_NAME = "default"
 
 DEEP_PROFILE_NAME = "deep"
