@@ -46,6 +46,7 @@ from chatagent.workers.worker import (
     TURN_LIMIT,
     WORKER_SYSTEM_PROMPT,
     Steer,
+    SteerAck,
     SteerQueue,
     Worker,
     WorkerAnswer,
@@ -117,14 +118,36 @@ def message_from(sender: str, text: str, seq: int) -> ChatMessage:
     return built
 
 
+class SteerRecorder:
+    """Collects the revisions one run says it has steered to, in the order it says them."""
+
+    def __init__(self) -> None:
+        """Start with nothing recorded."""
+        self.revisions: list[Revision] = []
+
+    def __call__(self, revision: Revision) -> None:
+        """Record one revision a run has moved to.
+
+        Args:
+            revision: The revision the run is now answering.
+        """
+        self.revisions.append(revision)
+
+
 def job_for(
     question: str,
     tickers: tuple[str, ...],
     revision: int,
     messages: tuple[ChatMessage, ...],
     worker_number: int,
+    steer_applied: SteerAck | None = None,
 ) -> WorkerJob:
     """Return the job one run is given."""
+    acknowledge = steer_applied
+
+    if acknowledge is None:
+        acknowledge = SteerRecorder()
+
     built = WorkerJob(
         chat_id=CHAT,
         request_id=make_request_id(f"req_0001_0000000{worker_number}"),
@@ -132,6 +155,7 @@ def job_for(
         revision=Revision(revision),
         spec=spec_for(question, tickers),
         recent_messages=messages,
+        steer_applied=acknowledge,
     )
 
     return built
@@ -938,8 +962,56 @@ async def test_a_steer_changes_the_revision_the_answer_is_reported_at() -> None:
     assert steer_block.text == steer_text(amended, Revision(2))
 
 
+async def test_a_steer_is_acknowledged_at_the_boundary_it_was_read_at() -> None:
+    """The actor learns the steer landed when the run really takes it, not when it was handed over.
+
+    The acknowledgement comes before the answer, because the whole point of it is that the chat
+    can say it is working on the new question while the work is still going.
+    """
+    amended = spec_for("make it the last five years for NVDA", ("NVDA",))
+
+    recorder = SteerRecorder()
+
+    messages = (message_from("alice", NVDA_QUESTION, 0),)
+
+    job = job_for(NVDA_QUESTION, ("NVDA",), 1, messages, 0, recorder)
+
+    model = ScriptedModel((quote_turn("call-1", "NVDA"), text_turn("Five years, as asked.")))
+
+    parts = parts_on(model, FETCH_LATENCY_SECONDS)
+
+    running = asyncio.ensure_future(parts.worker.run(job))
+
+    await parts.market.first_read_started.wait()
+
+    parts.worker.steer(job.worker_id, amended, Revision(2))
+
+    assert recorder.revisions == [], "the steer was acknowledged before the run had read it"
+
+    outcome = await finished(parts.clock, running)
+
+    assert isinstance(outcome, WorkerAnswer)
+
+    assert recorder.revisions == [Revision(2)]
+
+
+async def test_a_run_that_reads_no_steer_acknowledges_nothing() -> None:
+    """A run nobody steered must not report a steer, or the log would claim one that never was."""
+    recorder = SteerRecorder()
+
+    messages = (message_from("alice", NVDA_QUESTION, 0),)
+
+    job = job_for(NVDA_QUESTION, ("NVDA",), 1, messages, 0, recorder)
+
+    parts = parts_for((quote_turn("call-1", "NVDA"), text_turn("done")), NO_LATENCY)
+
+    await parts.worker.run(job)
+
+    assert recorder.revisions == []
+
+
 def test_steering_a_worker_that_is_not_running_is_refused() -> None:
-    """Part 6.3's caller needs to know a steer missed, because then it must restart instead."""
+    """A steer aimed at no live run is refused rather than swallowed and silently lost."""
     parts = parts_for((text_turn("done"),), NO_LATENCY)
 
     landed = parts.worker.steer(

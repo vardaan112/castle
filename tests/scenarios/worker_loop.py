@@ -10,6 +10,9 @@ The rendered file is ``runner.py``'s three sections plus two of its own: the too
 request made, with the cache hit beside each, and how many reads the market really served. Neither
 is visible in the chat, and the fetched-once claim is only legible if a reader can see both.
 ``UPDATE_GOLDEN=1`` rewrites the goldens exactly as it does for the other suites.
+
+``model_latency_seconds`` makes a model call take clock time, which is what lets a scenario put a
+steer in a worker's queue with no boundary left to read it at.
 """
 
 from dataclasses import dataclass
@@ -30,7 +33,9 @@ from chatagent.domain.events import Event, ToolCalled
 from chatagent.domain.ids import MessageId, make_user_id
 from chatagent.domain.policy import OutboxConfig
 from chatagent.intake.rules import IntakeConfig
+from chatagent.ports.clock import Clock
 from chatagent.ports.model import (
+    ModelClient,
     ModelRequest,
     ModelResponse,
     TextBlock,
@@ -54,12 +59,14 @@ from tests.scenarios.runner import (
     SCENARIO_START,
     check_rendered,
     render_run,
+    resolve_reply,
 )
 from tests.scenarios.scenario import At, timeline_of
 
 __all__ = [
     "MODEL_STEP_COUNT",
     "QUOTE_TOOL",
+    "SleepingModel",
     "WorkerScenario",
     "WorkerScenarioRun",
     "check_worker_golden",
@@ -96,6 +103,45 @@ NOTHING_PENDING = 0
 SOME_INPUT_TOKENS = 120
 
 SOME_OUTPUT_TOKENS = 40
+
+NO_MODEL_LATENCY = 0.0
+
+
+class SleepingModel:
+    """A model client that spends clock time before answering, over any other client.
+
+    It exists so that a scenario can put a steer into a worker's queue while the worker is inside
+    a model call. The time is spent on the injected clock, so the wait is virtual and exact.
+    """
+
+    def __init__(self, clock: Clock, inner: ModelClient, seconds: float) -> None:
+        """Hold the clock to spend time on, the client to defer to, and how long each call takes.
+
+        Args:
+            clock: The only place time is spent.
+            inner: The client that decides what to answer.
+            seconds: How long every call takes.
+        """
+        self._clock = clock
+
+        self._inner = inner
+
+        self._seconds = seconds
+
+    async def create(self, request: ModelRequest) -> ModelResponse:
+        """Spend this call's time and then serve it.
+
+        Args:
+            request: The call the worker built.
+
+        Returns:
+            Whatever the inner client answers.
+        """
+        await self._clock.sleep(self._seconds)
+
+        response = await self._inner.create(request)
+
+        return response
 
 
 def _line_starting_with(request: ModelRequest, prefix: str) -> str:
@@ -236,6 +282,8 @@ class WorkerScenario:
 
     fetch_latency_seconds: float
 
+    model_latency_seconds: float = NO_MODEL_LATENCY
+
 
 @dataclass(frozen=True)
 class WorkerScenarioRun:
@@ -283,7 +331,12 @@ def _say_it(
         actor: The actor that owns the chat.
         labels: The label table, which this step may add to.
     """
-    message = gateway.inject(SCENARIO_CHAT, make_user_id(step.user), step.text, None)
+    reply_to: MessageId | None = None
+
+    if step.reply_to is not None:
+        reply_to = resolve_reply(actor.state, labels, step.reply_to)
+
+    message = gateway.inject(SCENARIO_CHAT, make_user_id(step.user), step.text, reply_to)
 
     if step.label is not None:
         labels[step.label] = message.message_id
@@ -467,8 +520,15 @@ async def run_worker_scenario(scenario: WorkerScenario) -> WorkerScenarioRun:
 
     model = ScriptedModel(tuple(steps))
 
+    client: ModelClient = model
+
+    model_is_slow = scenario.model_latency_seconds > NO_MODEL_LATENCY
+
+    if model_is_slow:
+        client = SleepingModel(clock, model, scenario.model_latency_seconds)
+
     worker = Worker(
-        model,
+        client,
         ToolRunner(TOOL_DEFINITIONS),
         market,
         FakePortfolios(),

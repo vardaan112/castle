@@ -50,6 +50,7 @@ from chatagent.actor.effects import (
     RequestSlot,
     RunIntakeModel,
     StartWorker,
+    SteerWorker,
     WakeAt,
 )
 from chatagent.actor.inputs import (
@@ -61,11 +62,12 @@ from chatagent.actor.inputs import (
     Tick,
     WorkerErrored,
     WorkerReported,
+    WorkerSteeredInput,
 )
 from chatagent.domain.chat_state import ChatState, empty
 from chatagent.domain.errors import IllegalTransition, StateError
 from chatagent.domain.events import FailureReason
-from chatagent.domain.ids import ChatId, MessageId, RequestId, Seq, WorkerId
+from chatagent.domain.ids import ChatId, MessageId, RequestId, Revision, Seq, WorkerId
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import CostClass
 from chatagent.outbox.outbox import deliver
@@ -85,6 +87,7 @@ __all__ = [
     "IntakeRunner",
     "PassThroughDebouncer",
     "SlotManager",
+    "SteerSink",
     "WorkerRunner",
 ]
 
@@ -149,6 +152,15 @@ class IntakeRunner(Protocol):
         ...
 
 
+type SteerSink = Callable[[WorkerId, Revision], None]
+"""Where a worker says it has applied a steer, which is the actor's own acknowledgement sink.
+
+It is handed to ``steer`` rather than taken at construction for the same reason the other sinks
+are: one runner serves every chat in the process, and the acknowledgement has to reach the actor
+that owns this request.
+"""
+
+
 @runtime_checkable
 class WorkerRunner(Protocol):
     """Runs one worker to its answer or its failure, and never posts or appends anything."""
@@ -165,6 +177,19 @@ class WorkerRunner(Protocol):
 
         Raises:
             asyncio.CancelledError: If the actor cancelled this worker, which records nothing.
+        """
+        ...
+
+    def steer(self, steer: SteerWorker, applied: SteerSink) -> None:
+        """Queue an amendment for every named run to read at its next tool boundary.
+
+        It returns nothing, because a steer that missed needs no answer: the run it missed is
+        about to report an answer at the revision it did see, and that stale report is what sends
+        the request back to the queue.
+
+        Args:
+            steer: The request, the runs to reach, and the spec and revision they should take on.
+            applied: Called with a worker id and a revision when that run really applies a steer.
         """
         ...
 
@@ -302,7 +327,7 @@ def _request_id_of(actor_input: ActorInput) -> str:
     Returns:
         The request id, or a placeholder when the input names no request.
     """
-    if isinstance(actor_input, SlotGranted | WorkerReported | WorkerErrored):
+    if isinstance(actor_input, SlotGranted | WorkerReported | WorkerErrored | WorkerSteeredInput):
         return actor_input.request_id
 
     names_no_request = MISSING_FIELD
@@ -319,7 +344,7 @@ def _revision_of(actor_input: ActorInput) -> str:
     Returns:
         The revision, or a placeholder when the input names no revision.
     """
-    if isinstance(actor_input, WorkerReported | WorkerErrored):
+    if isinstance(actor_input, WorkerReported | WorkerErrored | WorkerSteeredInput):
         return str(actor_input.revision)
 
     names_no_revision = MISSING_FIELD
@@ -895,6 +920,11 @@ class ChatActor:
 
             return
 
+        if isinstance(effect, SteerWorker):
+            self._steer_workers(effect)
+
+            return
+
         if isinstance(effect, Deliver):
             self._start_delivery()
 
@@ -1045,6 +1075,39 @@ class ChatActor:
 
         for one_worker_id in effect.worker_ids:
             self._slots.release(self._chat_id, one_worker_id)
+
+    def _steer_workers(self, effect: SteerWorker) -> None:
+        """Hand one amendment to the runs still on this request.
+
+        No slot is released and no task is cancelled: the runs keep their slots because they keep
+        running, which is the whole difference between a steer and a restart.
+
+        Args:
+            effect: The request, the runs to reach, and what they should now be answering.
+        """
+        acknowledge = partial(self._worker_steered, effect.request_id)
+
+        self._workers.steer(effect, acknowledge)
+
+    def _worker_steered(
+        self, request_id: RequestId, worker_id: WorkerId, revision: Revision
+    ) -> None:
+        """Put one worker's acknowledgement of a steer on the queue.
+
+        It is called from inside the worker's own task, at the tool boundary where the steer was
+        read, so it only submits: whether the acknowledgement is still current is ``decide``'s to
+        judge against the state at the moment it comes off the queue.
+
+        Args:
+            request_id: The request the steered run belongs to.
+            worker_id: The run that applied the steer.
+            revision: The revision that run is now answering.
+        """
+        acknowledgement = WorkerSteeredInput(
+            request_id=request_id, revision=revision, worker_id=worker_id
+        )
+
+        self.submit(acknowledgement)
 
     def _start_delivery(self) -> None:
         """Send the posts the log now says are pending, in one delivery at a time.

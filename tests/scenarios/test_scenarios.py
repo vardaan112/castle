@@ -63,6 +63,9 @@ from tests.scenarios.test_model_intake_scenarios import (
     EVERY_SCENARIO as EVERY_MODEL_SCENARIO,
 )
 from tests.scenarios.test_multi_scenarios import EVERY_SCENARIO as EVERY_MULTI_SCENARIO
+from tests.scenarios.test_steering_scenarios import (
+    EVERY_SCENARIO as EVERY_STEERING_SCENARIO,
+)
 from tests.scenarios.test_worker_scenarios import (
     EVERY_SCENARIO as EVERY_WORKER_SCENARIO,
 )
@@ -107,9 +110,14 @@ AMEND_MID_RUN_RESTART = Scenario(
     name="amend_mid_run_restart",
     steps=(
         At(t_seconds=0.0, user="alice", text=LAST_YEAR, label="q1"),
-        At(t_seconds=5.0, user="alice", text=FIVE_YEARS, reply_to="ack:q1"),
+        At(t_seconds=3.0, user="alice", text=FIVE_YEARS, reply_to="ack:q1"),
     ),
 )
+"""Alice narrows her own question three seconds in, which is sooner than a steer is worth.
+
+The symbols never change, so the run's age is the only reason it restarts. ``amend_restart`` is
+the half where the symbols change instead.
+"""
 
 AMEND_TOO_LATE = Scenario(
     name="amend_too_late",
@@ -671,8 +679,8 @@ def test_every_golden_on_disk_belongs_to_a_scenario() -> None:
     """A golden left behind by a renamed scenario is a file nobody reads, so it fails here.
 
     One directory holds every suite's goldens — this one, part 4.4's multi-chat one, 5.2's
-    model-intake one and 6.2's worker one — so
-    both are asked what they are named before a file is called an orphan.
+    model-intake one, 6.2's worker one and 6.3's steering one — so
+    all of them are asked what they are named before a file is called an orphan.
     """
     named: list[str] = []
 
@@ -687,6 +695,9 @@ def test_every_golden_on_disk_belongs_to_a_scenario() -> None:
 
     for one_worker_scenario in EVERY_WORKER_SCENARIO:
         named.append(one_worker_scenario.name)
+
+    for one_steering_scenario in EVERY_STEERING_SCENARIO:
+        named.append(one_steering_scenario.name)
 
     directory = golden_path("probe").parent
 

@@ -51,6 +51,7 @@ from chatagent.domain.events import (
     ResultReady,
     WorkerFailed,
     WorkerStarted,
+    WorkerSteered,
 )
 from chatagent.domain.ids import (
     FIRST_REVISION,
@@ -92,6 +93,7 @@ __all__ = [
     "goldens_are_being_rewritten",
     "labelled",
     "render_run",
+    "resolve_reply",
     "run_scenario",
 ]
 
@@ -128,6 +130,7 @@ REQUEST_EVENT_TYPES = (
     RequestUnblocked,
     RequestRequeued,
     WorkerStarted,
+    WorkerSteered,
     WorkerFailed,
     ResultReady,
     ResultDiscarded,
@@ -142,6 +145,7 @@ LOGGED_EVENT_TYPES = (
     "RequestUnblocked",
     "RequestRequeued",
     "WorkerStarted",
+    "WorkerSteered",
     "WorkerFailed",
     "ResultReady",
     "ResultDiscarded",
@@ -255,7 +259,7 @@ def _answer_message_id(state: ChatState, origin_message_id: MessageId) -> Messag
     raise AssertionError(f"no answer has been posted for the question in {origin_message_id}")
 
 
-def _resolve_reply(state: ChatState, labels: dict[str, MessageId], reference: str) -> MessageId:
+def resolve_reply(state: ChatState, labels: dict[str, MessageId], reference: str) -> MessageId:
     """Return the platform message one ``reply_to`` reference names.
 
     Args:
@@ -385,7 +389,7 @@ def _say_it(
     reply_to: MessageId | None = None
 
     if step.reply_to is not None:
-        reply_to = _resolve_reply(actor.state, labels, step.reply_to)
+        reply_to = resolve_reply(actor.state, labels, step.reply_to)
 
     message = gateway.inject(SCENARIO_CHAT, make_user_id(step.user), step.text, reply_to)
 
@@ -606,6 +610,11 @@ def _event_detail(event: Event) -> str:
 
         return started_detail
 
+    if isinstance(event, WorkerSteered):
+        steered_detail = f"worker={event.worker_id}"
+
+        return steered_detail
+
     if isinstance(event, WorkerFailed):
         failed_detail = (
             f"attempt={event.attempt} reason={event.reason} will_retry={event.will_retry}"
@@ -729,7 +738,9 @@ def _log_revision(event: Event) -> str:
 
         return amended_revision
 
-    if isinstance(event, WorkerStarted | WorkerFailed | ResultReady | ResultDiscarded):
+    if isinstance(
+        event, WorkerStarted | WorkerSteered | WorkerFailed | ResultReady | ResultDiscarded
+    ):
         carried_revision = f" rev={event.revision}"
 
         return carried_revision

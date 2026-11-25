@@ -1,14 +1,15 @@
 """The worker's tool loop: one request, one model conversation, and the revision it answered at.
 
-Each turn drains the steer queue at the tool boundary, asks the model once, and runs every tool the
-model asked for together. A turn that asks for no tool is the answer. A provider failure becomes a
-failure the chat can decide to retry; a cancellation is re-raised untouched, because the actor
-cancels only work nobody wants and an apology for it would be worse than silence. Sixteen turns is
-a hard cap until part 6.5's budgets arrive.
+Each turn drains the steer queue at the tool boundary, says so through the job's acknowledgement,
+asks the model once, and runs every tool it asked for together. A turn that asks for no tool is the
+answer. A provider failure becomes a failure the chat can decide to retry; a cancellation is
+re-raised untouched, because the actor cancels only work nobody wants and an apology for it would
+be worse than silence. Sixteen turns is a hard cap until part 6.5's budgets arrive.
 """
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import resources
 from typing import Literal
@@ -56,6 +57,7 @@ __all__ = [
     "WORKER_SYSTEM_PROMPT",
     "WORKER_TOOL_CHOICE",
     "Steer",
+    "SteerAck",
     "SteerQueue",
     "Worker",
     "WorkerAnswer",
@@ -284,12 +286,23 @@ class WorkerConfig:
             raise ValueError(temperature_message)
 
 
+type SteerAck = Callable[[Revision], None]
+"""Where a run says it has applied a steer, called with the revision it is now answering.
+
+A plain callable rather than a named port: ``workers`` sits below ``actor``, so it cannot name the
+input this becomes, and the only thing it has to say is which revision it has moved to.
+"""
+
+
 @dataclass(frozen=True)
 class WorkerJob:
     """One request to answer, as the worker needs it: the spec, the revision and the chat around it.
 
     It is the worker's own shape rather than the actor's ``StartWorker`` and ``ChatContext``,
     because ``workers`` sits below ``actor`` in the import layering and may not name either.
+
+    ``steer_applied`` is called at the boundary a steer was read at, never when one was handed
+    over: a run that answers before it reads its queue has applied nothing and says nothing.
     """
 
     chat_id: ChatId
@@ -303,6 +316,8 @@ class WorkerJob:
     spec: RequestSpec
 
     recent_messages: tuple[ChatMessage, ...]
+
+    steer_applied: SteerAck
 
 
 @dataclass(frozen=True)
@@ -689,8 +704,8 @@ class Worker:
             revision: The revision the amendment produced.
 
         Returns:
-            True when the run was still going and took it, False when there was nothing to steer,
-            which is what tells part 6.3's caller to restart instead.
+            True when the run was still going and took it, False when there was nothing left to
+            steer. A caller learns that a steer was *read* from the acknowledgement instead.
         """
         queue = self._steer_queues.get(worker_id)
 
@@ -725,7 +740,7 @@ class Worker:
             self._steer_queues.pop(job.worker_id, None)
 
     async def _answer(self, job: WorkerJob, steers: SteerQueue) -> WorkerOutcome:
-        """Run the loop: steer, ask, run tools, repeat until an answer or the cap.
+        """Run the loop: steer and say so, ask, run tools, repeat until an answer or the cap.
 
         Args:
             job: The request, the revision and the chat around it.
@@ -767,6 +782,8 @@ class Worker:
                 steer_block = TextBlock(text=steer_text(spec, revision))
 
                 messages.append(ModelMessage(role="user", content=(steer_block,)))
+
+                job.steer_applied(revision)
 
             request = build_worker_request(tuple(messages), self._config)
 

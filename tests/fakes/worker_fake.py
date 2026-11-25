@@ -8,18 +8,22 @@ question and per attempt, so a retry and an exhausted budget are both reachable 
 
 Cancellation is spec section 8's: the ``CancelledError`` is counted here for a test to read and
 then re-raised untouched, and the fake reports nothing at all. Nothing it counts reaches the log.
+
+Steering is the fourth property. This fake's whole run is one tool boundary, so a run still
+spending its time takes the amendment at once and answers the steered revision, and one whose time
+is spent is refused.
 """
 
 import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from chatagent.actor.chat_actor import ChatContext
-from chatagent.actor.effects import StartWorker
+from chatagent.actor.chat_actor import ChatContext, SteerSink
+from chatagent.actor.effects import StartWorker, SteerWorker
 from chatagent.actor.inputs import WorkerErrored, WorkerReported
 from chatagent.domain.events import FailureReason
-from chatagent.domain.ids import WorkerId
-from chatagent.domain.requests import CostClass
+from chatagent.domain.ids import Revision, WorkerId
+from chatagent.domain.requests import CostClass, RequestSpec
 from chatagent.ports.clock import Clock
 from chatagent.ports.ids import IdGen
 
@@ -29,6 +33,7 @@ __all__ = [
     "MEDIUM_SECONDS",
     "QUICK_SECONDS",
     "FakeWorkerRunner",
+    "LiveRun",
     "ScriptedFailure",
     "answer_for",
 ]
@@ -48,6 +53,15 @@ DURATION_BY_COST_CLASS: Mapping[CostClass, float] = {
 FIRST_ATTEMPT = 1
 
 NO_TOOL_CALLS = ()
+
+
+@dataclass
+class LiveRun:
+    """One run of this fake that has not finished yet, and the revision it is now answering."""
+
+    spec: RequestSpec
+
+    revision: Revision
 
 
 @dataclass(frozen=True)
@@ -117,6 +131,10 @@ class FakeWorkerRunner:
 
         self.cancelled: list[WorkerId] = []
 
+        self.steers_refused: list[WorkerId] = []
+
+        self._live_runs: dict[WorkerId, LiveRun] = {}
+
     async def run(self, start: StartWorker, context: ChatContext) -> WorkerReported | WorkerErrored:
         """Spend this request's time and then answer it, or fail the way the script says.
 
@@ -138,19 +156,29 @@ class FakeWorkerRunner:
 
         duration = self._duration_for(question, start.spec.cost_class)
 
+        self._live_runs[start.worker_id] = LiveRun(spec=start.spec, revision=start.revision)
+
         try:
             await self._clock.sleep(duration)
         except asyncio.CancelledError:
             self.cancelled.append(start.worker_id)
 
+            self._live_runs.pop(start.worker_id)
+
             raise
+
+        finished_run = self._live_runs.pop(start.worker_id)
+
+        answered_spec = finished_run.spec
+
+        answered_revision = finished_run.revision
 
         scripted = self._failure_for(question, start.attempt)
 
         if scripted is not None:
             failed = WorkerErrored(
                 request_id=start.request_id,
-                revision=start.revision,
+                revision=answered_revision,
                 worker_id=start.worker_id,
                 attempt=start.attempt,
                 reason=scripted.reason,
@@ -159,11 +187,11 @@ class FakeWorkerRunner:
 
             return failed
 
-        answer = answer_for(question, start.revision)
+        answer = answer_for(answered_spec.question, answered_revision)
 
         reported = WorkerReported(
             request_id=start.request_id,
-            revision=start.revision,
+            revision=answered_revision,
             worker_id=start.worker_id,
             attempt=start.attempt,
             answer=answer,
@@ -172,6 +200,31 @@ class FakeWorkerRunner:
         )
 
         return reported
+
+    def steer(self, steer: SteerWorker, applied: SteerSink) -> None:
+        """Take one amendment into every named run that is still spending its time.
+
+        The whole of this fake's run is one tool boundary, so a run that is still going applies
+        the steer at once and says so. A run whose time is already spent is past its last boundary
+        and is recorded as refused, which leaves its stale answer to be fenced.
+
+        Args:
+            steer: The request, the runs to reach, and the spec and revision to take on.
+            applied: Where this fake says a run really applied the steer.
+        """
+        for one_worker_id in steer.worker_ids:
+            live_run = self._live_runs.get(one_worker_id)
+
+            if live_run is None:
+                self.steers_refused.append(one_worker_id)
+
+                continue
+
+            live_run.spec = steer.spec
+
+            live_run.revision = steer.revision
+
+            applied(one_worker_id, steer.revision)
 
     def _duration_for(self, question: str, cost_class: CostClass) -> float:
         """Return how long this question takes to answer.
