@@ -37,8 +37,16 @@ key the other kind of send has already taken. The gateway refused those rather t
 them, so there was no send for the platform to fail, and a budget quietly eaten by a typo in a
 test's ``reply_to`` would mean the retry that test was really writing never happens. A repeat
 ``post_key`` of the same kind is the other: it is answered from the record without reaching the
-platform at all, so it cannot fail either. The order inside the critical section is therefore:
-refuse what is permanently wrong, replay what is already sent, spend one armed failure, then send.
+platform at all, so it cannot fail either.
+
+**Two budgets, for the two sides of a send.** ``fail_next`` raises before anything is minted or
+recorded, which models a platform that never saw the message. ``fail_after_accept_next`` records
+the entry, the key and the id and raises after, which models a platform that took the message and
+an answer that was lost on the way back — the one failure a retry can turn into a duplicate, and
+the one a network gateway cannot avoid by accident. The order inside the critical section is
+therefore: refuse what is permanently wrong, replay what is already sent, spend one armed failure,
+send, then lose the answer if one is armed. Both budgets reach ``post`` and ``react`` alike, and a
+call with both armed spends only the first: there was no accepted send for the second to lose.
 
 **The lock, and what a racing test can and cannot show.** ``post`` and ``react`` hold one
 gateway-wide ``asyncio.Lock`` around a critical section that is a plain synchronous method.
@@ -74,9 +82,10 @@ test as well, which makes every space in it part of the format.
 **Known limits, recorded rather than defended.** A message is "seen" gateway-wide rather than per
 chat, so a post in one chat may quote a message from another. Nothing in this system posts across
 chats, and the check that would catch it needs a branch no test here could reach honestly.
-``fail_next`` replaces whatever budget was left rather than adding to it, and a count of zero or
-less arms nothing. The millionth message of one gateway widens the six-digit field and breaks the
-string ordering, which is the limit ``ids_fake`` records for its own counter.
+``fail_next`` and ``fail_after_accept_next`` each replace whatever budget was left rather than
+adding to it, and a count of zero or less arms nothing. The millionth message of one gateway
+widens the six-digit field and breaks the string ordering, which is the limit ``ids_fake`` records
+for its own counter.
 """
 
 import asyncio
@@ -109,7 +118,12 @@ from chatagent.domain.messages import (
     Reaction,
 )
 from chatagent.ports.clock import Clock
-from chatagent.ports.gateway import ChatGateway, GatewayError, RejectedSendError
+from chatagent.ports.gateway import (
+    ChatGateway,
+    GatewayError,
+    RejectedSendError,
+    TransientSendError,
+)
 
 __all__ = [
     "BOT_SENDER",
@@ -357,6 +371,8 @@ class MemoryGateway:
 
         self._armed_errors: list[GatewayError] = []
 
+        self._armed_lost_answers: list[TransientSendError] = []
+
         self._send_lock = asyncio.Lock()
 
     def inject(
@@ -442,6 +458,8 @@ class MemoryGateway:
                 reaction has already taken this ``post_key``.
             GatewayError: Whatever ``fail_next`` armed, when a failure is still armed and this
                 call is a send rather than a replay.
+            TransientSendError: Whatever ``fail_after_accept_next`` armed, raised after this send
+                has been recorded in full.
         """
         async with self._send_lock:
             message_id = self._post_while_locked(post)
@@ -459,6 +477,8 @@ class MemoryGateway:
                 post has already taken this ``post_key``.
             GatewayError: Whatever ``fail_next`` armed, when a failure is still armed and this
                 call is a send rather than a replay.
+            TransientSendError: Whatever ``fail_after_accept_next`` armed, raised after this send
+                has been recorded in full.
         """
         async with self._send_lock:
             self._react_while_locked(reaction)
@@ -482,6 +502,29 @@ class MemoryGateway:
             armed_errors.append(error)
 
         self._armed_errors = armed_errors
+
+    def fail_after_accept_next(self, count: int) -> None:
+        """Arm the next ``count`` sends to be recorded and *then* raise.
+
+        This is the opposite order from ``fail_next``, and it models the opposite failure: the
+        platform took the message and the answer carrying its id was lost. So the entry, the key
+        and the new id are all in place before the raise, and a retry under the same key is
+        answered from the record. The error is always a ``TransientSendError`` with no guidance,
+        because a retry is both safe and worth it, and whatever the platform might have advised
+        was lost with the answer.
+
+        Args:
+            count: How many of the next sends are accepted and then raise. Zero or less arms
+                nothing, exactly as in ``fail_next``.
+        """
+        armed_lost_answers: list[TransientSendError] = []
+
+        for _one_lost_answer in range(count):
+            one_error = TransientSendError()
+
+            armed_lost_answers.append(one_error)
+
+        self._armed_lost_answers = armed_lost_answers
 
     def transcript(self) -> tuple[TranscriptEntry, ...]:
         """Return every delivery, post and reaction this gateway has recorded.
@@ -514,14 +557,9 @@ class MemoryGateway:
         cannot be cancelled part way through either, so a cancelled task cannot leave a key
         recorded with no entry in the transcript.
 
-        Cancellation was never the only way to reach that shape, though, and the earlier wording
-        claimed more than it had. The write order used to record the key first and append the entry
-        second, so **anything** that made the entry fail to build left a key recorded for a post the
-        chat never saw — and the retry of that key then returned an id for a message that does not
-        exist. Reproduced with a clock returning a naive instant. The entry is now built first and
-        the state mutated afterwards, which removes the shape rather than defending it. What the
-        key record holds is that entry, so the order is no longer a thing to remember: there is
-        nothing to record a key as until the entry exists.
+        The entry is built before any state is mutated, and the key record holds that entry, so a
+        key can never name a post the chat never saw: there is nothing to record a key as until the
+        entry exists. That makes the write order a type error rather than something to remember.
 
         Args:
             post: What to send, carrying the key that fences it.
@@ -533,6 +571,7 @@ class MemoryGateway:
             RejectedSendError: If ``reply_to`` names a message this gateway has not seen, or if a
                 reaction has already taken this ``post_key``.
             GatewayError: Whatever ``fail_next`` armed, when this call is a real send.
+            TransientSendError: Whatever ``fail_after_accept_next`` armed, after recording.
         """
         self._check_message_is_known(post.reply_to)
 
@@ -566,6 +605,8 @@ class MemoryGateway:
 
         self._seen_message_ids.add(message_id)
 
+        self._spend_one_lost_answer()
+
         return message_id
 
     def _react_while_locked(self, reaction: Reaction) -> None:
@@ -578,6 +619,7 @@ class MemoryGateway:
             RejectedSendError: If the reaction names a message this gateway has not seen, or if a
                 post has already taken this ``post_key``.
             GatewayError: Whatever ``fail_next`` armed, when this call is a real send.
+            TransientSendError: Whatever ``fail_after_accept_next`` armed, after recording.
         """
         self._check_message_is_known(reaction.message_id)
 
@@ -604,6 +646,8 @@ class MemoryGateway:
         )
 
         self._entries_by_post_key[reaction.post_key] = entry
+
+        self._spend_one_lost_answer()
 
     def _check_key_kind_matches(
         self, already_sent: TranscriptEntry, sending_kind: SendKind
@@ -667,6 +711,25 @@ class MemoryGateway:
             return
 
         armed_error = self._armed_errors.pop(0)
+
+        raise armed_error
+
+    def _spend_one_lost_answer(self) -> None:
+        """Raise one armed lost answer, if a test armed any, and spend it.
+
+        Every caller reaches this *after* its entry, its key and its id are recorded, so the send
+        it loses is one the platform kept. Only a real send gets here at all: a replay returns
+        from the record above, and a refusal raises before it.
+
+        Raises:
+            TransientSendError: The oldest unspent failure ``fail_after_accept_next`` armed.
+        """
+        armed_count = len(self._armed_lost_answers)
+
+        if armed_count == 0:
+            return
+
+        armed_error = self._armed_lost_answers.pop(0)
 
         raise armed_error
 

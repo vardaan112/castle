@@ -3,8 +3,10 @@
 ``tests/contracts/gateway_contract.py`` holds every promise the ``ChatGateway`` port makes, and
 the memory gateway is one parameter of it. What is left here is what only this adapter promises:
 that it stamps time from the clock it was handed, that its platform ids come from one shared
-counter in a format that sorts, that ``fail_next`` scripts failures for a retry test, and that
-``render_transcript`` renders a chat a human can check.
+counter in a format that sorts, that ``fail_next`` and ``fail_after_accept_next`` script the two
+sides of a failed send for a retry test, and that ``render_transcript`` renders a chat a human can
+check. The retry *promise* itself is the contract's, so what is pinned here is how the two budgets
+are spent and what the gateway knows afterwards.
 
 The golden rendering at the end of the module pins a product surface. Scenarios and reports print
 it and a person reads it to see whether the bot answered the right question, so the expected text
@@ -917,6 +919,144 @@ async def test_a_negative_scripted_count_fails_nothing() -> None:
     )
 
     gateway.fail_next(NEGATIVE_FAILURE_COUNT, TransientSendError(None))
+
+    await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    assert len(entries_of_kind(gateway, POST_KIND)) == 1
+
+
+async def test_a_lost_answer_leaves_the_send_recorded_and_the_budget_spent_per_real_send() -> None:
+    """The budget is spent by sends the platform kept, and a replay is not one of them.
+
+    Two are armed and three calls are made. The first is accepted and lost, the second is the retry
+    of the same key and must come back normally, and the third carries a new key and takes the
+    second armed failure. The middle call is the one that matters: a gateway spending the budget
+    before it looked up the key would fail every retry of a lost answer and the outbox would never
+    get past it.
+    """
+    _clock, gateway = open_gateway()
+
+    await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="what is AAPL doing?", reply_to=None
+    )
+
+    gateway.fail_after_accept_next(SCRIPTED_FAILURE_COUNT)
+
+    with pytest.raises(TransientSendError) as raised:
+        await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    assert raised.value.retry_after is None
+
+    accepted_entries = entries_of_kind(gateway, POST_KIND)
+
+    assert len(accepted_entries) == 1
+
+    retried_id = await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    assert retried_id == accepted_entries[0].message_id
+
+    assert len(entries_of_kind(gateway, POST_KIND)) == 1
+
+    with pytest.raises(TransientSendError):
+        await post_one(gateway, "r-2:1:full", "NVDA is flat.", None)
+
+    assert len(entries_of_kind(gateway, POST_KIND)) == 2
+
+
+async def test_a_pre_send_failure_wins_over_a_lost_answer_and_leaves_it_armed() -> None:
+    """The two budgets coexist, and the send that never happened cannot also be lost.
+
+    ``fail_next`` models a platform that never saw the message, so it raises first and nothing is
+    recorded; the lost answer stays armed for the next send, which really is accepted. A gateway
+    spending both on one call would report a message in the chat that is not there.
+    """
+    _clock, gateway = open_gateway()
+
+    await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="what is AAPL doing?", reply_to=None
+    )
+
+    gateway.fail_next(1, RejectedSendError("the platform is read only"))
+
+    gateway.fail_after_accept_next(1)
+
+    with pytest.raises(RejectedSendError):
+        await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    assert entries_of_kind(gateway, POST_KIND) == []
+
+    with pytest.raises(TransientSendError):
+        await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    assert len(entries_of_kind(gateway, POST_KIND)) == 1
+
+
+async def test_a_post_whose_answer_was_lost_is_a_message_this_gateway_has_seen() -> None:
+    """The platform kept the message, so a later post may quote it.
+
+    The id is handed out and recorded before the raise, which is what makes this true. A gateway
+    adding the id only on the way out would refuse a quote of a message that is in the chat, and
+    the refusal would be the permanent one.
+    """
+    _clock, gateway = open_gateway()
+
+    await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="what is AAPL doing?", reply_to=None
+    )
+
+    gateway.fail_after_accept_next(1)
+
+    with pytest.raises(TransientSendError):
+        await post_one(gateway, "r-1:1:fast", "on it", None)
+
+    lost_entry = entries_of_kind(gateway, POST_KIND)[0]
+
+    quoting_id = await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", lost_entry.message_id)
+
+    post_entries = entries_of_kind(gateway, POST_KIND)
+
+    assert len(post_entries) == 2
+
+    assert post_entries[1].reply_to == lost_entry.message_id
+
+    assert quoting_id != lost_entry.message_id
+
+
+async def test_arming_lost_answers_replaces_the_budget_it_finds() -> None:
+    """Arming again sets the budget rather than adding to it, exactly as ``fail_next`` does.
+
+    Two are armed and then one, so one send is lost and the next comes back normally. A gateway
+    adding to the budget would lose a send that the later arming meant to let through, and the
+    extra failure would read as the retry under test rather than as the arming.
+    """
+    _clock, gateway = open_gateway()
+
+    await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="what is AAPL doing?", reply_to=None
+    )
+
+    gateway.fail_after_accept_next(SCRIPTED_FAILURE_COUNT)
+
+    gateway.fail_after_accept_next(1)
+
+    with pytest.raises(TransientSendError):
+        await post_one(gateway, "r-1:1:fast", "on it", None)
+
+    await post_one(gateway, "r-2:1:full", "AAPL is up 1.2%.", None)
+
+    assert len(entries_of_kind(gateway, POST_KIND)) == 2
+
+
+@pytest.mark.parametrize("armed_count", [0, NEGATIVE_FAILURE_COUNT])
+async def test_a_zero_or_negative_lost_answer_count_arms_nothing(armed_count: int) -> None:
+    """Zero or less arms nothing here too, so the next send goes out and comes back."""
+    _clock, gateway = open_gateway()
+
+    await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="what is AAPL doing?", reply_to=None
+    )
+
+    gateway.fail_after_accept_next(armed_count)
 
     await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
 

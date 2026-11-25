@@ -23,13 +23,14 @@ from datetime import UTC, datetime
 import pytest
 
 from chatagent.adapters.clock_fake import FakeClock
-from chatagent.adapters.gateway_memory import BOT_SENDER, MemoryGateway
+from chatagent.adapters.gateway_memory import BOT_SENDER, MemoryGateway, TranscriptEntry
 from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.domain.chat_state import ChatState, empty
 from chatagent.domain.events import PostConfirmed, PostIntended
 from chatagent.domain.fields import evolve
 from chatagent.domain.ids import (
     MessageId,
+    PostKey,
     make_chat_id,
     make_message_id,
     make_post_key,
@@ -247,6 +248,27 @@ def bot_entry_count(gateway: MemoryGateway) -> int:
     counted = len(posted_texts(gateway))
 
     return counted
+
+
+def the_entry_under(gateway: MemoryGateway, post_key: PostKey) -> TranscriptEntry:
+    """Return the single transcript entry the gateway recorded under one post key.
+
+    Finding exactly one is part of what the caller is asking: a key the gateway recorded twice is
+    the duplicate post these tests exist to rule out, and it fails here rather than later.
+    """
+    matching: list[TranscriptEntry] = []
+
+    for one_entry in gateway.transcript():
+        if one_entry.post_key != post_key:
+            continue
+
+        matching.append(one_entry)
+
+    assert len(matching) == 1, f"expected one entry under {post_key}, found {len(matching)}"
+
+    found_entry = matching[0]
+
+    return found_entry
 
 
 async def test_an_empty_outbox_delivers_nothing() -> None:
@@ -901,3 +923,72 @@ async def test_a_permanent_rejection_mid_batch_names_that_post_and_keeps_the_ear
     assert outcome.halted_by == expected_failure
 
     assert posted_texts(gateway) == ["first"]
+
+
+async def test_a_send_accepted_then_failed_mid_batch_resumes_with_no_duplicate() -> None:
+    """A lost answer to the batch's *second* post must not put that post in the chat twice.
+
+    Every other failure test here refuses a send the platform never took, where nothing landed and
+    stopping costs nothing. This one has the platform take the second post and lose the answer, so
+    its key is still pending and the resumed delivery sends it again. What keeps the chat clean is
+    the gateway's own record, and what this pins is that delivery leans on it: one "second" in the
+    transcript, and a confirmation carrying the id the lost send minted rather than a fresh one. The
+    failure is armed while the delivery is parked in its pacing gap, so the post before it is a real
+    send by ``deliver`` rather than a replay of one the test made first.
+    """
+    clock = FakeClock(BASE_TIME)
+
+    gateway = MemoryGateway(clock)
+
+    ids = SeededIdGen(ID_SEED)
+
+    posts = [
+        status_post(number=1, text="first", reply_to=None),
+        status_post(number=2, text="second", reply_to=None),
+        status_post(number=3, text="third", reply_to=None),
+    ]
+
+    chat_state = pending_state(posts)
+
+    delivery = asyncio.ensure_future(deliver(chat_state, gateway, clock, ids, GATE_CONFIG))
+
+    await clock.run_until_idle()
+
+    assert posted_texts(gateway) == ["first"]
+
+    gateway.fail_after_accept_next(ONE_FAILURE)
+
+    await clock.advance(DEFAULT_GAP_SECONDS)
+
+    first_outcome = await delivery
+
+    assert isinstance(first_outcome.halted_by, RetryAfter)
+
+    assert len(first_outcome.confirmations) == 1
+
+    assert first_outcome.confirmations[0].post_key == posts[0].post_key
+
+    assert posted_texts(gateway) == ["first", "second"]
+
+    accepted_entry = the_entry_under(gateway, posts[1].post_key)
+
+    state_after_first = apply_confirmations(chat_state, first_outcome.confirmations)
+
+    assert len(state_after_first.pending_posts) == 2
+
+    recorder = RecordingClock(clock)
+
+    second_outcome = await deliver(state_after_first, gateway, recorder, ids, GATE_CONFIG)
+
+    assert second_outcome.halted_by is None
+
+    assert posted_texts(gateway) == ["first", "second", "third"]
+
+    resumed_keys: list[str] = []
+
+    for one_confirmation in second_outcome.confirmations:
+        resumed_keys.append(one_confirmation.post_key)
+
+    assert resumed_keys == [posts[1].post_key, posts[2].post_key]
+
+    assert second_outcome.confirmations[0].platform_message_id == accepted_entry.message_id

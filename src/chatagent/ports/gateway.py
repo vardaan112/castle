@@ -12,11 +12,11 @@ crash between the first two leaves a post that will be retried under the same ke
 the caller, is what makes that retry safe.
 
 **A send that raises must either have reached nobody, or have recorded its key.** This is what
-makes a retry safe, and it is the half the contract suite does not yet check: its idempotency tests
-all replay a send that returned normally. An adapter that recorded the key only after a successful
-round trip would be reading the rest of this docstring correctly and would still post twice when a
-request times out after the platform accepted it. The in-memory gateway satisfies the rule
-structurally, by spending an armed failure before it mints or records anything.
+makes a retry safe. An adapter that recorded the key only after a successful round trip would be
+reading the rest of this docstring correctly and would still post twice when a request times out
+after the platform accepted it. ``tests/contracts/gateway_contract.py`` checks both halves on every
+gateway: its refusal tests assert the record did not grow, and its harness can arm a send the
+platform takes before the answer is lost, which is the half that costs a duplicate in the chat.
 
 The seen keys are **one namespace, not one per kind**. A key carries one send, so a key a post has
 used is refused for a reaction and the other way round, as a `RejectedSendError`. `SPEC.md` gives
@@ -115,6 +115,11 @@ class ChatGateway(Protocol):
         nothing the second time. That is what makes the outbox's retry safe after a crash between
         ``PostIntended`` and ``PostConfirmed``.
 
+        A raise does not weaken that promise. If ``post`` raises after the platform accepted the
+        send, a later call with the same ``post_key`` returns the original id and does not send
+        again. An adapter that cannot tell an accepted send from a refused one has to make the
+        platform answer the question, which is what a platform-side idempotency key is for.
+
         Args:
             post: What to send, carrying the key that fences it.
 
@@ -131,6 +136,10 @@ class ChatGateway(Protocol):
 
     async def react(self, reaction: Reaction) -> None:
         """Attach one emoji to a message, at most once per ``post_key``.
+
+        A raise does not weaken that. If ``react`` raises after the platform accepted the emoji, a
+        later call with the same ``post_key`` does not react again. There is no id to return here,
+        so the count is the whole promise: the chat shows the ack once.
 
         Args:
             reaction: The emoji and the message it belongs on, carrying the key that fences it.

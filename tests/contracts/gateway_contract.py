@@ -32,6 +32,13 @@ other way round. ``CROSS_KIND_REUSE_REASON`` below is this suite's own copy of t
 rather than an import from an adapter, which is the point: the wording is a promise of the port
 that a new gateway has to meet, and a suite reading one implementation's constant would pass
 whatever that implementation happened to say.
+
+The failure path is part of the contract too, and it has two halves. A send that raises must either
+have reached nobody, which the four refusal tests check by asserting the record did not grow, or
+have recorded its key, which is what ``arm_accept_then_fail`` reaches: the next sends raise *after*
+the platform accepted them, the shape a network gateway meets as a timeout on an accepted request.
+A gateway joining this suite has to be able to arm that fault, because a harness that cannot has no
+way to show its gateway keeps the retry promise on the one path that costs a duplicate.
 """
 
 import asyncio
@@ -57,7 +64,7 @@ from chatagent.domain.ids import (
     make_user_id,
 )
 from chatagent.domain.messages import InboundMessage
-from chatagent.ports.gateway import ChatGateway, RejectedSendError
+from chatagent.ports.gateway import ChatGateway, RejectedSendError, TransientSendError
 from tests.builders import make_outgoing_post, make_reaction
 
 CHAT_ID = make_chat_id("chat-a")
@@ -81,6 +88,8 @@ EYES_EMOJI = "\N{EYES}"
 UNKNOWN_MESSAGE_ID = make_message_id("msg_999999")
 
 CROSS_KIND_REUSE_REASON = "post_key reused across kinds"
+
+ONE_ACCEPTED_FAILURE = 1
 
 INCOMING_TIMEOUT_SECONDS = 5.0
 
@@ -147,6 +156,18 @@ class GatewayHarness(Protocol):
 
         Returns:
             One record per inbound message, post and reaction, oldest first.
+        """
+        ...
+
+    def arm_accept_then_fail(self, count: int) -> None:
+        """Make the next ``count`` sends raise *after* the platform has accepted them.
+
+        This is the one fault a gateway cannot survive by accident: the message is in the chat and
+        the answer that carried its id was lost. Every gateway in this suite has to be able to arm
+        it, because the alternative is a retry promise checked on no path that could break it.
+
+        Args:
+            count: How many of the next sends the platform takes and then fails to answer.
         """
         ...
 
@@ -220,6 +241,14 @@ class MemoryGatewayHarness:
         frozen_records = tuple(mapped)
 
         return frozen_records
+
+    def arm_accept_then_fail(self, count: int) -> None:
+        """Arm the in-memory gateway's record-then-raise failures.
+
+        Args:
+            count: How many of the next sends the platform takes and then fails to answer.
+        """
+        self._gateway.fail_after_accept_next(count)
 
 
 HarnessFactory = Callable[[], AbstractAsyncContextManager[GatewayHarness]]
@@ -818,6 +847,85 @@ async def test_two_reactions_with_the_same_emoji_and_different_keys_both_react(
     assert len(reactions) == 2
 
     assert bodies_of(reactions) == [EYES_EMOJI, EYES_EMOJI]
+
+
+async def test_a_post_that_raised_after_the_platform_accepted_it_posts_once_on_retry(
+    harness: GatewayHarness,
+) -> None:
+    """A lost answer to an accepted post leaves one message and one id, not two.
+
+    The refusal tests below cover the other half of the rule, where the send reached nobody and the
+    record did not grow. This is the half that costs a duplicate in the chat. The count asserted
+    *before* the retry is what keeps this honest: it holds the harness to having armed a send the
+    platform really took, so a harness that quietly armed a failure the platform never saw fails
+    here rather than passing vacuously. The error has to be the transient one, because the post
+    landed: a gateway calling it permanent would have the outbox abandon a key already in the chat.
+    """
+    await establish_chat(harness, CHAT_ID)
+
+    post_key = make_post_key("r-1:1:full")
+
+    one_post = make_outgoing_post(
+        post_key=post_key, chat_id=CHAT_ID, text="AAPL is up 1.2%.", reply_to=None
+    )
+
+    harness.arm_accept_then_fail(ONE_ACCEPTED_FAILURE)
+
+    with pytest.raises(TransientSendError):
+        await harness.gateway.post(one_post)
+
+    accepted_posts = records_of_kind(harness.records(), POST_KIND)
+
+    assert len(accepted_posts) == 1
+
+    retried_id = await harness.gateway.post(one_post)
+
+    posts_after_retry = records_of_kind(harness.records(), POST_KIND)
+
+    assert len(posts_after_retry) == 1
+
+    assert posts_after_retry[0].message_id == retried_id
+
+    assert posts_after_retry[0].post_key == post_key
+
+    assert bodies_of(posts_after_retry) == ["AAPL is up 1.2%."]
+
+
+async def test_a_reaction_that_raised_after_the_platform_accepted_it_reacts_once_on_retry(
+    harness: GatewayHarness,
+) -> None:
+    """The same rule for a reaction, which has no id of its own for the retry to agree on.
+
+    ``react`` returns nothing, so the whole promise here is the count: the emoji the platform took
+    stays one emoji after the retry. Without this half a gateway could record its keys on the way
+    out of ``post`` alone and still ack twice on every lost answer, and the chat would show it.
+    """
+    seed = await establish_chat(harness, CHAT_ID)
+
+    reaction_key = make_post_key("r-1:1:ack")
+
+    one_reaction = make_reaction(
+        post_key=reaction_key, chat_id=CHAT_ID, message_id=seed.message_id, emoji=EYES_EMOJI
+    )
+
+    harness.arm_accept_then_fail(ONE_ACCEPTED_FAILURE)
+
+    with pytest.raises(TransientSendError):
+        await harness.gateway.react(one_reaction)
+
+    accepted_reactions = records_of_kind(harness.records(), REACTION_KIND)
+
+    assert len(accepted_reactions) == 1
+
+    await harness.gateway.react(one_reaction)
+
+    reactions_after_retry = records_of_kind(harness.records(), REACTION_KIND)
+
+    assert len(reactions_after_retry) == 1
+
+    assert reactions_after_retry[0].post_key == reaction_key
+
+    assert bodies_of(reactions_after_retry) == [EYES_EMOJI]
 
 
 async def test_a_key_a_post_has_used_is_refused_for_a_reaction(harness: GatewayHarness) -> None:
