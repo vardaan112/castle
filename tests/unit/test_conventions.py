@@ -1988,6 +1988,55 @@ POST_KEY_SPLITTING_METHODS = [
 ]
 
 
+def name_reads_as_a_post_key(identifier: str) -> bool:
+    """Report whether one identifier reads as a post key.
+
+    An exact match on ``post_key`` was too narrow to catch the one real instance of this bug,
+    whose variable was the loop name ``one_key``. Any identifier ending in ``key`` counts now,
+    which is what an honest attempt to parse one looks like.
+
+    Args:
+        identifier: The name to judge.
+
+    Returns:
+        True when the name is a post key by this reading.
+    """
+    lowered = identifier.lower()
+
+    if lowered == POST_KEY_NAME:
+        return True
+
+    reads_as_a_key = lowered.endswith("_key") or lowered.endswith("key")
+
+    return reads_as_a_key
+
+
+def subscript_reads_by_position(index: ast.expr) -> bool:
+    """Report whether one subscript reads by position rather than by key.
+
+    This is what separates parsing a key from using one. ``post_key[0]`` and ``post_key[:7]`` take
+    a string apart; ``parts_by_key[one_key]`` looks a value up, which is the right thing to do and
+    is how several legitimate dicts named after their keys are written.
+
+    Args:
+        index: The subscript's index expression.
+
+    Returns:
+        True when the index is a literal position or a slice.
+    """
+    if isinstance(index, ast.Slice):
+        return True
+
+    if isinstance(index, ast.Constant):
+        index_is_a_number = isinstance(index.value, int)
+
+        return index_is_a_number
+
+    index_is_a_negative_literal = isinstance(index, ast.UnaryOp) and isinstance(index.op, ast.USub)
+
+    return index_is_a_negative_literal
+
+
 def expression_names_a_post_key(node: ast.expr) -> bool:
     """Report whether one expression is a post key, by name or by attribute.
 
@@ -1995,15 +2044,15 @@ def expression_names_a_post_key(node: ast.expr) -> bool:
         node: The expression to read.
 
     Returns:
-        True when the expression is ``post_key`` or ``something.post_key``.
+        True when the expression reads as a post key.
     """
     if isinstance(node, ast.Name):
-        name_is_a_post_key = node.id == POST_KEY_NAME
+        name_is_a_post_key = name_reads_as_a_post_key(node.id)
 
         return name_is_a_post_key
 
     if isinstance(node, ast.Attribute):
-        attribute_is_a_post_key = node.attr == POST_KEY_NAME
+        attribute_is_a_post_key = name_reads_as_a_post_key(node.attr)
 
         return attribute_is_a_post_key
 
@@ -2050,7 +2099,9 @@ def find_post_key_parsing(path: object, source_text: str) -> list[str]:
         if isinstance(one_node, ast.Subscript):
             target_is_a_post_key = expression_names_a_post_key(one_node.value)
 
-            if target_is_a_post_key:
+            index_is_positional = subscript_reads_by_position(one_node.slice)
+
+            if target_is_a_post_key and index_is_positional:
                 findings.append(f"{path}:{one_node.lineno}")
 
     return findings
@@ -2086,12 +2137,30 @@ def test_the_post_key_parsing_check_allows_using_a_key_whole() -> None:
 
 
 def test_no_source_file_parses_a_post_key_to_find_a_request() -> None:
-    """The request a post answers is ``PostIntended.request_id``, never the shape of its key."""
+    """The request a post answers is ``PostIntended.request_id``, never the shape of its key.
+
+    The scenario modules are scanned as well as ``src/``, because that is where this rule was
+    actually broken: a renderer read a post's part as its key's last segment, which for a chunked
+    answer returned the chunk number. A guard that watched only ``src/`` would not have seen it,
+    and the goldens a person reads are rendered there.
+    """
     source_root = find_source_tree_root()
+
+    scanned_paths: list[pathlib.Path] = []
+
+    for one_path in sorted(source_root.rglob("*.py")):
+        scanned_paths.append(one_path)
+
+    repo_root = source_root.parent
+
+    scenario_root = repo_root / "tests" / "scenarios"
+
+    for one_path in sorted(scenario_root.rglob("*.py")):
+        scanned_paths.append(one_path)
 
     findings: list[str] = []
 
-    for one_path in sorted(source_root.rglob("*.py")):
+    for one_path in scanned_paths:
         one_text = one_path.read_text()
 
         for one_finding in find_post_key_parsing(one_path, one_text):
