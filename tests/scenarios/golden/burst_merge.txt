@@ -1,0 +1,16 @@
+scenario: burst_merge / demo-chat
+
+-- chat --
+[09:00:00] msg_000001 alice: how did NVDA do
+[09:00:00] msg_000002 alice: over the last year
+[09:00:00] msg_000003 alice: versus AMD
+[09:00:01] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
+[09:00:21] msg_000004 bot [req_0001_00000000:1:full] (reply to msg_000001 "how did NVDA do"): Answer to: how did NVDA do over the last year versus AMD (rev 1)
+
+-- requests --
+req_0001_00000000 alice seq=0 rev=1 POSTED medium "how did NVDA do over the last year versus AMD"
+
+-- log --
+[09:00:01] RequestCreated req_0001_00000000 rev=1 state=QUEUED
+[09:00:01] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
+[09:00:21] ResultReady req_0001_00000000 rev=1 attempt=1

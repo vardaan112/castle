@@ -59,6 +59,7 @@ from tests.scenarios.runner import (
     run_scenario,
 )
 from tests.scenarios.scenario import ArmSendFailure, At, Scenario
+from tests.scenarios.test_multi_scenarios import EVERY_SCENARIO as EVERY_MULTI_SCENARIO
 
 NVDA_PRICE = "what's the price of NVDA?"
 
@@ -661,11 +662,18 @@ def test_every_scenario_has_a_golden_on_disk() -> None:
 
 
 def test_every_golden_on_disk_belongs_to_a_scenario() -> None:
-    """A golden left behind by a renamed scenario is a file nobody reads, so it fails here."""
+    """A golden left behind by a renamed scenario is a file nobody reads, so it fails here.
+
+    One directory holds the goldens of both suites, this one and part 4.4's multi-chat one, so
+    both are asked what they are named before a file is called an orphan.
+    """
     named: list[str] = []
 
     for one_scenario in EVERY_SCENARIO:
         named.append(one_scenario.name)
+
+    for one_multi_scenario in EVERY_MULTI_SCENARIO:
+        named.append(one_multi_scenario.name)
 
     directory = golden_path("probe").parent
 

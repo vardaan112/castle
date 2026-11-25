@@ -4,10 +4,11 @@ The run is built from ``FakeClock``, ``MemoryGateway``, ``MemoryEventStore`` and
 so a scenario replays identically: the only thing that moves time is this module asking it to, and
 every id comes from one seeded counter.
 
-**The messages go in through the gateway and come to the actor from this module.** A real platform's
-stream is read by the registry in part 4.4, which does not exist yet; injecting and then submitting
-is the same two steps in the same order, and it is what puts the member's own words in the
-transcript the golden compares.
+**The messages go in through the gateway and come to the actor from this module.** A real
+platform's stream is read by ``ActorRegistry`` instead, which is what ``multi.py`` plays a scenario
+through; injecting and then submitting is the same two steps in the same order, and it is what puts
+the member's own words in the transcript the golden compares. This runner keeps the one actor and
+``PassThroughDebouncer``, so its eleven goldens stay about the actor rather than about a window.
 
 **The rendered file has three sections, and the chat is only the first.** A transcript alone cannot
 show a retry, an unblocking or a discarded result, because none of them is a message — so the
@@ -72,19 +73,24 @@ from tests.scenarios.scenario import (
     ArmSendFailure,
     At,
     Scenario,
+    timeline_of,
 )
 
 __all__ = [
     "DRAIN_STEP_SECONDS",
     "MAX_DRAIN_ROUNDS",
+    "NO_GAP",
     "SCENARIO_CHAT",
     "SCENARIO_SEED",
     "SCENARIO_START",
     "UPDATE_ENVIRONMENT_VARIABLE",
     "ScenarioRun",
+    "arm_the_platform",
     "check_golden",
+    "check_rendered",
     "golden_path",
     "goldens_are_being_rewritten",
+    "labelled",
     "render_run",
     "run_scenario",
 ]
@@ -114,10 +120,6 @@ LOG_TIMESTAMP_FORMAT = "%H:%M:%S"
 MISSING_SUBJECT = "-"
 
 NO_GAP = 0.0
-
-REFUSAL_RANK = 0
-
-MESSAGE_RANK = 1
 
 REQUEST_EVENT_TYPES = (
     RequestAmended,
@@ -196,56 +198,6 @@ class ScenarioRun:
     drain_rounds: int
 
 
-@dataclass(frozen=True)
-class _Moment:
-    """One scripted thing to do, with the time and the rank that order it."""
-
-    time_seconds: float
-
-    rank: int
-
-    step: At | ArmSendFailure
-
-
-def _timeline_of(scenario: Scenario) -> list[_Moment]:
-    """Return every scripted moment in the order it is played.
-
-    A refusal armed at the same instant as a message is applied first, so that the sends that
-    message causes are the ones it refuses.
-
-    Args:
-        scenario: The scenario to play.
-
-    Returns:
-        One moment per scripted step, in play order.
-    """
-    moments: list[_Moment] = []
-
-    for one_arm in scenario.send_failures:
-        moments.append(_Moment(time_seconds=one_arm.t_seconds, rank=REFUSAL_RANK, step=one_arm))
-
-    for one_step in scenario.steps:
-        moments.append(_Moment(time_seconds=one_step.t_seconds, rank=MESSAGE_RANK, step=one_step))
-
-    moments.sort(key=_moment_order)
-
-    return moments
-
-
-def _moment_order(moment: _Moment) -> tuple[float, int]:
-    """Return the sort key of one scripted moment.
-
-    Args:
-        moment: The moment to order.
-
-    Returns:
-        Its time and its rank, which is all the order depends on.
-    """
-    key = (moment.time_seconds, moment.rank)
-
-    return key
-
-
 def _request_from_origin(state: ChatState, origin_message_id: MessageId) -> Request:
     """Return the request one message originated.
 
@@ -320,7 +272,7 @@ def _resolve_reply(state: ChatState, labels: dict[str, MessageId], reference: st
     if reference.startswith(ANSWER_REFERENCE_PREFIX):
         label = reference[len(ANSWER_REFERENCE_PREFIX) :]
 
-        origin_id = _labelled(labels, label)
+        origin_id = labelled(labels, label)
 
         answer_id = _answer_message_id(state, origin_id)
 
@@ -329,16 +281,16 @@ def _resolve_reply(state: ChatState, labels: dict[str, MessageId], reference: st
     if reference.startswith(ACK_REFERENCE_PREFIX):
         label = reference[len(ACK_REFERENCE_PREFIX) :]
 
-        acked_id = _labelled(labels, label)
+        acked_id = labelled(labels, label)
 
         return acked_id
 
-    plain_id = _labelled(labels, reference)
+    plain_id = labelled(labels, reference)
 
     return plain_id
 
 
-def _labelled(labels: dict[str, MessageId], label: str) -> MessageId:
+def labelled(labels: dict[str, MessageId], label: str) -> MessageId:
     """Return the message one label names.
 
     Args:
@@ -359,7 +311,7 @@ def _labelled(labels: dict[str, MessageId], label: str) -> MessageId:
     return message_id
 
 
-def _arm_the_platform(gateway: MemoryGateway, arm: ArmSendFailure) -> None:
+def arm_the_platform(gateway: MemoryGateway, arm: ArmSendFailure) -> None:
     """Make the platform refuse the next sends the way one scripted refusal says.
 
     Args:
@@ -390,7 +342,7 @@ async def _play(
         actor: The actor to hand each message to.
         labels: The label table, filled in as steps are played.
     """
-    moments = _timeline_of(scenario)
+    moments = timeline_of(scenario.steps, scenario.send_failures)
 
     for one_moment in moments:
         target_time = SCENARIO_START + timedelta(seconds=one_moment.time_seconds)
@@ -405,7 +357,7 @@ async def _play(
         step = one_moment.step
 
         if isinstance(step, ArmSendFailure):
-            _arm_the_platform(gateway, step)
+            arm_the_platform(gateway, step)
 
             continue
 
@@ -423,6 +375,13 @@ def _say_it(
         actor: The actor that owns the chat.
         labels: The label table, which this step may add to.
     """
+    step_chat_id = make_chat_id(step.chat)
+
+    assert step_chat_id == SCENARIO_CHAT, (
+        f"this runner plays one chat, so the step {step.text!r} may not name {step.chat!r}; "
+        f"play a scenario across chats through tests/scenarios/multi.py"
+    )
+
     reply_to: MessageId | None = None
 
     if step.reply_to is not None:
@@ -859,6 +818,43 @@ def goldens_are_being_rewritten() -> bool:
     return rewriting
 
 
+def check_rendered(name: str, rendered: str) -> None:
+    """Compare one rendered run against its golden, or rewrite the golden when asked to.
+
+    It takes the name and the text rather than a run, so that ``multi.py``'s own run type goes
+    through this one comparison instead of a second copy of it.
+
+    Args:
+        name: The scenario's name, which names its golden file.
+        rendered: What the run rendered to.
+
+    Raises:
+        AssertionError: If the golden is missing, or the run no longer renders the same way.
+    """
+    path = golden_path(name)
+
+    if goldens_are_being_rewritten():
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        path.write_text(rendered, encoding="utf-8")
+
+        return
+
+    golden_exists = path.exists()
+
+    assert golden_exists, (
+        f"no golden for scenario {name}: write one with "
+        f"UPDATE_GOLDEN=1 and read it before committing"
+    )
+
+    expected = path.read_text(encoding="utf-8")
+
+    assert rendered == expected, (
+        f"scenario {name} no longer renders the way its golden says.\n"
+        f"--- golden ---\n{expected}\n--- this run ---\n{rendered}"
+    )
+
+
 def check_golden(run: ScenarioRun) -> None:
     """Compare one run against its golden, or rewrite the golden when asked to.
 
@@ -868,25 +864,4 @@ def check_golden(run: ScenarioRun) -> None:
     Raises:
         AssertionError: If the golden is missing, or the run no longer renders the same way.
     """
-    path = golden_path(run.scenario.name)
-
-    if goldens_are_being_rewritten():
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        path.write_text(run.rendered, encoding="utf-8")
-
-        return
-
-    golden_exists = path.exists()
-
-    assert golden_exists, (
-        f"no golden for scenario {run.scenario.name}: write one with "
-        f"UPDATE_GOLDEN=1 and read it before committing"
-    )
-
-    expected = path.read_text(encoding="utf-8")
-
-    assert run.rendered == expected, (
-        f"scenario {run.scenario.name} no longer renders the way its golden says.\n"
-        f"--- golden ---\n{expected}\n--- this run ---\n{run.rendered}"
-    )
+    check_rendered(run.scenario.name, run.rendered)
