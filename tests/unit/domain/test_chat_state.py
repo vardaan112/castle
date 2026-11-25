@@ -1114,6 +1114,100 @@ def test_a_retry_raises_the_attempt_count_to_two() -> None:
     assert state.requests[make_request_id(FIRST_REQUEST_ID)].state == RequestState.RUNNING
 
 
+def test_an_empty_chat_has_started_nothing() -> None:
+    """No run has begun, so the index the steer rule reads is empty rather than absent."""
+    state = empty(make_chat_id(CHAT_ID))
+
+    assert state.started_at == {}
+
+
+def test_a_worker_start_records_when_that_run_began() -> None:
+    """The steer rule measures a run's age, so the chat has to remember when the run started."""
+    events = ingest_and_create()
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    state = folded(events)
+
+    assert state.started_at[make_request_id(FIRST_REQUEST_ID)] == step_time(3)
+
+
+def test_a_retry_replaces_the_start_time_rather_than_keeping_the_first() -> None:
+    """What the rule asks is how long the run going *now* has been going."""
+    events = ingest_and_create()
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    events.append(build_worker_failed(4, FIRST_REQUEST_ID, will_retry=True))
+
+    events.append(build_worker_started(9, FIRST_REQUEST_ID, attempt=2))
+
+    state = folded(events)
+
+    assert state.started_at[make_request_id(FIRST_REQUEST_ID)] == step_time(9)
+
+
+def test_a_hedge_replaces_the_start_time_with_its_own() -> None:
+    """A hedged pair is one run, and the later of the two starts is the one a steer would reach."""
+    events = ingest_and_create()
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    events.append(
+        build_worker_started(7, FIRST_REQUEST_ID, attempt=2, worker_id="worker-2", hedge=True)
+    )
+
+    state = folded(events)
+
+    assert state.started_at[make_request_id(FIRST_REQUEST_ID)] == step_time(7)
+
+
+def test_a_steer_leaves_the_start_time_alone() -> None:
+    """A steered run is the same run, so a second steer measures the same age the first did."""
+    events = ingest_and_create()
+
+    events.append(build_worker_started(3, FIRST_REQUEST_ID))
+
+    before = folded(events)
+
+    events.append(build_request_amended(4, FIRST_REQUEST_ID, 2, mode="steer"))
+
+    steer_arguments = build_base(5)
+
+    steered = make_worker_steered(
+        **steer_arguments,
+        request_id=FIRST_REQUEST_ID,
+        revision=2,
+        worker_id=WORKER_ID,
+    )
+
+    events.append(steered)
+
+    after = folded(events)
+
+    assert after.started_at == before.started_at
+
+
+def test_a_request_event_that_is_not_a_worker_start_leaves_the_start_times_alone() -> None:
+    """Only a worker starting begins a run, so nothing else may write the index."""
+    events = ingest_and_create()
+
+    events.append(build_request_cancelled(3, FIRST_REQUEST_ID))
+
+    state = folded(events)
+
+    assert state.started_at == {}
+
+
+def test_a_finished_request_keeps_the_time_its_last_run_began() -> None:
+    """Nothing removes an entry: when that run began stays true after the run has ended."""
+    events = driven_to_ready()
+
+    state = folded(events)
+
+    assert state.started_at[make_request_id(FIRST_REQUEST_ID)] == step_time(3)
+
+
 def test_a_request_event_that_is_not_a_worker_start_leaves_the_attempts_alone() -> None:
     """Only a worker starting counts an attempt."""
     events = ingest_and_create()
@@ -2028,6 +2122,7 @@ def test_a_chat_state_forbids_unknown_fields() -> None:
         "requests": {},
         "request_order": (),
         "attempts": {},
+        "started_at": {},
         "results": {},
         "open_questions": {},
         "pending_posts": {},
@@ -2463,6 +2558,7 @@ def test_the_forced_spine_fills_every_container_a_chat_state_holds(history: Chat
         "requests",
         "request_order",
         "attempts",
+        "started_at",
         "open_questions",
         "pending_posts",
         "confirmed_posts",

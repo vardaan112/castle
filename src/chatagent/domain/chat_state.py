@@ -305,6 +305,9 @@ class ChatState(BaseModel):
     at most one of pending, confirmed and failed, because both of the events that move it out of
     pending require it to be pending, and the release policy treats all three as decided, so a
     refused post is never planned again under the same key.
+
+    ``started_at`` holds the newest ``WorkerStarted`` time per request, which the steer rule
+    measures a run's age against. No event removes an entry.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -322,6 +325,8 @@ class ChatState(BaseModel):
     request_order: tuple[RequestIdField, ...]
 
     attempts: dict[RequestIdField, int]
+
+    started_at: dict[RequestIdField, UtcDatetime]
 
     results: dict[RequestIdField, ResultReady]
 
@@ -464,6 +469,7 @@ class _StateChanges(TypedDict, total=False):
     requests: dict[RequestId, Request]
     request_order: tuple[RequestId, ...]
     attempts: dict[RequestId, int]
+    started_at: dict[RequestId, UtcDatetime]
     results: dict[RequestId, ResultReady]
     open_questions: dict[UserId, OpenQuestion]
     pending_posts: dict[PostKey, PostIntended]
@@ -1082,6 +1088,28 @@ def _attempts_after_worker_started(state: ChatState, event: WorkerStarted) -> di
     return new_attempts
 
 
+def _started_at_after_worker_started(
+    state: ChatState, event: WorkerStarted
+) -> dict[RequestId, UtcDatetime]:
+    """Return when each request's latest worker started, with this request's time the newest.
+
+    The entry is overwritten rather than kept, because what the steer rule asks is how long the
+    run that is going *now* has been going. A hedge overwrites it with its own start for the same
+    reason: the pair is one run from the chat's point of view, and the later of the two starts is
+    the one a steer would reach.
+
+    Args:
+        state: The state before the event.
+        event: The start, which names the request and the time it began at.
+
+    Returns:
+        The new index, holding every earlier entry plus this one.
+    """
+    updated_times = _mapping_with(state.started_at, event.request_id, event.at)
+
+    return updated_times
+
+
 def _failure_reasons_after_worker_failed(
     state: ChatState, event: WorkerFailed
 ) -> dict[RequestId, FailureReason]:
@@ -1123,7 +1151,8 @@ def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChan
         event: The event, which names the request it addresses.
 
     Returns:
-        The new request index and held answers, plus the new attempt counts when a worker started.
+        The new request index and held answers, plus the new attempt counts and start times when
+        a worker started.
 
     Raises:
         StateError: If this chat has never created the request the event names, or a worker
@@ -1138,6 +1167,10 @@ def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChan
         new_attempts = _attempts_after_worker_started(state, event)
 
         changes["attempts"] = new_attempts
+
+        new_started_at = _started_at_after_worker_started(state, event)
+
+        changes["started_at"] = new_started_at
 
     if isinstance(event, WorkerFailed):
         new_failure_reasons = _failure_reasons_after_worker_failed(state, event)
@@ -1335,6 +1368,8 @@ def empty(chat_id: ChatId) -> ChatState:
 
     no_attempts: dict[RequestId, int] = {}
 
+    no_started_at: dict[RequestId, UtcDatetime] = {}
+
     no_results: dict[RequestId, ResultReady] = {}
 
     no_open_questions: dict[UserId, OpenQuestion] = {}
@@ -1361,6 +1396,7 @@ def empty(chat_id: ChatId) -> ChatState:
         requests=no_requests,
         request_order=no_request_order,
         attempts=no_attempts,
+        started_at=no_started_at,
         results=no_results,
         open_questions=no_open_questions,
         pending_posts=no_pending_posts,
