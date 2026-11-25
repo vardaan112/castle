@@ -20,7 +20,7 @@ and this file disagree, the spec wins.
 | `make fmt` | `ruff format` then `ruff check --fix` |
 | `make lint` | `ruff check` and `ruff format --check` |
 | `make type` | `pyright` in strict mode |
-| `make imports` | `lint-imports`, the seven import contracts |
+| `make imports` | `lint-imports`, the eight import contracts |
 | `make test` | `pytest` with branch coverage |
 | `make coverage` | the five coverage gates, over the data `make test` left behind |
 | **`make check`** | lint + type + imports + test + coverage: the gate for every part |
@@ -111,9 +111,8 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 
 ## Prose discipline
 
-- **A docstring says what and why in about six lines.** No history, no "an earlier version said",
-  no measurements. A docstring that has to argue for itself is a `DECISIONS.md` row.
-- **A ledger cell is at most three sentences.** Anything longer belongs in the part's report.
+- **A docstring says what and why in about six lines.** No history, no measurements. One that has
+  to argue for itself is a `DECISIONS.md` row, and a ledger cell is at most three sentences.
 - **Measurements live in `.reports/`**, never in a docstring or a ledger cell: a figure in prose
   goes stale silently and nothing re-runs it.
 - **A behaviour change fixes every docstring and every ledger row naming the symbol it changed, in
@@ -164,7 +163,7 @@ defended one.
 ## Import layering
 
 `domain` imports nothing else from the project. `ports` imports only `domain`. Everything depends
-inward. Only `app` and `cli` wire adapters. Seven `lint-imports` contracts in `pyproject.toml`:
+inward. Only `app` and `cli` wire adapters. Eight `lint-imports` contracts in `pyproject.toml`:
 
 | Contract | Rule |
 | --- | --- |
@@ -173,7 +172,8 @@ inward. Only `app` and `cli` wire adapters. Seven `lint-imports` contracts in `p
 | ports depend only on domain | `ports` imports no adapters, intake, workers, actor, outbox, app, cli |
 | core never touches adapters | `intake`, `workers`, `actor`, `outbox` import no adapters, app, cli |
 | adapters stay at the edge | `adapters` imports no intake, workers, actor, outbox, app, cli |
-| only the actor appends events | `intake`, `workers`, `outbox` import no `ports.event_store` |
+| only the actor appends events | `intake`, `workers`, `outbox`, `app`, `cli` import no `ports.event_store` |
+| only the outbox posts | `intake`, `workers` import no `ports.gateway` |
 | everything else depends inward | layers `app \| cli` > `actor` > `intake \| workers \| outbox` > `ports` > `domain`; no outward or sibling imports |
 
 Every subpackage must be named by at least one contract, and "domain is pure (project)" must

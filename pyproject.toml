@@ -180,5 +180,17 @@ layers = [
 [[tool.importlinter.contracts]]
 name = "only the actor appends events"
 type = "forbidden"
-source_modules = ["chatagent.intake", "chatagent.workers", "chatagent.outbox"]
+source_modules = [
+    "chatagent.intake",
+    "chatagent.workers",
+    "chatagent.outbox",
+    "chatagent.app",
+    "chatagent.cli",
+]
 forbidden_modules = ["chatagent.ports.event_store"]
+
+[[tool.importlinter.contracts]]
+name = "only the outbox posts"
+type = "forbidden"
+source_modules = ["chatagent.intake", "chatagent.workers"]
+forbidden_modules = ["chatagent.ports.gateway"]
