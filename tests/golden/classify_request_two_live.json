@@ -1,0 +1,16 @@
+{
+  "max_tokens": 400,
+  "model": "claude-haiku-5-5",
+  "purpose": "intake",
+  "system_sha256": "38fb0361397c2fc5fa192a7995ca33948c3a52be75b18b26ba2f9880397257e4",
+  "temperature": 0.0,
+  "tool_choice": {
+    "tool": "classify_message"
+  },
+  "tool_names": [
+    "classify_message"
+  ],
+  "user_content": [
+    "LIVE REQUESTS\nid | requester | state | revision | spec\nr-alice-0 | alice | RUNNING | 1 | what is the dividend yield on AAPL\nr-bob-0 | bob | QUEUED | 1 | compare NVDA and AMD on revenue growth\n\nRECENT MESSAGES\n[m-1] alice: what is the dividend yield on AAPL?\n[m-2] bob: compare NVDA and AMD on revenue growth\n[m-3] bob: morning all\n\nTHIS BURST\n[BURST-1] alice: and what about MSFT?"
+  ]
+}

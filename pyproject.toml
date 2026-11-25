@@ -21,6 +21,7 @@ dev = [
     "pytest-cov",
     "pytest-timeout",
     "pytest-xdist",
+    "jsonschema",
     "hypothesis",
     "ruff",
     "pyright",
