@@ -40,8 +40,13 @@ from chatagent.domain.chat_state import ChatState
 from chatagent.domain.events import (
     AmendRejected,
     ChatterIgnored,
+    ClarificationAnswered,
+    ClarificationAsked,
+    ClarificationExpired,
     Event,
     PostFailed,
+    PostIntended,
+    PostPart,
     RequestAmended,
     RequestCancelled,
     RequestCreated,
@@ -57,6 +62,7 @@ from chatagent.domain.ids import (
     FIRST_REVISION,
     ChatId,
     MessageId,
+    PostKey,
     Revision,
     make_chat_id,
     make_user_id,
@@ -151,12 +157,18 @@ LOGGED_EVENT_TYPES = (
     "ResultDiscarded",
     "ChatterIgnored",
     "PostFailed",
+    "ClarificationAsked",
+    "ClarificationAnswered",
+    "ClarificationExpired",
 )
 """The event types the log section shows: every decision the chat itself cannot show.
 
 Messages, bursts, intake decisions and the three post events are left out. The first three are
 already visible as chat lines and the post events are visible as the posts they produced, so
 listing them would bury the one line a reader is looking for.
+
+The three clarification events are in because the chat shows only their posts: a question and the
+notice that drops it look alike from the transcript, and an answer has no post at all.
 """
 
 
@@ -538,19 +550,49 @@ def _entries_of(gateway: MemoryGateway) -> tuple[TranscriptEntry, ...]:
     return entries
 
 
-def _render_requests(state: ChatState) -> str:
+def _parts_by_key(events: tuple[Event, ...]) -> dict[PostKey, PostPart]:
+    """Return which part of its request's output each intended post was.
+
+    The part is read off ``PostIntended``, where it is a field, rather than off the end of the
+    post key. A key is opaque: a clarification's carries no request and no part at all, and a
+    chunked answer's ends in its chunk number, so splitting one would name the wrong thing twice.
+
+    Args:
+        events: The whole log, in version order.
+
+    Returns:
+        One entry per key the chat ever intended a post under.
+    """
+    parts: dict[PostKey, PostPart] = {}
+
+    for one_event in events:
+        if not isinstance(one_event, PostIntended):
+            continue
+
+        parts[one_event.post_key] = one_event.part
+
+    return parts
+
+
+def _render_requests(state: ChatState, events: tuple[Event, ...]) -> str:
     """Return one line per request: who asked, where it ended and what it asked.
 
     A request whose post the platform refused for good is annotated with the part that never
     arrived and why. Without that a reader sees POSTED beside a question that was never answered,
     because POSTED means the answer was written down rather than that it reached the chat.
 
+    Which request a refused key belonged to comes from ``post_requests``, which is typed and
+    ``None`` for a clarification; such a refusal shows up in the log section instead.
+
     Args:
         state: The chat as it ended.
+        events: The whole log, which says what part each post was.
 
     Returns:
         The lines, joined by newlines.
     """
+    parts_by_key = _parts_by_key(events)
+
     lines: list[str] = []
 
     for one_request_id in state.request_order:
@@ -563,14 +605,12 @@ def _render_requests(state: ChatState) -> str:
         refused_keys = sorted(state.failed_posts)
 
         for one_key in refused_keys:
-            key_belongs_to_this_request = one_key.startswith(f"{one_request_id}:")
+            refused_request_id = state.post_requests.get(one_key)
 
-            if not key_belongs_to_this_request:
+            if refused_request_id != one_request_id:
                 continue
 
-            key_parts = one_key.split(":")
-
-            refused_part = key_parts[-1]
+            refused_part = parts_by_key[one_key]
 
             reason = state.failed_posts[one_key]
 
@@ -652,9 +692,42 @@ def _event_detail(event: Event) -> str:
 
         return created_detail
 
+    if isinstance(event, ClarificationAsked):
+        asked_detail = f'expires_at=+{_seconds_from_start(event.expires_at)}s "{event.question}"'
+
+        return asked_detail
+
+    if isinstance(event, ClarificationAnswered):
+        answered_detail = f"answer={event.answer_message_id}"
+
+        return answered_detail
+
     nothing_to_add = ""
 
     return nothing_to_add
+
+
+def _seconds_from_start(moment: datetime) -> str:
+    """Return how far past a scenario's start one instant is, as whole seconds.
+
+    The expiry is shown as an offset rather than as a clock time because that is the number the
+    scenario wrote down: a reader comparing the golden to the timeline should not have to add.
+
+    Args:
+        moment: The instant to describe.
+
+    Returns:
+        The offset in seconds, with no decimal part when there is none.
+    """
+    elapsed = moment - SCENARIO_START
+
+    seconds = elapsed.total_seconds()
+
+    whole_seconds = int(seconds)
+
+    offset_text = str(whole_seconds)
+
+    return offset_text
 
 
 def _created_detail(event: RequestCreated) -> str:
@@ -691,14 +764,19 @@ def _created_detail(event: RequestCreated) -> str:
 
 
 def _log_subject(event: Event) -> str:
-    """Return what one logged event is about: its request, or the message it is about.
+    """Return what one logged event is about: its request, its member, or its message.
 
     Args:
         event: The event to describe.
 
     Returns:
-        The request id, or the message id for an event that names no request.
+        The request id, or the message id, user id or post key for an event that names no request.
     """
+    if isinstance(event, ClarificationAsked | ClarificationAnswered | ClarificationExpired):
+        asked_user_id = event.user_id
+
+        return asked_user_id
+
     if isinstance(event, ChatterIgnored):
         ignored_message_id = event.message_id
 
@@ -811,7 +889,7 @@ def render_run(
     """
     chat_text = render_transcript(entries)
 
-    requests_text = _render_requests(state)
+    requests_text = _render_requests(state, events)
 
     log_text = _render_log(events)
 
