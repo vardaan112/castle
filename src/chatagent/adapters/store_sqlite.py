@@ -33,7 +33,10 @@ the primary key cannot collide, and pydantic has already refused a null field.
 
 **Subscribers see events only after commit, and only this process's events.** The fan-out in
 ``_subscriptions.py`` is filled after ``COMMIT`` returns, so nothing a subscriber receives can
-still be rolled back. It is an in-process queue, so a subscriber hears nothing about an append made
+still be rolled back, and the two are **one step a cancellation cannot interrupt**: a commit that
+landed is a commit every subscriber hears about, whatever happened to the caller that asked for it.
+``_commit_and_publish_to_completion`` is where that is arranged and why. It is an in-process queue,
+so a subscriber hears nothing about an append made
 by another process or by a second store instance on the same file, however durable that append is:
 ``subscribe`` is this store's stream of its own commits, and a reader that must see every writer's
 events polls ``read`` instead. Closing that gap needs a change notification SQLite does not
@@ -438,8 +441,15 @@ class SqliteEventStore:
         back before it leaves, and the subscribers are filled after the commit, so a subscriber
         never sees a row that could still disappear.
 
-        The ``BEGIN IMMEDIATE`` and the ``COMMIT`` are both **inside** the ``try``, and that is
-        load-bearing rather than tidy. ``aiosqlite`` queues a statement on its worker thread before
+        The commit and the fan-out are one uncancellable step, which
+        ``_commit_and_publish_to_completion`` arranges; everything before them stays cancellable,
+        so a cancellation at the ``BEGIN`` or between two inserts still rolls back and leaves no
+        row at all.
+
+        The ``BEGIN IMMEDIATE`` and the ``COMMIT`` both run **inside** the ``try`` — the commit on
+        a task this method does not leave until that task is done, so a commit that raises raises
+        here — and that is load-bearing rather than tidy. ``aiosqlite`` queues a statement on its
+        worker thread before
         its only await, so a cancellation delivered at either await lands after the statement has
         already run. With the ``BEGIN`` outside, one ordinary cancellation left a transaction open
         that nothing would ever close: the file's write lock stayed held for the store's lifetime,
@@ -477,15 +487,85 @@ class SqliteEventStore:
                 chat_id, events_to_append, expected_version
             )
 
-            await self._connection.execute(COMMIT_SQL)
+            await self._commit_and_publish_to_completion(committed_events)
         except BaseException:
             await self._connection.rollback()
 
             raise
 
-        self._subscription_hub.publish(committed_events)
-
         return new_version
+
+    async def _commit_and_publish_to_completion(self, committed_events: list[StoredEvent]) -> None:
+        """Commit and fan out as one step a cancellation cannot interrupt, then re-raise it.
+
+        A cancellation delivered at the ``COMMIT`` await lands after the commit has run, because
+        ``aiosqlite`` queues the statement on its worker thread before it awaits anything. The
+        batch is durable from that moment, so an append that unwound there would leave every
+        subscriber permanently behind a log the file already holds, with nothing to re-deliver it:
+        the commit cannot be taken back and the fan-out has no replay. Commit and publish are
+        therefore one unit, and the caller is told about its cancellation afterwards.
+
+        **Why this completes both steps rather than hoping they run.** ``asyncio.shield`` on its
+        own does not. The shielded work survives the caller's cancellation, but the caller leaves
+        holding no handle on it, so it runs at some later turn of the loop with nobody waiting:
+        after this store's append lock has been released, possibly after ``aclose`` has closed the
+        connection under it, and not at all if the loop stops first. That is the shape this
+        module's history records as written and rejected for the rollback window. Three things
+        close the hole here.
+
+        The task is created at a point no cancellation can be delivered at, because there is no
+        ``await`` between the end of the batch and ``create_task``, and a coroutine only receives
+        a cancellation where it suspends. Cancelling the caller's task cannot cancel it either,
+        since ``shield`` is what the caller awaits and only the shield's own future is cancelled.
+        And this method does not return, by any path, until ``commit_task.done()`` is true: a
+        delivered ``CancelledError`` is absorbed and the loop waits again, so the commit and the
+        publish are finished before any caller observes anything. The loop also holds while a
+        second and third cancellation arrive, which a single catch-then-await would not.
+
+        The price is honest: the window is genuinely uncancellable, so an append parked on a
+        ``COMMIT`` that never returns can no longer be cancelled out of. It is the step whose
+        half-done state is unrecoverable, and it is bounded by one ``COMMIT`` on a write lock this
+        transaction already holds.
+
+        The append's own ``asyncio.Lock`` is still held throughout, because the caller is still
+        inside it, so the commit lands and the fan-out runs before any other append begins and
+        before ``aclose`` can take the connection away.
+
+        Args:
+            committed_events: The records written in the open transaction, in insertion order.
+
+        Raises:
+            asyncio.CancelledError: If the caller was cancelled while this ran, re-raised once the
+                commit and the fan-out are both finished.
+        """
+        commit_coroutine = self._commit_and_publish(committed_events)
+
+        commit_task = asyncio.create_task(commit_coroutine)
+
+        delivered_cancellation: asyncio.CancelledError | None = None
+
+        while not commit_task.done():
+            try:
+                await asyncio.shield(commit_task)
+            except asyncio.CancelledError as cancellation:
+                delivered_cancellation = cancellation
+
+        if delivered_cancellation is not None:
+            raise delivered_cancellation
+
+    async def _commit_and_publish(self, committed_events: list[StoredEvent]) -> None:
+        """Commit the open transaction and hand the batch to every subscriber.
+
+        This runs as its own task so that nothing between the two can be interrupted. The fan-out
+        is synchronous, so a commit that returns is a commit every live subscriber has already
+        been given, in insertion order, before this task finishes.
+
+        Args:
+            committed_events: The records written in the open transaction, in insertion order.
+        """
+        await self._connection.execute(COMMIT_SQL)
+
+        self._subscription_hub.publish(committed_events)
 
     async def _write_batch(
         self, chat_id: ChatId, events_to_append: list[Event], expected_version: int
