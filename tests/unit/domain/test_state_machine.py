@@ -40,6 +40,8 @@ from pydantic import ValidationError
 from chatagent.domain.errors import DomainError, IllegalTransition
 from chatagent.domain.events import (
     EVENT_TYPE_NAMES,
+    FIRST_CHUNK_INDEX,
+    MIN_CHUNK_COUNT,
     AmendMode,
     AmendRejected,
     BurstCollected,
@@ -483,6 +485,7 @@ EXPECTED_LEGAL_PAIRS: list[tuple[RequestState, str]] = [
     (RequestState.READY, "RequestCancelled"),
     (RequestState.READY, "PostIntended"),
     (RequestState.POSTED, "AmendRejected"),
+    (RequestState.POSTED, "PostIntended"),
 ]
 
 LEGAL_AMEND_MODES_BY_STATE: dict[RequestState, list[str]] = {
@@ -1059,6 +1062,8 @@ def build_post_intended_as(request: Request, part: str, revision: int) -> PostIn
         revision=revision,
         part=part,
         payload=payload,
+        chunk_index=FIRST_CHUNK_INDEX,
+        chunk_count=MIN_CHUNK_COUNT,
     )
 
     return event
@@ -1084,6 +1089,8 @@ def build_unlinked_post_intended(request: Request, part: str) -> PostIntended:
         revision=None,
         part=part,
         payload=payload,
+        chunk_index=FIRST_CHUNK_INDEX,
+        chunk_count=MIN_CHUNK_COUNT,
     )
 
     return event
@@ -1413,7 +1420,7 @@ def test_transitions_covers_exactly_the_legal_pairs() -> None:
 
     assert sorted_extra == [], "TRANSITIONS holds a pair the rule table does not allow"
 
-    assert len(EXPECTED_LEGAL_PAIRS) == 17
+    assert len(EXPECTED_LEGAL_PAIRS) == 18
 
 
 def test_every_transition_handler_is_callable() -> None:
@@ -2681,7 +2688,7 @@ IDLE_TOKENS_BY_STATE: dict[RequestState, list[str]] = {
     RequestState.QUEUED: tokens_with(["worker_started", "amend_in_place", "cancel"]),
     RequestState.RUNNING: tokens_with(["requeue", "amend_steer", "amend_restart", "cancel"]),
     RequestState.READY: tokens_with(["amend_restart", "cancel", "post_full"]),
-    RequestState.POSTED: tokens_with(["amend_rejected"]),
+    RequestState.POSTED: tokens_with(["amend_rejected", "post_next_chunk"]),
     RequestState.CANCELLED: tokens_with([]),
     RequestState.FAILED: tokens_with([]),
 }
@@ -2704,7 +2711,7 @@ BUSY_TOKENS_BY_STATE: dict[RequestState, list[str]] = {
         ]
     ),
     RequestState.READY: tokens_with(["amend_restart", "cancel", "post_full"]),
-    RequestState.POSTED: tokens_with(["amend_rejected"]),
+    RequestState.POSTED: tokens_with(["amend_rejected", "post_next_chunk"]),
     RequestState.CANCELLED: tokens_with([]),
     RequestState.FAILED: tokens_with([]),
 }
@@ -3135,3 +3142,85 @@ def test_an_arbitrary_history_raises_nothing_but_illegal_transition_or_value_err
         current_request = next_request
 
     assert isinstance(current_request, Request)
+
+
+def build_chunk_post_for(request: Request, chunk_index: int, chunk_count: int) -> PostIntended:
+    """Return one chunk of a full answer at the request's own revision."""
+    post_key = f"{request.request_id}:{request.revision}:full:{chunk_index}"
+
+    payload = make_outgoing_post(
+        post_key=post_key,
+        chat_id=request.chat_id,
+        text="NVDA closed at 100.",
+        reply_to=ORIGIN_MESSAGE_ID,
+    )
+
+    arguments = build_base_arguments(request)
+
+    event = make_post_intended(
+        **arguments,
+        post_key=post_key,
+        request_id=request.request_id,
+        revision=request.revision,
+        part="full",
+        payload=payload,
+        chunk_index=chunk_index,
+        chunk_count=chunk_count,
+    )
+
+    return event
+
+
+def test_a_later_chunk_of_an_answer_leaves_a_posted_request_untouched() -> None:
+    """A long answer posts as several events, and only the first of them finds the request READY.
+
+    POSTED is terminal, so without this rule the second chunk would be refused and a long answer
+    could only ever post its first part.
+    """
+    posted_request = build_request_tracking(RequestState.POSTED, frozenset())
+
+    second_chunk = build_chunk_post_for(posted_request, 1, 2)
+
+    result = transition(posted_request, second_chunk)
+
+    assert result == posted_request
+
+
+def test_a_first_chunk_arriving_at_a_posted_request_is_refused_as_a_duplicate() -> None:
+    """The chunk index is what separates a continuation from the answer being posted twice."""
+    posted_request = build_request_tracking(RequestState.POSTED, frozenset())
+
+    repeat_of_the_whole_answer = build_chunk_post_for(posted_request, FIRST_CHUNK_INDEX, 1)
+
+    with pytest.raises(IllegalTransition, match="already been posted"):
+        transition(posted_request, repeat_of_the_whole_answer)
+
+
+def test_a_later_chunk_naming_another_revision_is_refused_at_a_posted_request() -> None:
+    """A chunk of a stale or future revision is not a continuation of the answer that was posted."""
+    posted_request = build_request_tracking(RequestState.POSTED, frozenset())
+
+    stale_key = f"{posted_request.request_id}:1:full:1"
+
+    stale_payload = make_outgoing_post(
+        post_key=stale_key,
+        chat_id=posted_request.chat_id,
+        text="an older answer",
+        reply_to=ORIGIN_MESSAGE_ID,
+    )
+
+    arguments = build_base_arguments(posted_request)
+
+    stale_chunk = make_post_intended(
+        **arguments,
+        post_key=stale_key,
+        request_id=posted_request.request_id,
+        revision=1,
+        part="full",
+        payload=stale_payload,
+        chunk_index=1,
+        chunk_count=2,
+    )
+
+    with pytest.raises(IllegalTransition, match="only revision 3 may be posted"):
+        transition(posted_request, stale_chunk)

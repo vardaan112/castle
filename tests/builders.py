@@ -71,6 +71,13 @@ from chatagent.domain.events import (
     WorkerSteered,
 )
 from chatagent.domain.messages import ChatMessage, InboundMessage, OutgoingPost, Reaction
+from chatagent.domain.policy import (
+    AckPlan,
+    AnswerPlan,
+    ApologyPlan,
+    OutboxConfig,
+    StatusPlan,
+)
 from chatagent.domain.requests import Request, RequestSpec, RequestState
 from chatagent.ports.event_store import StoredEvent
 from chatagent.ports.model import (
@@ -783,6 +790,8 @@ def make_post_intended(
     revision: int | None,
     part: str,
     payload: OutgoingPost | Reaction,
+    chunk_index: int,
+    chunk_count: int,
 ) -> PostIntended:
     """Return the event that writes one post down before the gateway is asked to send it."""
     arguments: dict[str, Any] = {
@@ -795,6 +804,8 @@ def make_post_intended(
         "revision": revision,
         "part": part,
         "payload": payload,
+        "chunk_index": chunk_index,
+        "chunk_count": chunk_count,
     }
 
     event = PostIntended(**arguments)
@@ -1002,3 +1013,99 @@ def make_recorded_call(
     recorded_call = RecordedCall(**arguments)
 
     return recorded_call
+
+
+def make_outbox_config(
+    *,
+    order_per_requester: bool,
+    ack_wait_s: float,
+    status_after_s: float,
+    min_post_gap_ms: int,
+    ack_emoji: str,
+    max_post_chars: int,
+) -> OutboxConfig:
+    """Return the release policy's tunables, with every one chosen by the caller."""
+    arguments: dict[str, Any] = {
+        "order_per_requester": order_per_requester,
+        "ack_wait_s": ack_wait_s,
+        "status_after_s": status_after_s,
+        "min_post_gap_ms": min_post_gap_ms,
+        "ack_emoji": ack_emoji,
+        "max_post_chars": max_post_chars,
+    }
+
+    config = OutboxConfig(**arguments)
+
+    return config
+
+
+def make_ack_plan(*, request_id: str, origin_message_id: str) -> AckPlan:
+    """Return the plan to react to the message one request arrived on."""
+    arguments: dict[str, Any] = {
+        "request_id": request_id,
+        "origin_message_id": origin_message_id,
+    }
+
+    plan = AckPlan(**arguments)
+
+    return plan
+
+
+def make_answer_plan(
+    *,
+    request_id: str,
+    revision: int,
+    reply_to: str,
+    chunks: tuple[str, ...],
+) -> AnswerPlan:
+    """Return the plan to post one request's answer, already split into chunks."""
+    arguments: dict[str, Any] = {
+        "request_id": request_id,
+        "revision": revision,
+        "reply_to": reply_to,
+        "chunks": chunks,
+    }
+
+    plan = AnswerPlan(**arguments)
+
+    return plan
+
+
+def make_status_plan(
+    *,
+    request_id: str,
+    revision: int,
+    reply_to: str,
+    text: str,
+) -> StatusPlan:
+    """Return the plan to tell the chat one request is being worked on."""
+    arguments: dict[str, Any] = {
+        "request_id": request_id,
+        "revision": revision,
+        "reply_to": reply_to,
+        "text": text,
+    }
+
+    plan = StatusPlan(**arguments)
+
+    return plan
+
+
+def make_apology_plan(
+    *,
+    request_id: str,
+    revision: int,
+    reply_to: str,
+    text: str,
+) -> ApologyPlan:
+    """Return the plan to tell the chat one request will not be answered."""
+    arguments: dict[str, Any] = {
+        "request_id": request_id,
+        "revision": revision,
+        "reply_to": reply_to,
+        "text": text,
+    }
+
+    plan = ApologyPlan(**arguments)
+
+    return plan

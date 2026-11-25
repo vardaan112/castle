@@ -11,6 +11,19 @@ carry and validate every field, and both carry the ``post_key`` that makes the c
 crash between the first two leaves a post that will be retried under the same key. The gateway, not
 the caller, is what makes that retry safe.
 
+**A send that raises must either have reached nobody, or have recorded its key.** This is what
+makes a retry safe, and it is the half the contract suite does not yet check: its idempotency tests
+all replay a send that returned normally. An adapter that recorded the key only after a successful
+round trip would be reading the rest of this docstring correctly and would still post twice when a
+request times out after the platform accepted it. The in-memory gateway satisfies the rule
+structurally, by spending an armed failure before it mints or records anything.
+
+The seen keys are **one namespace, not one per kind**. A key carries one send, so a key a post has
+used is refused for a reaction and the other way round, as a `RejectedSendError`. `SPEC.md` gives
+the gateway *a set* of seen keys, and two namespaces would let one key carry both — reachable today
+by any hand-built key, because `PostKey` does not yet enforce the outbox's format. Reusing a key
+for the **same** kind is still the idempotent replay the outbox depends on.
+
 The error split is the part later code keys on. ``TransientSendError`` means try again, and carries
 ``retry_after`` when the platform said how long to wait. ``RejectedSendError`` means never: the
 platform refused this post and will refuse it again, so a retry only wastes the budget. Part 6.5's
@@ -111,7 +124,8 @@ class ChatGateway(Protocol):
         Raises:
             TransientSendError: If the send failed but may succeed on a retry.
             RejectedSendError: If the platform refused the send permanently, including a
-                ``reply_to`` naming a message it does not know.
+                ``reply_to`` naming a message it does not know, and a ``post_key`` a reaction has
+                already used.
         """
         ...
 
@@ -123,6 +137,7 @@ class ChatGateway(Protocol):
 
         Raises:
             TransientSendError: If the reaction failed but may succeed on a retry.
-            RejectedSendError: If the platform refused the reaction permanently.
+            RejectedSendError: If the platform refused the reaction permanently, including a
+                ``post_key`` a post has already used.
         """
         ...

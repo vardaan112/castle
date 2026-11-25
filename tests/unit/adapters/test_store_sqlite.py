@@ -18,7 +18,7 @@ import json
 import pathlib
 import sqlite3
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -26,12 +26,13 @@ from typing import Any
 import aiosqlite
 import pytest
 
-from chatagent.adapters.store_sqlite import COMMIT_SQL, SqliteEventStore
+from chatagent.adapters.store_sqlite import COMMIT_SQL, INSERT_EVENT_SQL, SqliteEventStore
 from chatagent.domain.events import Event, parse_event
 from chatagent.domain.fields import canonical_json
 from chatagent.domain.ids import ChatId, make_chat_id
 from chatagent.ports.event_store import (
     ConcurrencyError,
+    CorruptEventError,
     DuplicateEventError,
     EventStore,
     EventStoreError,
@@ -57,8 +58,6 @@ SCHEMA_VERSION_KEY = "schema_version"
 
 SUPPORTED_SCHEMA_VERSION = "1"
 
-LONG_PARK_SECONDS = 3600.0
-
 EXPECTED_EVENT_COLUMNS = [
     ("chat_id", "TEXT", 1),
     ("version", "INTEGER", 2),
@@ -69,6 +68,10 @@ EXPECTED_EVENT_COLUMNS = [
 ]
 
 BLOCKED_PROBE_SECONDS = 0.3
+
+INSERTS_BEFORE_THE_MIDDLE_OF_A_THREE_EVENT_BATCH = 1
+
+PARK_ON_THE_FIRST_MATCHING_STATEMENT = 0
 
 RACE_BUDGET_SECONDS = 30.0
 
@@ -454,6 +457,92 @@ async def still_running(append_task: asyncio.Task[int]) -> bool:
     is_pending = not append_task.done()
 
     return is_pending
+
+
+def build_parking_execute(
+    sql_to_park_on: str,
+    statements_to_let_through: int,
+    reached: asyncio.Event,
+    release: asyncio.Event,
+) -> Callable[..., Any]:
+    """Return a replacement ``aiosqlite`` execute that runs every statement and parks on one.
+
+    ``aiosqlite`` queues a statement on its worker thread before its only await, so a replacement
+    that runs the real statement and *then* parks puts the append exactly where a cancellation
+    lands after that statement has already taken effect. Every cancellation test below is about
+    one of those landing points, and none of them can be reached by timing.
+
+    The park ends when the test sets ``release``, never on its own. A park that only a
+    cancellation could end would prove nothing about an append that is supposed to keep waiting
+    through one: it would hang instead.
+
+    Args:
+        sql_to_park_on: The statement text to park on, compared exactly.
+        statements_to_let_through: How many matching statements to run without parking first, so a
+            test can park on the second insert of a batch rather than on the first.
+        reached: Set once the park has been entered, for the test to wait on.
+        release: Waited on while parked, for the test to set.
+
+    Returns:
+        The replacement for ``aiosqlite.Connection.execute``.
+    """
+    original_execute = aiosqlite.Connection.execute
+
+    remaining_to_let_through = statements_to_let_through
+
+    async def execute_and_park(self: aiosqlite.Connection, sql: Any, parameters: Any = None) -> Any:
+        nonlocal remaining_to_let_through
+
+        if parameters is None:
+            result = await original_execute(self, sql)
+        else:
+            result = await original_execute(self, sql, parameters)
+
+        matches_the_parking_statement = str(sql) == sql_to_park_on
+
+        if matches_the_parking_statement:
+            if remaining_to_let_through > 0:
+                remaining_to_let_through = remaining_to_let_through - 1
+            else:
+                reached.set()
+
+                await release.wait()
+
+        return result
+
+    return execute_and_park
+
+
+def build_failing_execute(sql_to_fail_on: str, failure_message: str) -> Callable[..., Any]:
+    """Return a replacement ``aiosqlite`` execute that refuses one statement instead of running it.
+
+    A full disk and an I/O error both reach the store as ``sqlite3.OperationalError`` from the
+    statement that hit them, and a ``COMMIT`` is the statement whose failure is hardest to see,
+    because everything before it succeeded.
+
+    Args:
+        sql_to_fail_on: The statement text to refuse, compared exactly.
+        failure_message: The message the refusal carries.
+
+    Returns:
+        The replacement for ``aiosqlite.Connection.execute``.
+    """
+    original_execute = aiosqlite.Connection.execute
+
+    async def execute_or_fail(self: aiosqlite.Connection, sql: Any, parameters: Any = None) -> Any:
+        matches_the_failing_statement = str(sql) == sql_to_fail_on
+
+        if matches_the_failing_statement:
+            raise sqlite3.OperationalError(failure_message)
+
+        if parameters is None:
+            result = await original_execute(self, sql)
+        else:
+            result = await original_execute(self, sql, parameters)
+
+        return result
+
+    return execute_or_fail
 
 
 async def settle_appends(
@@ -1101,57 +1190,66 @@ async def test_five_thousand_single_event_appends_stay_inside_a_loose_ceiling(
     assert stored_versions(tail) == [BULK_APPEND_COUNT]
 
 
-async def test_a_cancellation_at_the_commit_leaves_the_store_usable(
+async def test_a_cancellation_at_the_commit_still_commits_and_still_fans_out(
     tmp_path: pathlib.Path,
 ) -> None:
-    """A cancellation delivered at the COMMIT must not poison the store, and does not.
+    """The commit and the fan-out are one step, so a cancellation at the COMMIT loses neither.
 
     ``aiosqlite`` queues a statement on its worker thread before its only await, so a cancellation
-    at the COMMIT await lands *after* the commit has run. Two things follow, and this test pins
-    both. The store stays usable, because the rollback that follows tolerates there being no open
-    transaction to roll back — which is the arm of ``_roll_back_any_open_transaction`` that nothing
-    else reaches. And the batch **is** durable while the caller is told the append was cancelled,
-    so the fan-out never runs and no subscriber ever hears those events.
+    delivered at the COMMIT await lands *after* the commit has run. The batch is durable from that
+    moment and nothing can take it back, so an append that unwound there would leave every
+    subscriber permanently behind a log the file already holds — the defect this pins the fix for.
 
-    The second half is a known limit rather than a fixed defect: closing it means making the commit
-    and the publish one uncancellable step, and `KNOWN_LIMITS.md` carries the row. This test is
-    here so the behaviour cannot change silently in either direction.
+    Four things are asserted because they are one requirement. The append is still unfinished
+    after the cancellation has been delivered, which is what proves it **waits** for its own commit
+    rather than hoping the commit happens later: the park is released by the test and never by the
+    cancellation, so an append that did not wait would finish while the commit was still parked.
+    Every subscriber then receives the whole batch, the rows are in the file, and the caller is
+    still told the append was cancelled.
     """
     database_path = tmp_path / "commit-cancel.db"
 
-    async with open_store_on(database_path) as store:
+    reached_commit = asyncio.Event()
+
+    release_commit = asyncio.Event()
+
+    async with (
+        open_store_on(database_path) as store,
+        open_subscription(store) as subscription,
+    ):
         batch = build_events(CHAT_ID, 3, "cancelled-commit")
 
-        original_execute = aiosqlite.Connection.execute
-
-        reached_commit = asyncio.Event()
-
-        async def execute_and_park(
-            self: aiosqlite.Connection, sql: Any, parameters: Any = None
-        ) -> Any:
-            if parameters is None:
-                result = await original_execute(self, sql)
-            else:
-                result = await original_execute(self, sql, parameters)
-
-            if str(sql) == COMMIT_SQL:
-                reached_commit.set()
-
-                await asyncio.sleep(LONG_PARK_SECONDS)
-
-            return result
+        execute_and_park = build_parking_execute(
+            COMMIT_SQL, PARK_ON_THE_FIRST_MATCHING_STATEMENT, reached_commit, release_commit
+        )
 
         with pytest.MonkeyPatch.context() as patcher:
             patcher.setattr(aiosqlite.Connection, "execute", execute_and_park)
 
-            appending = asyncio.create_task(store.append(CHAT_ID, batch, 0))
+            appending = start_append(store, CHAT_ID, batch, 0)
 
             await reached_commit.wait()
 
             appending.cancel()
 
+            still_waiting_for_its_commit = await still_running(appending)
+
+            release_commit.set()
+
             with pytest.raises(asyncio.CancelledError):
                 await appending
+
+        delivered = await take_stored_events(subscription, 3)
+
+        assert stored_event_ids(delivered) == [
+            "cancelled-commit-0",
+            "cancelled-commit-1",
+            "cancelled-commit-2",
+        ]
+
+        assert stored_versions(delivered) == [1, 2, 3]
+
+        assert still_waiting_for_its_commit
 
         committed_version = await store.version(CHAT_ID)
 
@@ -1160,6 +1258,124 @@ async def test_a_cancellation_at_the_commit_leaves_the_store_usable(
         later_version = await store.append(CHAT_ID, build_events(CHAT_ID, 1, "after-cancel"), 3)
 
         assert later_version == 4
+
+    stored_rows = event_rows_of(database_path)
+
+    assert len(stored_rows) == 4
+
+
+async def test_a_cancellation_between_two_inserts_leaves_no_row_and_no_subscriber(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Mid-batch is the one landing point where a partial batch exists, and it rolls back whole.
+
+    The ``BEGIN`` case parks before anything has been written, so the rollback it proves has
+    nothing to discard. This parks after the second of three inserts, inside the open transaction,
+    with two rows written and uncommitted. Nothing is committed, so nothing is published either:
+    the legal batch appended afterwards is the first thing the subscriber hears, which is how this
+    suite shows a subscriber received nothing rather than waiting to see whether it does.
+    """
+    database_path = database_file(tmp_path)
+
+    reached_the_second_insert = asyncio.Event()
+
+    never_released = asyncio.Event()
+
+    async with (
+        open_store_on(database_path) as store,
+        open_subscription(store) as subscription,
+    ):
+        doomed_batch = build_events(CHAT_ID, 3, "doomed")
+
+        execute_and_park = build_parking_execute(
+            INSERT_EVENT_SQL,
+            INSERTS_BEFORE_THE_MIDDLE_OF_A_THREE_EVENT_BATCH,
+            reached_the_second_insert,
+            never_released,
+        )
+
+        with pytest.MonkeyPatch.context() as patcher:
+            patcher.setattr(aiosqlite.Connection, "execute", execute_and_park)
+
+            appending = start_append(store, CHAT_ID, doomed_batch, 0)
+
+            await reached_the_second_insert.wait()
+
+            appending.cancel()
+
+            with pytest.raises(asyncio.CancelledError):
+                await appending
+
+        rolled_back_version = await store.version(CHAT_ID)
+
+        assert rolled_back_version == 0
+
+        legal_batch = [build_event("legal-0", CHAT_ID, 20)]
+
+        legal_version = await store.append(CHAT_ID, legal_batch, 0)
+
+        assert legal_version == 1
+
+        delivered = await take_stored_events(subscription, 1)
+
+        assert stored_event_ids(delivered) == ["legal-0"]
+
+    stored_rows = event_rows_of(database_path)
+
+    assert len(stored_rows) == 1
+
+    only_row = stored_rows[0]
+
+    assert str(only_row[2]) == "legal-0"
+
+
+async def test_a_commit_that_fails_on_its_own_is_rolled_back_and_reported(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A COMMIT can fail with no cancellation at all: a full disk, an I/O error.
+
+    That failure is why the commit sits inside the ``try`` that rolls back, and it now runs on a
+    task, so the question this asks is whether its failure still comes back out: a store that lost
+    it would answer with a version for a batch it never committed, and leave the transaction open
+    for every later append to die on. The whole chain is asserted, because each link alone is
+    satisfied by a store that is broken in a different way: the caller is told, the file holds
+    nothing from that batch, no subscriber hears it, and the next append still works.
+    """
+    database_path = database_file(tmp_path)
+
+    async with (
+        open_store_on(database_path) as store,
+        open_subscription(store) as subscription,
+    ):
+        doomed_batch = build_events(CHAT_ID, 2, "doomed")
+
+        execute_or_fail = build_failing_execute(COMMIT_SQL, "disk I/O error")
+
+        with pytest.MonkeyPatch.context() as patcher:
+            patcher.setattr(aiosqlite.Connection, "execute", execute_or_fail)
+
+            with pytest.raises(sqlite3.OperationalError) as raised:
+                await store.append(CHAT_ID, doomed_batch, 0)
+
+        assert "disk I/O error" in str(raised.value)
+
+        rolled_back_version = await store.version(CHAT_ID)
+
+        assert rolled_back_version == 0
+
+        legal_batch = [build_event("legal-0", CHAT_ID, 20)]
+
+        legal_version = await store.append(CHAT_ID, legal_batch, 0)
+
+        assert legal_version == 1
+
+        delivered = await take_stored_events(subscription, 1)
+
+        assert stored_event_ids(delivered) == ["legal-0"]
+
+    stored_rows = event_rows_of(database_path)
+
+    assert len(stored_rows) == 1
 
 
 async def test_an_append_cancelled_before_it_commits_leaves_the_store_usable(
@@ -1380,3 +1596,47 @@ async def test_closing_the_store_twice_is_allowed(tmp_path: pathlib.Path) -> Non
         after_reopen = await reopened.read(CHAT_ID)
 
     assert stored_event_ids(after_reopen) == ["a-0"]
+
+
+async def test_a_row_this_adapter_cannot_decode_is_an_event_store_error(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A row the store did not write must still refuse inside the port's error hierarchy.
+
+    A durable store can be handed back bytes it did not write — a file edited by hand, a partial
+    write from an older schema, a row another process inserted. The port promises that every
+    refusal is an ``EventStoreError``, and before this the read let ``pydantic``'s own
+    ``ValidationError`` out raw: measured, ``isinstance(error, EventStoreError)`` was False. That
+    makes crash recovery, written as ``except EventStoreError``, the one caller that crashes on the
+    one failure it exists to survive.
+    """
+    database_path = database_file(tmp_path)
+
+    async with open_store_on(database_path):
+        pass
+
+    raw_connection = sqlite3.connect(database_path)
+
+    raw_connection.execute(
+        "INSERT INTO events (chat_id, version, event_id, type, at, payload_json) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        ("chat-corrupt", 1, "ev-1", "MessageReceived", "2026-01-01T00:00:00.000000Z", "{}"),
+    )
+
+    raw_connection.commit()
+
+    raw_connection.close()
+
+    async with open_store_on(database_path) as store:
+        with pytest.raises(CorruptEventError) as raised:
+            await store.read(make_chat_id("chat-corrupt"))
+
+    error = raised.value
+
+    assert isinstance(error, EventStoreError)
+
+    assert error.chat_id == "chat-corrupt"
+
+    assert error.version == 1
+
+    assert "could not be decoded" in str(error)

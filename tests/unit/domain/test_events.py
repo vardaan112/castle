@@ -13,6 +13,8 @@ from pydantic import BaseModel, ValidationError
 from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.events import (
     EVENT_TYPE_NAMES,
+    FIRST_CHUNK_INDEX,
+    MIN_CHUNK_COUNT,
     AmendRejected,
     BurstCollected,
     ChatterIgnored,
@@ -1589,3 +1591,75 @@ def test_event_rejects_an_unknown_literal_value(
 
     with pytest.raises(ValidationError, match=field_name):
         model_class(**arguments)
+
+
+def test_post_intended_defaults_to_one_unsplit_chunk() -> None:
+    """Almost every post is one message, so the unsplit case needs no caller to say so."""
+    arguments = build_post_intended_arguments()
+
+    event = PostIntended(**arguments)
+
+    assert event.chunk_index == FIRST_CHUNK_INDEX
+
+    assert event.chunk_count == MIN_CHUNK_COUNT
+
+
+def test_post_intended_accepts_a_later_chunk_of_a_full_answer() -> None:
+    """A long answer posts as several events at one revision, numbered within their own batch."""
+    arguments = build_post_intended_arguments()
+
+    arguments["chunk_index"] = 2
+
+    arguments["chunk_count"] = 3
+
+    event = PostIntended(**arguments)
+
+    assert event.chunk_index == 2
+
+    assert event.chunk_count == 3
+
+
+def test_post_intended_rejects_a_chunk_index_at_its_own_count() -> None:
+    """Index three of three describes a batch that cannot exist, and these fields are its record."""
+    arguments = build_post_intended_arguments()
+
+    arguments["chunk_index"] = 3
+
+    arguments["chunk_count"] = 3
+
+    with pytest.raises(ValidationError, match="chunk_index must be below chunk_count"):
+        PostIntended(**arguments)
+
+
+def test_post_intended_rejects_a_negative_chunk_index() -> None:
+    """Chunks are counted from zero, so there is nothing before the first."""
+    arguments = build_post_intended_arguments()
+
+    arguments["chunk_index"] = -1
+
+    with pytest.raises(ValidationError):
+        PostIntended(**arguments)
+
+
+def test_post_intended_rejects_a_chunk_count_below_one() -> None:
+    """A post is at least one chunk, because it is at least one message."""
+    arguments = build_post_intended_arguments()
+
+    arguments["chunk_count"] = 0
+
+    with pytest.raises(ValidationError):
+        PostIntended(**arguments)
+
+
+def test_post_intended_refuses_to_split_a_part_that_is_not_a_full_answer() -> None:
+    """An ack is a reaction and a status line is one message: splitting either posts it twice."""
+    arguments = build_post_intended_arguments()
+
+    arguments["part"] = "status"
+
+    arguments["chunk_index"] = 1
+
+    arguments["chunk_count"] = 2
+
+    with pytest.raises(ValidationError, match="only a full answer may be split"):
+        PostIntended(**arguments)

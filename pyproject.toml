@@ -20,6 +20,7 @@ dev = [
     "pytest-asyncio",
     "pytest-cov",
     "pytest-timeout",
+    "pytest-xdist",
     "hypothesis",
     "ruff",
     "pyright",
@@ -82,6 +83,7 @@ omit = [
     "*/chatagent/adapters/market_massive.py",
     "*/chatagent/adapters/model_anthropic.py",
     "*/chatagent/adapters/store_redpanda.py",
+    "*/chatagent/adapters/gateway_web.py",
 ]
 
 [tool.coverage.report]
@@ -176,5 +178,5 @@ layers = [
 [[tool.importlinter.contracts]]
 name = "only the actor appends events"
 type = "forbidden"
-source_modules = ["chatagent.intake", "chatagent.workers"]
+source_modules = ["chatagent.intake", "chatagent.workers", "chatagent.outbox"]
 forbidden_modules = ["chatagent.ports.event_store"]

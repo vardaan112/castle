@@ -11,7 +11,7 @@ a fake.
 unless explicitly told to. If the spec and this file disagree, the spec wins and this file is wrong.
 
 **One session per checkout.** Two sessions shared this tree once, each read the other's writes as a
-misbehaving subagent, and test files were overwritten five times. A second session takes its own copy.
+misbehaving subagent, and test files were overwritten five times. A second session copies the tree.
 
 **This file's own size cap is 200 lines.** Shorten the prose to stay under it, never a rule: a rule
 that no longer fits goes in full and something else gets tightened.
@@ -26,16 +26,17 @@ that no longer fits goes in full and something else gets tightened.
 | `make type` | `pyright` in strict mode |
 | `make imports` | `lint-imports`, the seven import contracts |
 | `make test` | `pytest` with branch coverage |
-| `make coverage` | the two coverage gates, over the data `make test` left behind |
+| `make coverage` | the five coverage gates, over the data `make test` left behind |
 | **`make check`** | lint + type + imports + test + coverage: the gate for every part |
 | `make deep` | the whole suite under the deep Hypothesis profile |
 
 Hypothesis profiles, chosen by `HYPOTHESIS_PROFILE`: `default` (derandomized, 200 examples) keeps
 `make check` reproducible; `deep` (randomized, 2000) is `make deep`. An unregistered name fails
-loudly at conftest import. A 120 s `pytest-timeout` turns a hang into a failure with a stack
-dump; `make deep` uses 900 s, since a property at 2000 examples passes 120 s honestly. A property
-generating a whole chat history takes `@slow_property`: 40 under `default`, 2000 under `deep`.
-Never `@settings(max_examples=N)` on a test — it **overrides** the profile, capping `make deep`.
+loudly at conftest import. Neither profile sets a `deadline`, and `too_slow` is suppressed: both
+judge one example in wall-clock time, so both fail on a loaded machine. A hang is caught instead
+by `pytest-timeout`, 120 s at the gate and 900 s for `deep`. A property generating a whole chat
+history takes `@slow_property`: 40 under `default`, 2000 under `deep`. Never
+`@settings(max_examples=N)` on a test — it **overrides** the profile, capping `make deep`.
 
 ## The loop for every part
 
@@ -50,16 +51,15 @@ Never `@settings(max_examples=N)` on a test — it **overrides** the profile, ca
    4.3 on add a fourth, **concurrency reviewer** (races, missing cancellation, unawaited tasks,
    anything that could post twice). Every finding is fixed or explicitly declined with a reason.
 5. **Gate.** `make check` must pass.
-6. **Decisions.** Append this part's rows **before** writing the report, and change the status of
-   any row this part supersedes. Two files, and which one a row goes in is not a style choice:
-   `DECISIONS.md` (`date | part | decision | reason | status`) takes **spec deviations and design
-   rulings**, plus a question nobody can answer yet, marked `NEEDS-REVIEW`. `KNOWN_LIMITS.md`
-   (`area | limit | why accepted | what would fix it`) takes **declined sweep findings and known
-   limits**. The fourth column is the point of the split: a limit nobody wrote an exit for is a
-   limit that becomes a defect later, discovered by whoever trips over it.
+6. **Decisions.** Append this part's rows **before** the report, and restatus any row it
+   supersedes. Which file is not a style choice: `DECISIONS.md` (`date | part | decision | reason |
+   status`) takes **spec deviations and design rulings**, plus a question nobody can answer yet,
+   marked `NEEDS-REVIEW`; `KNOWN_LIMITS.md` (`area | limit | why accepted | what would fix it`)
+   takes **declined sweep findings and known limits**. Its fourth column is the point of the split:
+   a limit with no exit written down becomes a defect, found by whoever trips over it.
 7. **Report.** Print the report in the exact format below, and write it to `.reports/part-X.Y.md`.
-   **`.reports/` is gitignored and never committed**: a report is working notes, not a repo
-   artifact, and an explicit `sl add` overrides the ignore, which is how three once got tracked.
+   **`.reports/` is gitignored and never committed**: working notes, not a repo artifact; an
+   explicit `sl add` beats the ignore, which is how three once got tracked.
 8. **Verify.** The report is checked, then the part is committed.
 
 ## Report format
@@ -80,9 +80,9 @@ Coverage bar, enforced by `make coverage` rather than by reading the report: **1
 branch on `domain/`** and on **`ports/`**, **100% on the adapters a part names** (each part adds its
 own files to that run's `--include`), **90% overall**. A `--fail-under=100` must really be 100, so a
 single partial branch fails the gate. A bar a report merely asserts is a bar that silently slips, so
-a part that promises 100% on a file puts that file in the gate. `outbox` is held to 100% by this
-file and is not in the gate yet. Adapters that hit the network are excluded and tested by contract
-tests with fakes.
+a part that promises 100% on a file puts that file in the gate. `outbox` has its own
+package-level line in the gate as of part 3.2, beside `domain/` and `ports/`. Adapters that hit the
+network are excluded and tested by contract tests with fakes.
 
 This repo is **Sapling**, not git: there is no `.git`. The report format above is reproduced from
 the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; likewise `sl status` for
@@ -90,11 +90,10 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 
 ## Design conventions
 
-- `domain/` is pure: no I/O, no asyncio, no clock or random calls.
-- Never call `datetime.now()`, `uuid4()`, `random` or `asyncio.sleep` outside `adapters/`.
+- `domain/` is pure: no I/O, no asyncio, no clock or random calls. Never call `datetime.now()`,
+  `uuid4()`, `random` or `asyncio.sleep` outside `adapters/`.
 - Every state change is a new event type in `events.py`, a state machine row, and a test.
-- `ChatState.version` and the `EventStore`'s versions both count **events applied**, so an empty
-  chat is version 0 and the first event in a chat has version 1.
+- `ChatState.version` and the store's versions count **events applied**: an empty chat is 0.
 - Only `ChatActor` appends events or posts; workers and intake return values.
 - Every log line carries `chat_id`, `request_id`, `revision`.
 - Pydantic models are frozen and set `extra="forbid"`. Both are checked for every model in the
@@ -122,8 +121,8 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 
 ## Naming
 
-This repo follows **PEP 8 naming**, enforced by ruff's `N` rules, with exactly one per-file
-ignore: N818 on `domain/errors.py`, because the spec fixes the name `IllegalTransition` and a
+This repo follows **PEP 8 naming**, enforced by ruff's `N` rules, with one per-file ignore under
+`src/`: N818 on `domain/errors.py`, because the spec fixes the name `IllegalTransition` and a
 `# noqa` would be a comment. PEP 8 overrides any personal or global style rule: `snake_case` for
 functions, locals and parameters, `UPPER_SNAKE` for module constants, `CapWords` for classes.
 
@@ -135,9 +134,9 @@ chained builtins such as `any`/`all`/`zip`), and blank lines between logical blo
 ## Banned calls outside `src/chatagent/adapters/`
 
 Enforced by `tests/unit/test_conventions.py`, which parses every file under `src/`, `tests/sim/`,
-`tests/scenarios/` and `tests/golden/`, plus `tests/histories.py` and `tests/strategies.py` because
-the simulation imports them, with `ast`, resolving aliased, `from`-style, star and rebound imports
-(`tests/unit/` is not scanned):
+`tests/scenarios/` and `tests/golden/`, plus `builders.py`, `histories.py`, `strategies.py`,
+`outbox_harness.py` and `conftest.py` directly under `tests/`, with `ast`, resolving aliased,
+`from`-style, star and rebound imports (`tests/unit/` is deliberately not scanned):
 
 - `datetime.now`, `datetime.utcnow`, `datetime.today`, `date.today`
 - `time.time`, `time.time_ns`, `time.monotonic`, `time.monotonic_ns`, `time.perf_counter`,
@@ -173,21 +172,22 @@ inward. Only `app` and `cli` wire adapters. Seven `lint-imports` contracts in `p
 | ports depend only on domain | `ports` imports no adapters, intake, workers, actor, outbox, app, cli |
 | core never touches adapters | `intake`, `workers`, `actor`, `outbox` import no adapters, app, cli |
 | adapters stay at the edge | `adapters` imports no intake, workers, actor, outbox, app, cli |
-| only the actor appends events | `intake`, `workers` import no `ports.event_store` |
+| only the actor appends events | `intake`, `workers`, `outbox` import no `ports.event_store` |
 | everything else depends inward | layers `app \| cli` > `actor` > `intake \| workers \| outbox` > `ports` > `domain`; no outward or sibling imports |
 
-Every `chatagent` subpackage must be named by at least one contract, and the "domain is pure
-(project)" contract must forbid `domain` from importing every other one; `test_conventions.py` reads `pyproject.toml` and fails when
-a new subpackage escapes both. `tests/conftest.py` fails any run in which `test_smoke_imports.py` or
+Every subpackage must be named by at least one contract, and "domain is pure (project)" must
+forbid `domain` importing every other; `test_conventions.py` reads `pyproject.toml` and fails when
+one escapes. A directory with no `__init__.py` is invisible to it and `test_smoke_imports.py`
+catches that, so neither guard is redundant. `tests/conftest.py` fails any run in which `test_smoke_imports.py` or
 `test_conventions.py` is renamed, ignored, skipped or fully deselected, unless the run is `-m live`
 or names its own paths.
 
 ## Sweep scope
 
 - **Fix what an honest mistake would cause.** Deliberate evasion is a known limit, not a defence:
-  `getattr` tricks with a computed attribute, `eval`, `exec` and reaching through `sys.modules` all
-  slip past an `ast` scanner, and the answer is to write the limit down, not to chase it.
-- **Keep tests proportional:** at most about 3 cases per rule, unless the rule has real branches.
+  `getattr` with a computed attribute, `eval`, `exec` and `sys.modules` all slip past an `ast`
+  scanner; write the limit down rather than chase it.
+- **Keep tests proportional:** ~3 cases per rule, unless it has real branches.
 
 ## Commits
 

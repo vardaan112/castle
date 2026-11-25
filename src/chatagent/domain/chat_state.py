@@ -78,6 +78,7 @@ in it checks that a resumed state's ``version`` agrees with the first event it i
 """
 
 from collections.abc import Iterable, Mapping
+from datetime import datetime
 from typing import TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -92,6 +93,7 @@ from chatagent.domain.events import (
     ClarificationAsked,
     ClarificationExpired,
     Event,
+    FailureReason,
     IntakeDecided,
     MessageReceived,
     PostConfirmed,
@@ -328,6 +330,36 @@ class ChatState(BaseModel):
 
     bot_messages: dict[MessageIdField, PostKeyField]
 
+    settled_messages: dict[MessageIdField, UtcDatetime]
+
+    failure_reasons: dict[RequestIdField, FailureReason]
+
+    @property
+    def pending_in_order(self) -> tuple[PostIntended, ...]:
+        """Return the posts still waiting to be confirmed, oldest intention first.
+
+        The outbox sends in the order it decided to post, so it needs the pending posts in the
+        order they were appended rather than in whatever order a mapping iterates. ``pending_posts``
+        is built by copying the previous mapping and adding one key, and a confirmation deletes one
+        key from a copy, so insertion order is append order and a confirmation in the middle leaves
+        the rest in order. This exposes that rather than leaving every caller to depend on it.
+
+        It is derived rather than stored, so there is no second record of the order to disagree
+        with the mapping. A key cannot be re-added once it is pending or confirmed, which is what
+        makes "insertion order" well defined here.
+
+        Returns:
+            Every pending post, in the order its intention was appended.
+        """
+        ordered_posts: list[PostIntended] = []
+
+        for one_post in self.pending_posts.values():
+            ordered_posts.append(one_post)
+
+        pending_in_order = tuple(ordered_posts)
+
+        return pending_in_order
+
     def apply(self, event: Event) -> "ChatState":
         """Return the state this event leaves behind, leaving this state untouched.
 
@@ -431,6 +463,8 @@ class _StateChanges(TypedDict, total=False):
     confirmed_posts: dict[PostKey, MessageId]
     post_requests: dict[PostKey, RequestId | None]
     bot_messages: dict[MessageId, PostKey]
+    settled_messages: dict[MessageId, datetime]
+    failure_reasons: dict[RequestId, FailureReason]
 
 
 def _results_after_transition(
@@ -1002,6 +1036,29 @@ def _attempts_after_worker_started(state: ChatState, event: WorkerStarted) -> di
     return new_attempts
 
 
+def _failure_reasons_after_worker_failed(
+    state: ChatState, event: WorkerFailed
+) -> dict[RequestId, FailureReason]:
+    """Return the failure reasons after one worker gave up, with this request's reason the newest.
+
+    Every ``WorkerFailed`` is recorded, not only the one that ends the request, because what the
+    apology wants is the *last* thing that went wrong and a worker that failed while another was
+    still live is still the most recent. Overwriting rather than appending is what makes it "last".
+
+    Args:
+        state: The state before the event.
+        event: The failure, which names the request and the reason the worker gave.
+
+    Returns:
+        The new reason index, holding every earlier entry plus this one.
+    """
+    updated_reasons: dict[RequestId, FailureReason] = _mapping_copy(state.failure_reasons)
+
+    updated_reasons[event.request_id] = event.reason
+
+    return updated_reasons
+
+
 def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChanges:
     """Return the changes an event that names one request makes to the request index.
 
@@ -1035,6 +1092,11 @@ def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChan
         new_attempts = _attempts_after_worker_started(state, event)
 
         changes["attempts"] = new_attempts
+
+    if isinstance(event, WorkerFailed):
+        new_failure_reasons = _failure_reasons_after_worker_failed(state, event)
+
+        changes["failure_reasons"] = new_failure_reasons
 
     return changes
 
@@ -1134,7 +1196,12 @@ def _changes_for_event(state: ChatState, event: Event) -> _StateChanges:
 
         return closed_changes
 
-    if isinstance(event, BurstCollected | IntakeDecided | ChatterIgnored):
+    if isinstance(event, IntakeDecided | ChatterIgnored):
+        settled_changes = _settled_messages_changes(state, event)
+
+        return settled_changes
+
+    if isinstance(event, BurstCollected):
         no_changes: _StateChanges = {}
 
         return no_changes
@@ -1152,6 +1219,63 @@ def _changes_for_event(state: ChatState, event: Event) -> _StateChanges:
     request_changes = _request_event_changes(state, event)
 
     return request_changes
+
+
+def _settled_messages_changes(
+    state: ChatState, event: IntakeDecided | ChatterIgnored
+) -> _StateChanges:
+    """Return the changes that record which messages intake has finished deciding about.
+
+    A message is settled once intake has said what it is: either a decision names it, or it was
+    chatter the bot deliberately stayed quiet about. The release policy needs this to decide when
+    an ack may go out, because an ack may only overtake an earlier message that has been settled
+    **or** has waited long enough.
+
+    The release rule reads only **membership** here, not the time: "waited long enough" is measured
+    from the message's own ``received_at``, because that is when the wait started. An earlier
+    version of this docstring said the stored time was what the wait is measured from, which was
+    never true — shifting every value in this mapping by ten thousand days changes no release
+    decision. The time is kept because it is the only record of *when* intake finished with a
+    message, which the log otherwise does not hold per message, and because a rule that wants it
+    should find it already there rather than reconstruct it from a scan of the log.
+
+    The time stored is the event's ``at``, so a fold is a pure function of the log: replaying the
+    same events gives the same settled times whenever the replay happens.
+
+    A decision settles every message in its burst at once, which is what makes a burst a burst. An
+    id already settled keeps its first time, because intake deciding twice about one message does
+    not make it settle later; the mapping is written with the earlier entry kept.
+
+    Args:
+        state: The state before the event.
+        event: The decision, or the deliberate silence, that settles one or more messages.
+
+    Returns:
+        The new settled-message times.
+    """
+    settled_times = _mapping_copy(state.settled_messages)
+
+    settling_ids: tuple[MessageId, ...] = ()
+
+    event_is_a_decision = isinstance(event, IntakeDecided)
+
+    if event_is_a_decision:
+        settling_ids = event.message_ids
+
+    if not event_is_a_decision:
+        settling_ids = (event.message_id,)
+
+    for one_message_id in settling_ids:
+        already_settled = one_message_id in settled_times
+
+        if already_settled:
+            continue
+
+        settled_times[one_message_id] = event.at
+
+    changes: _StateChanges = {"settled_messages": settled_times}
+
+    return changes
 
 
 def empty(chat_id: ChatId) -> ChatState:
@@ -1185,6 +1309,10 @@ def empty(chat_id: ChatId) -> ChatState:
 
     no_bot_messages: dict[MessageId, PostKey] = {}
 
+    no_settled_messages: dict[MessageId, datetime] = {}
+
+    no_failure_reasons: dict[RequestId, FailureReason] = {}
+
     empty_state = ChatState(
         chat_id=chat_id,
         version=no_events_applied,
@@ -1198,6 +1326,8 @@ def empty(chat_id: ChatId) -> ChatState:
         pending_posts=no_pending_posts,
         confirmed_posts=no_confirmed_posts,
         post_requests=no_post_requests,
+        settled_messages=no_settled_messages,
+        failure_reasons=no_failure_reasons,
         bot_messages=no_bot_messages,
     )
 
@@ -1287,8 +1417,10 @@ def unblockable(state: ChatState) -> tuple[RequestId, ...]:
     on a dependency that has already finished, and it is unblocked only once every one of them
     has. Spec section 4 says "last dependency posted" and section 9's release rule holds an answer
     while a dependency is "not POSTED", so a dependent of a cancelled or failed request is
-    unblocked here and would still be held there; that contradiction belongs to the outbox part and
-    is recorded rather than decided here.
+    unblocked here and would be held for ever there. **Part 3.1 decided that contradiction the same
+    way this function does**: the release rule reads "not terminal", because a dependency that will
+    never post would otherwise leave a request that was unblocked here, worked on and answered with
+    its answer withheld for all time and nothing in the log saying why.
 
     The walk is over ``request_order``, which is kept in seq order, so the ids come back in seq
     order, and no two of them share a seq because the fold refuses a request at a position

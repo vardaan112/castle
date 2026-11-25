@@ -714,6 +714,109 @@ async def test_a_rejected_quote_does_not_spend_a_scripted_failure() -> None:
     assert post_entries[0].message_id == posted_id
 
 
+async def test_a_cross_kind_reaction_does_not_spend_a_scripted_failure() -> None:
+    """A reaction reusing a post's key is refused permanently, and the armed failure survives.
+
+    The same reading as the rejected quote above, applied to the other permanent refusal: the
+    gateway refused the call rather than attempting it, so there was no send for the platform to
+    fail. A gateway that spent the budget here would hand part 6.5 a transient error for a send
+    that can never succeed, and the retry the test armed its failure for would never happen.
+    """
+    _clock, gateway = open_gateway()
+
+    delivered = await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="what is AAPL doing?", reply_to=None
+    )
+
+    await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    gateway.fail_next(1, TransientSendError(RETRY_AFTER_SECONDS))
+
+    with pytest.raises(RejectedSendError):
+        await react_once(gateway, "r-1:1:full", delivered.message_id)
+
+    with pytest.raises(TransientSendError):
+        await post_one(gateway, "r-2:1:full", "NVDA is down 0.4%.", None)
+
+    posted_id = await post_one(gateway, "r-2:1:full", "NVDA is down 0.4%.", None)
+
+    post_entries = entries_of_kind(gateway, POST_KIND)
+
+    assert len(post_entries) == 2
+
+    assert post_entries[1].message_id == posted_id
+
+
+async def test_a_cross_kind_post_does_not_spend_a_scripted_failure() -> None:
+    """The other order of the same refusal, which also leaves the armed failure where it was.
+
+    Without this half a gateway could check the kind on the way into ``react`` only, spend the
+    budget on a post that reuses an ack's key, and the test above would still pass.
+    """
+    _clock, gateway = open_gateway()
+
+    delivered = await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="what is AAPL doing?", reply_to=None
+    )
+
+    await react_once(gateway, "r-1:1:ack", delivered.message_id)
+
+    gateway.fail_next(1, TransientSendError(RETRY_AFTER_SECONDS))
+
+    with pytest.raises(RejectedSendError):
+        await post_one(gateway, "r-1:1:ack", "AAPL is up 1.2%.", None)
+
+    with pytest.raises(TransientSendError):
+        await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    posted_id = await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    post_entries = entries_of_kind(gateway, POST_KIND)
+
+    assert len(post_entries) == 1
+
+    assert post_entries[0].message_id == posted_id
+
+
+async def test_a_refused_cross_kind_send_leaves_the_key_replayable_for_its_own_kind() -> None:
+    """A refused reuse changes nothing, so the key's own kind still replays from the record.
+
+    This is the crash path one step on. The post landed, something retried the same key as a
+    reaction, the gateway refused it — and the retry that the outbox really wanted, the post under
+    that key, still has to come back with the same id and leave the transcript the length it was.
+    A gateway that disturbed the key's record on its way to refusing — dropping it, say — would
+    pass the two refusal tests in the contract suite, which read the transcript rather than the
+    record, and fail here. Measured, not assumed: a gateway that drops the record on the way to
+    raising fails this test and no other, out of the forty-eight in this module and the gateway
+    contract together. Both orders are in one test because both records are equally droppable.
+    """
+    _clock, gateway = open_gateway()
+
+    delivered = await inject_one(
+        gateway, chat_id=CHAT_ID, sender=ALICE, text="what is AAPL doing?", reply_to=None
+    )
+
+    first_id = await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    with pytest.raises(RejectedSendError):
+        await react_once(gateway, "r-1:1:full", delivered.message_id)
+
+    replayed_id = await post_one(gateway, "r-1:1:full", "AAPL is up 1.2%.", None)
+
+    assert replayed_id == first_id
+
+    assert len(entries_of_kind(gateway, POST_KIND)) == 1
+
+    await react_once(gateway, "r-1:1:ack", delivered.message_id)
+
+    with pytest.raises(RejectedSendError):
+        await post_one(gateway, "r-1:1:ack", "NVDA is down 0.4%.", None)
+
+    await react_once(gateway, "r-1:1:ack", delivered.message_id)
+
+    assert len(entries_of_kind(gateway, REACTION_KIND)) == 1
+
+
 async def test_a_replayed_post_key_does_not_spend_a_scripted_failure() -> None:
     """A repeat of a key already posted is answered from the record, so it cannot fail.
 

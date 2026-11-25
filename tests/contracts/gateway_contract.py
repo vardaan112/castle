@@ -25,6 +25,13 @@ place in this file that names an adapter's field names is that harness.
 Every test that reads ``incoming()`` opens the stream *before* injecting. Whether a gateway
 buffers a message delivered before anyone was listening is not ruled, and a test that assumed it
 did would be testing one gateway's queue rather than the port.
+
+The seen post keys are **one** namespace for every gateway, not one per kind: ``SPEC.md`` line 356
+gives the gateway a set of seen keys, so a key a post has used is refused for a reaction and the
+other way round. ``CROSS_KIND_REUSE_REASON`` below is this suite's own copy of the required words
+rather than an import from an adapter, which is the point: the wording is a promise of the port
+that a new gateway has to meet, and a suite reading one implementation's constant would pass
+whatever that implementation happened to say.
 """
 
 import asyncio
@@ -72,6 +79,8 @@ REACTION_KIND = "reaction"
 EYES_EMOJI = "\N{EYES}"
 
 UNKNOWN_MESSAGE_ID = make_message_id("msg_999999")
+
+CROSS_KIND_REUSE_REASON = "post_key reused across kinds"
 
 INCOMING_TIMEOUT_SECONDS = 5.0
 
@@ -809,6 +818,77 @@ async def test_two_reactions_with_the_same_emoji_and_different_keys_both_react(
     assert len(reactions) == 2
 
     assert bodies_of(reactions) == [EYES_EMOJI, EYES_EMOJI]
+
+
+async def test_a_key_a_post_has_used_is_refused_for_a_reaction(harness: GatewayHarness) -> None:
+    """One key carries one send: a reaction reusing a post's key is refused for good.
+
+    The refusal is permanent rather than transient because the record it collides with does not go
+    away: the same call retried under the same key is refused again for the same reason, and part
+    6.5 reads exactly that out of the error type. A gateway raising a transient error here would be
+    retried for ever.
+
+    The reason text is asserted exactly rather than merely non-empty, which is what the two
+    unknown-message tests below do. There the words name the message, so only the author of the
+    message knows them; here the words are the same for every gateway, and they are the one thing
+    that tells a log reader this refusal from a quote of a message the platform never delivered.
+    """
+    seed = await establish_chat(harness, CHAT_ID)
+
+    shared_key = make_post_key("r-1:1:full")
+
+    one_post = make_outgoing_post(
+        post_key=shared_key, chat_id=CHAT_ID, text="AAPL is up 1.2%.", reply_to=None
+    )
+
+    await harness.gateway.post(one_post)
+
+    records_before = harness.records()
+
+    one_reaction = make_reaction(
+        post_key=shared_key, chat_id=CHAT_ID, message_id=seed.message_id, emoji=EYES_EMOJI
+    )
+
+    with pytest.raises(RejectedSendError) as raised:
+        await harness.gateway.react(one_reaction)
+
+    assert raised.value.reason == CROSS_KIND_REUSE_REASON
+
+    assert harness.records() == records_before
+
+
+async def test_a_key_a_reaction_has_used_is_refused_for_a_post(harness: GatewayHarness) -> None:
+    """The same rule in the other order, which is the half a one-sided check would pass.
+
+    A gateway that keeps its reactions in their own namespace and looks only at its posted keys on
+    the way into ``react`` passes the post-then-reaction case above and lets this one through, so
+    the key here is the one a *reaction* took and the post is the send that has to be refused. What
+    is asserted is the same pair: the permanent error with its reason, and a record that did not
+    grow. Whether a refused send quietly consumed a platform id is not asserted, because the port
+    promises nothing about how ids are handed out.
+    """
+    seed = await establish_chat(harness, CHAT_ID)
+
+    shared_key = make_post_key("r-1:1:ack")
+
+    one_reaction = make_reaction(
+        post_key=shared_key, chat_id=CHAT_ID, message_id=seed.message_id, emoji=EYES_EMOJI
+    )
+
+    await harness.gateway.react(one_reaction)
+
+    records_before = harness.records()
+
+    one_post = make_outgoing_post(
+        post_key=shared_key, chat_id=CHAT_ID, text="AAPL is up 1.2%.", reply_to=None
+    )
+
+    with pytest.raises(RejectedSendError) as raised:
+        await harness.gateway.post(one_post)
+
+    assert raised.value.reason == CROSS_KIND_REUSE_REASON
+
+    assert harness.records() == records_before
 
 
 async def test_a_post_quoting_a_message_the_gateway_never_saw_is_rejected(

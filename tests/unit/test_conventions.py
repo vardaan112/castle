@@ -4,6 +4,7 @@ import ast
 import importlib
 import pathlib
 import pkgutil
+import re
 import tomllib
 from typing import Any, NamedTuple
 
@@ -1339,7 +1340,14 @@ def test_domain_purity_contract_forbids_every_other_subpackage() -> None:
 
 
 def test_every_subpackage_is_named_by_an_import_contract() -> None:
-    """Every subpackage must appear in some contract, so none is left unconstrained."""
+    """Every subpackage must appear in some contract, so none is left unconstrained.
+
+    A layered contract names its packages in ``layers`` rather than in ``source_modules`` or
+    ``forbidden_modules``, and reading only the latter two made this test stricter than the rule it
+    enforces: a subpackage whose only constraint is its layer was reported as constrained by
+    nothing. It failed closed, so nothing escaped, but the tempting repair was to add the name to a
+    ``forbidden_modules`` list where it did not belong.
+    """
     subpackage_names = collect_subpackage_names()
 
     contracts = load_import_contracts()
@@ -1356,6 +1364,14 @@ def test_every_subpackage_is_named_by_an_import_contract() -> None:
 
         for one_forbidden in forbidden_names:
             mentioned_names.add(one_forbidden)
+
+        layer_names = one_contract.get("layers", [])
+
+        for one_layer in layer_names:
+            for one_part in str(one_layer).split("|"):
+                stripped_part = one_part.strip()
+
+                mentioned_names.add("chatagent." + stripped_part)
 
     unconstrained_names: list[str] = []
 
@@ -1565,7 +1581,15 @@ def test_every_pydantic_model_in_the_package_is_frozen() -> None:
 
 SCANNED_TEST_DIRECTORY_NAMES = ["sim", "scenarios", "golden"]
 
-SCANNED_TEST_FILE_NAMES = ["builders.py", "histories.py", "strategies.py"]
+MIN_LITERAL_FRAGMENT = 6
+
+SCANNED_TEST_FILE_NAMES = [
+    "builders.py",
+    "histories.py",
+    "strategies.py",
+    "outbox_harness.py",
+    "conftest.py",
+]
 
 
 def find_scanned_test_roots() -> list[pathlib.Path]:
@@ -1686,8 +1710,23 @@ def test_bare_model_copy_is_allowed() -> None:
 
 
 def test_scanned_test_directories_have_no_violations() -> None:
-    """The simulation, scenario and golden test trees must be free of banned calls."""
+    """The simulation, scenario and golden test trees must be free of banned calls.
+
+    Each root is asserted to exist first, which its sibling for named files already did and this
+    one did not. ``rglob`` over a directory that is not there returns nothing without complaining,
+    so renaming or deleting ``tests/sim/`` would have left this test green while the scan it names
+    stopped happening — and the simulation is the tree whose determinism the scan exists to defend.
+    """
     scanned_roots = find_scanned_test_roots()
+
+    assert len(scanned_roots) == len(SCANNED_TEST_DIRECTORY_NAMES)
+
+    for one_root in scanned_roots:
+        missing_message = (
+            f"the scanned test tree {one_root} does not exist, so nothing in it was scanned"
+        )
+
+        assert one_root.is_dir(), missing_message
 
     found_violations: list[Violation] = []
 
@@ -1886,3 +1925,178 @@ def test_the_suite_treats_warnings_as_errors() -> None:
     )
 
     assert ignoring_filters == [], suppression_message
+
+
+def read_coverage_include_patterns() -> list[str]:
+    """Return every path pattern the Makefile's coverage gates include.
+
+    Returns:
+        One pattern per comma-separated entry, across all the gate's include lists.
+    """
+    this_file = pathlib.Path(__file__).resolve()
+
+    repo_root = this_file.parents[2]
+
+    makefile_path = repo_root / "Makefile"
+
+    makefile_text = makefile_path.read_text(encoding="utf-8")
+
+    patterns: list[str] = []
+
+    for one_line in makefile_text.splitlines():
+        marker = "--include='"
+
+        marker_at = one_line.find(marker)
+
+        if marker_at < 0:
+            continue
+
+        after_marker = one_line[marker_at + len(marker) :]
+
+        closing_quote = after_marker.find("'")
+
+        include_list = after_marker[:closing_quote]
+
+        for one_entry in include_list.split(","):
+            patterns.append(one_entry)
+
+    return patterns
+
+
+def test_every_coverage_gate_pattern_matches_a_file_that_exists() -> None:
+    """Hold the coverage gates' include lists to the files on disk, in both directions.
+
+    The adapters gate is a hand-written list of ten filenames, and a wrong name in it does not
+    fail: measured, ``--include='*/adapters/clock_fake.py,*/adapters/NOSUCHFILE.py'`` exits 0 and
+    reports 100% on the one file that matched, while a wholly bogus include exits 1. So a rename, a
+    deletion or a typo silently drops a file from the 100% bar and leaves the gate green — which is
+    exactly the "a bar a report merely asserts is a bar that silently slips" failure ``CLAUDE.md``
+    warns about, in the one gate that is a file list rather than a package glob.
+    """
+    patterns = read_coverage_include_patterns()
+
+    assert len(patterns) > 0, "the Makefile declares no coverage include patterns"
+
+    this_file = pathlib.Path(__file__).resolve()
+
+    repo_root = this_file.parents[2]
+
+    source_root = repo_root / "src"
+
+    unmatched: list[str] = []
+
+    for one_pattern in patterns:
+        suffix = one_pattern.removeprefix("*/")
+
+        matches = list(source_root.rglob(suffix))
+
+        if len(matches) == 0:
+            unmatched.append(one_pattern)
+
+    failure_message = (
+        f"these coverage gate patterns match no file under src/, so the files they were meant "
+        f"to hold at 100% are no longer in the gate: {unmatched}"
+    )
+
+    assert unmatched == [], failure_message
+
+
+def read_active_decision_literals() -> list[tuple[int, str]]:
+    """Return every double-quoted literal an Active decision row claims the code posts.
+
+    Only rows whose status is Active are read: a Superseded row is a record of what used to be
+    true and is meant to disagree with the tree.
+
+    Returns:
+        One ``(line number, literal)`` pair per quoted literal found in an Active row.
+    """
+    this_file = pathlib.Path(__file__).resolve()
+
+    repo_root = this_file.parents[2]
+
+    decisions_path = repo_root / "DECISIONS.md"
+
+    decisions_text = decisions_path.read_text(encoding="utf-8")
+
+    found: list[tuple[int, str]] = []
+
+    line_number = 0
+
+    for one_line in decisions_text.splitlines():
+        line_number = line_number + 1
+
+        if not one_line.startswith("|"):
+            continue
+
+        if not one_line.rstrip().endswith("| Active |"):
+            continue
+
+        for one_match in re.finditer(r'`"([^"`]{12,})"`', one_line):
+            found.append((line_number, one_match.group(1)))
+
+    return found
+
+
+def test_every_literal_an_active_decision_quotes_is_in_the_tree() -> None:
+    """Hold the decision log's quoted user-facing strings to the strings the code actually uses.
+
+    This is the cheapest guard against the failure this project finds most often: a fix lands in
+    the code while the prose describing the old behaviour is left standing somewhere else. The
+    Stage B exit audit found exactly one such row — an Active row still quoting the apology text
+    that part 3.1's sweep had replaced — and swept this class exhaustively to show it was bounded
+    rather than the tip of an iceberg.
+
+    A literal is only checked when its row is **Active**: a Superseded row exists precisely to
+    record what used to be true, so disagreeing with the tree is its job. Literals shorter than a
+    dozen characters are skipped, because a short quoted fragment is usually a field name or a
+    status word rather than something a user reads.
+
+    A row may quote a **template** — `"On it: {question}"` — where the code holds the prefix and
+    interpolates the rest, so a literal that does not appear whole is split on its placeholders and
+    each substantial segment is looked for instead. That is what makes the check report drift in
+    what the user reads rather than drift in how a row chose to write it down.
+    """
+    quoted_literals = read_active_decision_literals()
+
+    assert len(quoted_literals) > 0, (
+        "no Active decision row quotes a literal; has the format changed?"
+    )
+
+    this_file = pathlib.Path(__file__).resolve()
+
+    repo_root = this_file.parents[2]
+
+    searched_text = ""
+
+    for one_root_name in ["src", "tests"]:
+        for one_path in (repo_root / one_root_name).rglob("*.py"):
+            searched_text = searched_text + one_path.read_text(encoding="utf-8")
+
+    missing: list[str] = []
+
+    for one_line_number, one_literal in quoted_literals:
+        if one_literal in searched_text:
+            continue
+
+        segments = re.split(r"\{[^}]*\}", one_literal)
+
+        every_segment_is_present = True
+
+        for one_segment in segments:
+            if len(one_segment) < MIN_LITERAL_FRAGMENT:
+                continue
+
+            if one_segment not in searched_text:
+                every_segment_is_present = False
+
+        if every_segment_is_present:
+            continue
+
+        missing.append(f"DECISIONS.md:{one_line_number} quotes {one_literal!r}")
+
+    failure_message = (
+        f"these Active decision rows quote a user-facing literal that appears nowhere under "
+        f"src/ or tests/, so either the code moved on or the row should be Superseded: {missing}"
+    )
+
+    assert missing == [], failure_message

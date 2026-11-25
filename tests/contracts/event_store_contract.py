@@ -16,7 +16,7 @@ import tempfile
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Protocol, cast, runtime_checkable
 
 import pytest
 from hypothesis import given
@@ -290,19 +290,35 @@ def stored_events_only(stored_events: Sequence[StoredEvent]) -> list[Event]:
     return plain_events
 
 
+@runtime_checkable
+class ClosableSubscription(Protocol):
+    """A subscriber that can be closed: whatever ``subscribe`` returns carries this ``aclose``."""
+
+    async def aclose(self) -> None:
+        """End the subscription and unregister it."""
+        ...
+
+
 async def close_subscription(subscription: AsyncIterator[StoredEvent]) -> None:
     """Close one subscriber's iterator.
 
     The port declares ``subscribe`` as returning an ``AsyncIterator``, which has no closing
-    operation of its own, so closing means the async generator protocol's ``aclose``. That is the
+    operation of its own, so closing means the ``aclose`` the returned subscription carries: an
+    async generator has one, and so does the ``Subscription`` the stores now return. That is the
     reading of "closing a subscriber" this suite tests.
+
+    The cast names the **operation** rather than one implementation's class. It used to claim the
+    subscription was an ``AsyncGenerator``, which stopped being true when the hub started returning
+    its own object — a cast is erased at runtime so nothing broke, but the assertion was false and
+    an ``asend`` through it would have failed. Naming the operation keeps the suite store-agnostic,
+    which is the one thing it may not give up.
 
     Args:
         subscription: The iterator to close.
     """
-    generator = cast(AsyncGenerator[StoredEvent, None], subscription)
+    closable = cast(ClosableSubscription, subscription)
 
-    await generator.aclose()
+    await closable.aclose()
 
 
 @asynccontextmanager

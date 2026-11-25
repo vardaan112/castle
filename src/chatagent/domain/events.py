@@ -43,11 +43,13 @@ from chatagent.domain.requests import Request, RequestSpec, RequestState
 __all__ = [
     "EVENT_ADAPTER",
     "EVENT_TYPE_NAMES",
+    "FIRST_CHUNK_INDEX",
     "MAX_ANSWER_LENGTH",
     "MAX_CLARIFICATION_QUESTION_LENGTH",
     "MAX_TOOL_NAME_LENGTH",
     "MIN_ANSWER_LENGTH",
     "MIN_ATTEMPT",
+    "MIN_CHUNK_COUNT",
     "MIN_CLARIFICATION_QUESTION_LENGTH",
     "MIN_MESSAGE_ID_COUNT",
     "MIN_TOOL_NAME_LENGTH",
@@ -123,6 +125,17 @@ FailureReason = Literal[
 DiscardReason = Literal["stale_revision", "cancelled", "hedge_loser", "speculative"]
 
 PostPart = Literal["ack", "status", "fast", "full", "clarify", "apology"]
+
+FIRST_CHUNK_INDEX = 0
+"""The chunk index of an unsplit post, and of the first chunk of a split one.
+
+A post key carries a chunk suffix only above this index, so the first chunk of a long answer keys
+exactly as a short answer would: the fence an answer is posted behind does not change because the
+answer turned out to be long.
+"""
+
+MIN_CHUNK_COUNT = 1
+"""The chunk count of a post that was not split, which is every post but a long answer."""
 
 
 def _check_ids_are_unique(ids: tuple[str, ...], field_name: str) -> None:
@@ -591,6 +604,50 @@ class PostIntended(EventBase):
     part: PostPart
 
     payload: OutgoingPost | Reaction
+
+    chunk_index: int = Field(default=FIRST_CHUNK_INDEX, ge=FIRST_CHUNK_INDEX)
+
+    chunk_count: int = Field(default=MIN_CHUNK_COUNT, ge=MIN_CHUNK_COUNT)
+
+    @model_validator(mode="after")
+    def check_the_chunk_numbering_is_usable(self) -> "PostIntended":
+        """Reject a chunk numbered outside its own batch, or a chunked post that cannot be one.
+
+        A long answer is posted as several events that share a request and a revision and differ
+        only in ``chunk_index``, so the numbering is what tells a reader which part of the answer
+        it is holding and how many parts there are. An index at or above the count describes a
+        batch that cannot exist, and the two fields are the only record of it: the post key carries
+        the index but is never parsed, and the text has had its own ``(i/n)`` suffix added by then,
+        which is display rather than data.
+
+        Only a full answer may be split. An ack is a reaction, a status line and an apology are one
+        message each, and chunking any of them would post the same notice several times.
+
+        Returns:
+            The validated event.
+
+        Raises:
+            ValueError: If chunk_index is not below chunk_count, or a part other than full is
+                split into more than one chunk.
+        """
+        if self.chunk_index >= self.chunk_count:
+            numbering_message = (
+                f"chunk_index must be below chunk_count, got index {self.chunk_index} "
+                f"and count {self.chunk_count}"
+            )
+
+            raise ValueError(numbering_message)
+
+        part_is_full = self.part == "full"
+
+        is_split = self.chunk_count > MIN_CHUNK_COUNT
+
+        if is_split and not part_is_full:
+            split_message = f"only a full answer may be split into chunks, got part {self.part}"
+
+            raise ValueError(split_message)
+
+        return self
 
     @model_validator(mode="after")
     def check_full_answer_names_a_revision(self) -> "PostIntended":
