@@ -653,6 +653,29 @@ async def test_a_rate_limit_carries_the_retry_after_the_provider_sent() -> None:
     await adapter.aclose()
 
 
+async def test_a_negative_retry_after_reaches_the_caller_unfloored() -> None:
+    """The adapter reports what the provider said, including a negative, and floors nothing.
+
+    This is the other half of the floor in the actor's retry path, and the reason that floor has to
+    exist: a scheduler refuses a negative delay, and the registry gives up on a chat whose actor
+    raises, so one malformed header would drop a whole conversation. Pinning it here means a later
+    change that started flooring in the adapter cannot quietly make the actor's guard look
+    unnecessary.
+    """
+    refusal = httpx2.Response(429, headers={"retry-after": "-1"}, json={})
+
+    transcript = Transcript([refusal])
+
+    adapter = client_over(transcript)
+
+    with pytest.raises(RateLimitedError) as caught:
+        await adapter.create(make_request())
+
+    assert caught.value.retry_after == -1.0
+
+    await adapter.aclose()
+
+
 async def test_a_rate_limit_with_no_header_carries_no_guidance() -> None:
     """Nothing is invented when the provider said nothing."""
     transcript = Transcript([httpx2.Response(429, json={})])

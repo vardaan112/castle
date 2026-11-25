@@ -1963,12 +1963,26 @@ def test_the_backoff_of_each_attempt_is_exact(attempt: int, delay_s: float) -> N
     assert backoff_delay_s(attempt) == delay_s
 
 
-@pytest.mark.parametrize("attempt", [0, 4, 99])
-def test_an_attempt_outside_the_table_takes_its_nearest_entry(attempt: int) -> None:
-    """A fence or a hedge can produce a retry past the budget, and it still has to wait."""
+OUT_OF_TABLE_CASES: list[tuple[int, float]] = [
+    (0, 1.0),
+    (4, 4.0),
+    (99, 4.0),
+]
+
+
+@pytest.mark.parametrize(("attempt", "expected_delay_s"), OUT_OF_TABLE_CASES)
+def test_an_attempt_outside_the_table_takes_its_nearest_entry(
+    attempt: int, expected_delay_s: float
+) -> None:
+    """A fence or a hedge can produce a retry past the budget, and it still has to wait.
+
+    Each case names the entry it must clamp to, rather than only that *some* entry comes back.
+    The weaker form could not fail: inverting either clamp left it green, because an inverted
+    clamp still returns a member of the table.
+    """
     delay_s = backoff_delay_s(attempt)
 
-    assert delay_s in RETRY_BACKOFF_SECONDS
+    assert delay_s == expected_delay_s
 
 
 @pytest.mark.parametrize(

@@ -5,7 +5,9 @@ asks the model once, and runs every tool it asked for together. A turn that asks
 answer. A provider failure becomes a failure the chat can decide to retry; a cancellation is
 re-raised untouched, because the actor cancels only work nobody wants and an apology for it would
 be worse than silence. A run that spends its cost class's budget of turns, tokens or wall seconds
-is a failure the chat never retries, because a second attempt would spend the same budget again.
+is a failure the chat does not retry at the revision it was reported for, because a second attempt
+would spend the same budget again. A breach reported at an older revision is retried, by the
+actor's own fence rather than by anything here.
 """
 
 import asyncio
@@ -968,7 +970,7 @@ class Worker:
             budget: What this request's cost class may spend.
 
         Returns:
-            The failure, which the chat never retries.
+            The failure, which the chat does not retry at the revision it names.
         """
         self._log_failure(job, revision, TURN_BUDGET_REASON, f"took all {budget.turns} turns")
 
@@ -990,7 +992,7 @@ class Worker:
             budget: What this request's cost class may spend.
 
         Returns:
-            The failure, which the chat never retries.
+            The failure, which the chat does not retry at the revision it names.
         """
         detail = f"spent {tokens_spent} tokens of {budget.tokens}"
 
@@ -1013,7 +1015,7 @@ class Worker:
             budget: What this request's cost class may spend.
 
         Returns:
-            The failure, which the chat never retries.
+            The failure, which the chat does not retry at the revision it names.
         """
         detail = f"ran past its {budget.wall_s} seconds"
 

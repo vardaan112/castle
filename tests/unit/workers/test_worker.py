@@ -106,9 +106,13 @@ ONE_TOKEN = 1
 NO_TOKENS_AT_ALL = 0
 
 
-def spec_for(question: str, tickers: tuple[str, ...]) -> RequestSpec:
+def spec_for(
+    question: str, tickers: tuple[str, ...], cost_class: CostClass = "quick"
+) -> RequestSpec:
     """Return a quick request spec for one question."""
-    built = make_request_spec(question=question, tickers=tickers, as_of=AS_OF, cost_class="quick")
+    built = make_request_spec(
+        question=question, tickers=tickers, as_of=AS_OF, cost_class=cost_class
+    )
 
     return built
 
@@ -322,6 +326,25 @@ def parts_on(model: ModelClient, latency_seconds: float) -> Parts:
     built = Parts(worker=worker, clock=clock, market=market, cache=cache, ids=ids)
 
     return built
+
+
+EVENT_WAIT_SECONDS = 2.0
+
+
+async def reached(event: asyncio.Event) -> None:
+    """Wait for one event, with a bound so a run that never gets there fails here.
+
+    An unbounded wait on an event a mutated worker never sets turns a behaviour regression into a
+    timeout stack dump two minutes later, which names nothing. This fails in two seconds and says
+    what it was waiting for.
+
+    Args:
+        event: The event the run is expected to set.
+    """
+    try:
+        await asyncio.wait_for(event.wait(), EVENT_WAIT_SECONDS)
+    except TimeoutError:
+        pytest.fail("the run never reached the point this test waits for")
 
 
 async def finished(clock: FakeClock, running: "asyncio.Task[WorkerOutcome]") -> WorkerOutcome:
@@ -817,7 +840,7 @@ async def test_two_calls_in_one_turn_run_together_and_come_back_in_order() -> No
 
     running = asyncio.ensure_future(parts.worker.run(a_job()))
 
-    await parts.market.first_read_started.wait()
+    await reached(parts.market.first_read_started)
 
     outcome = await finished(parts.clock, running)
 
@@ -917,7 +940,7 @@ async def test_a_cancellation_inside_a_model_call_is_re_raised() -> None:
 
     running = asyncio.ensure_future(parts.worker.run(a_job()))
 
-    await model.entered.wait()
+    await reached(model.entered)
 
     running.cancel()
 
@@ -935,7 +958,7 @@ async def test_a_cancellation_inside_a_tool_call_is_re_raised() -> None:
 
     running = asyncio.ensure_future(parts.worker.run(a_job()))
 
-    await parts.market.first_read_started.wait()
+    await reached(parts.market.first_read_started)
 
     running.cancel()
 
@@ -1110,7 +1133,7 @@ async def test_the_wall_budget_fires_on_the_clock_and_not_a_second_early() -> No
 
     running = asyncio.ensure_future(parts.worker.run(job_of_class("quick")))
 
-    await model.entered.wait()
+    await reached(model.entered)
 
     await parts.clock.advance(budget.wall_s - ONE_SECOND)
 
@@ -1149,7 +1172,7 @@ async def test_a_wall_breach_reports_the_revision_the_run_had_steered_to() -> No
 
     running = asyncio.ensure_future(parts.worker.run(job))
 
-    await parts.market.first_read_started.wait()
+    await reached(parts.market.first_read_started)
 
     landed = parts.worker.steer(job.worker_id, amended, Revision(2))
 
@@ -1157,7 +1180,7 @@ async def test_a_wall_breach_reports_the_revision_the_run_had_steered_to() -> No
 
     await parts.clock.advance(FETCH_LATENCY_SECONDS)
 
-    await model.second_call_started.wait()
+    await reached(model.second_call_started)
 
     assert recorder.revisions == [Revision(2)]
 
@@ -1189,9 +1212,11 @@ async def test_a_wall_breach_logs_the_three_ids_every_line_carries(
     with caplog.at_level("WARNING"):
         running = asyncio.ensure_future(parts.worker.run(job))
 
-        await model.entered.wait()
+        await reached(model.entered)
 
         await parts.clock.advance(budget.wall_s)
+
+        assert running.done(), "the wall budget never fired"
 
         await running
 
@@ -1258,6 +1283,50 @@ async def test_an_answer_longer_than_the_log_can_carry_is_refused() -> None:
     assert outcome.reason == "budget_tokens"
 
 
+async def test_a_steer_does_not_give_a_run_the_new_cost_class_budget() -> None:
+    """A run keeps the budget it started on, which is why a changed cost class restarts instead.
+
+    The actor's steer rule refuses to steer across a cost class *because* of this: the budget is
+    bound before the first turn and a steer never re-reads it. Nothing used to pin that, so a later
+    change making the worker re-read it would have turned the actor's restart rule into dead weight
+    with no test noticing. Here a quick run is steered onto a deep spec and still dies at quick's
+    four turns.
+    """
+    quick_budget = DEFAULT_BUDGETS["quick"]
+
+    deep_budget = DEFAULT_BUDGETS["deep"]
+
+    assert deep_budget.turns > quick_budget.turns, "the case needs the deep budget to be larger"
+
+    deep_amendment = spec_for("a full five year analysis of NVDA", ("NVDA",), "deep")
+
+    job = job_of_class("quick")
+
+    endless_turns = tuple(quote_turn(f"call-{one}", "NVDA") for one in range(deep_budget.turns + 2))
+
+    model = ScriptedModel(endless_turns)
+
+    parts = parts_on(model, FETCH_LATENCY_SECONDS)
+
+    running = asyncio.ensure_future(parts.worker.run(job))
+
+    await reached(parts.market.first_read_started)
+
+    landed = parts.worker.steer(job.worker_id, deep_amendment, Revision(2))
+
+    assert landed is True
+
+    outcome = await finished(parts.clock, running)
+
+    assert isinstance(outcome, WorkerFailure)
+
+    assert outcome.reason == "budget_turns"
+
+    assert len(model.calls) == quick_budget.turns, (
+        "the steered run spent the deep budget, so the actor's restart rule guards nothing"
+    )
+
+
 async def test_a_steer_changes_the_revision_the_answer_is_reported_at() -> None:
     """The result carries the revision the worker last saw, which is the outbox's fence."""
     amended = spec_for("make it the last five years for NVDA", ("NVDA",))
@@ -1272,7 +1341,7 @@ async def test_a_steer_changes_the_revision_the_answer_is_reported_at() -> None:
 
     running = asyncio.ensure_future(parts.worker.run(job))
 
-    await parts.market.first_read_started.wait()
+    await reached(parts.market.first_read_started)
 
     landed = parts.worker.steer(steered_worker_id, amended, Revision(2))
 
@@ -1313,7 +1382,7 @@ async def test_a_steer_is_acknowledged_at_the_boundary_it_was_read_at() -> None:
 
     running = asyncio.ensure_future(parts.worker.run(job))
 
-    await parts.market.first_read_started.wait()
+    await reached(parts.market.first_read_started)
 
     parts.worker.steer(job.worker_id, amended, Revision(2))
 
