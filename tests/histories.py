@@ -60,6 +60,8 @@ from hypothesis.strategies import SearchStrategy
 
 from chatagent.domain.decisions import KINDS_REQUIRING_A_QUESTION, IntakeDecision
 from chatagent.domain.events import (
+    FIRST_CHUNK_INDEX,
+    MIN_CHUNK_COUNT,
     Event,
     PostIntended,
     RequestCreated,
@@ -75,6 +77,7 @@ from chatagent.domain.ids import (
     UserId,
     WorkerId,
 )
+from chatagent.domain.policy import post_key_for
 from chatagent.domain.requests import Request, RequestState
 from tests.builders import (
     make_amend_rejected,
@@ -181,6 +184,8 @@ CANCEL = "cancel"
 
 POST_FULL = "post_full"
 
+POST_NEXT_CHUNK = "post_next_chunk"
+
 UNCHANGED_STEP_TOKENS = [
     TOOL_CALLED,
     RESULT_DISCARDED,
@@ -257,6 +262,14 @@ class WalkState:
 
     attempts: int = 0
 
+    posted_chunks: int = 0
+    """How many chunks of this request's answer have been posted, so a later chunk keys uniquely.
+
+    A long answer posts as several events at one revision, and the chat state refuses a post key it
+    has already seen, so the walk has to know which chunk comes next rather than draw one. It is
+    zero until the answer starts posting and never decreases.
+    """
+
 
 @dataclass(frozen=True)
 class LegalHistory:
@@ -329,6 +342,8 @@ def legal_step_tokens(walk: WalkState) -> list[str]:
     if state_is_terminal:
         if state == RequestState.POSTED:
             tokens.append(AMEND_REJECTED)
+
+            tokens.append(POST_NEXT_CHUNK)
 
         return tokens
 
@@ -668,6 +683,8 @@ def draw_partial_post(
         revision=linked_revision,
         part=part,
         payload=payload,
+        chunk_index=FIRST_CHUNK_INDEX,
+        chunk_count=MIN_CHUNK_COUNT,
     )
 
     return event
@@ -904,6 +921,8 @@ def draw_progress_step(
             revision=walk.revision,
             part="full",
             payload=payload,
+            chunk_index=FIRST_CHUNK_INDEX,
+            chunk_count=MIN_CHUNK_COUNT,
         )
 
         posted_walk = WalkState(
@@ -912,11 +931,59 @@ def draw_progress_step(
             posted_revision=walk.revision,
             active_workers=NO_WALK_WORKERS,
             attempts=walk.attempts,
+            posted_chunks=MIN_CHUNK_COUNT,
         )
 
         post_step = (post_event, posted_walk)
 
         return post_step
+
+    if token == POST_NEXT_CHUNK:
+        chunks_already_posted = walk.posted_chunks
+
+        reaching_posted_posts_a_chunk = chunks_already_posted < MIN_CHUNK_COUNT
+
+        if reaching_posted_posts_a_chunk:
+            chunks_already_posted = MIN_CHUNK_COUNT
+
+        next_chunk_index = chunks_already_posted
+
+        next_chunk_count = next_chunk_index + 1
+
+        chunk_key = post_key_for(context.request_id, walk.revision, "full", next_chunk_index)
+
+        chunk_text = draw(ANSWER_TEXTS)
+
+        chunk_payload = make_outgoing_post(
+            post_key=chunk_key,
+            chat_id=context.chat_id,
+            text=chunk_text,
+            reply_to=context.origin_message_id,
+        )
+
+        chunk_event = make_post_intended(
+            **arguments,
+            post_key=chunk_key,
+            request_id=context.request_id,
+            revision=walk.revision,
+            part="full",
+            payload=chunk_payload,
+            chunk_index=next_chunk_index,
+            chunk_count=next_chunk_count,
+        )
+
+        chunked_walk = WalkState(
+            state=RequestState.POSTED,
+            revision=walk.revision,
+            posted_revision=walk.posted_revision,
+            active_workers=NO_WALK_WORKERS,
+            attempts=walk.attempts,
+            posted_chunks=next_chunk_count,
+        )
+
+        chunk_step = (chunk_event, chunked_walk)
+
+        return chunk_step
 
     amend_step = draw_amendment_step(draw, context, arguments, walk, token)
 
@@ -1373,7 +1440,14 @@ def draw_posting_history(draw: st.DrawFn) -> LegalHistory:
         active_workers=NO_WALK_WORKERS,
     )
 
-    forced_tokens = [WORKER_STARTED, HEDGE_STARTED, RESULT_READY, POST_FULL, AMEND_REJECTED]
+    forced_tokens = [
+        WORKER_STARTED,
+        HEDGE_STARTED,
+        RESULT_READY,
+        POST_FULL,
+        POST_NEXT_CHUNK,
+        AMEND_REJECTED,
+    ]
 
     collected_events: list[Event] = []
 
@@ -1500,6 +1574,7 @@ CHAT_REQUEST_STEP_WEIGHTS: dict[str, int] = {
     HEDGE_STARTED: 3,
     RESULT_READY: 8,
     POST_FULL: 8,
+    POST_NEXT_CHUNK: 4,
     OLD_RESULT_READY: 2,
     WORKER_STEERED: 2,
     WORKER_FAILED_RETRY: 1,

@@ -78,6 +78,7 @@ in it checks that a resumed state's ``version`` agrees with the first event it i
 """
 
 from collections.abc import Iterable, Mapping
+from datetime import datetime
 from typing import TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -328,6 +329,34 @@ class ChatState(BaseModel):
 
     bot_messages: dict[MessageIdField, PostKeyField]
 
+    settled_messages: dict[MessageIdField, UtcDatetime]
+
+    @property
+    def pending_in_order(self) -> tuple[PostIntended, ...]:
+        """Return the posts still waiting to be confirmed, oldest intention first.
+
+        The outbox sends in the order it decided to post, so it needs the pending posts in the
+        order they were appended rather than in whatever order a mapping iterates. ``pending_posts``
+        is built by copying the previous mapping and adding one key, and a confirmation deletes one
+        key from a copy, so insertion order is append order and a confirmation in the middle leaves
+        the rest in order. This exposes that rather than leaving every caller to depend on it.
+
+        It is derived rather than stored, so there is no second record of the order to disagree
+        with the mapping. A key cannot be re-added once it is pending or confirmed, which is what
+        makes "insertion order" well defined here.
+
+        Returns:
+            Every pending post, in the order its intention was appended.
+        """
+        ordered_posts: list[PostIntended] = []
+
+        for one_post in self.pending_posts.values():
+            ordered_posts.append(one_post)
+
+        pending_in_order = tuple(ordered_posts)
+
+        return pending_in_order
+
     def apply(self, event: Event) -> "ChatState":
         """Return the state this event leaves behind, leaving this state untouched.
 
@@ -431,6 +460,7 @@ class _StateChanges(TypedDict, total=False):
     confirmed_posts: dict[PostKey, MessageId]
     post_requests: dict[PostKey, RequestId | None]
     bot_messages: dict[MessageId, PostKey]
+    settled_messages: dict[MessageId, datetime]
 
 
 def _results_after_transition(
@@ -1134,7 +1164,12 @@ def _changes_for_event(state: ChatState, event: Event) -> _StateChanges:
 
         return closed_changes
 
-    if isinstance(event, BurstCollected | IntakeDecided | ChatterIgnored):
+    if isinstance(event, IntakeDecided | ChatterIgnored):
+        settled_changes = _settled_messages_changes(state, event)
+
+        return settled_changes
+
+    if isinstance(event, BurstCollected):
         no_changes: _StateChanges = {}
 
         return no_changes
@@ -1152,6 +1187,56 @@ def _changes_for_event(state: ChatState, event: Event) -> _StateChanges:
     request_changes = _request_event_changes(state, event)
 
     return request_changes
+
+
+def _settled_messages_changes(
+    state: ChatState, event: IntakeDecided | ChatterIgnored
+) -> _StateChanges:
+    """Return the changes that record which messages intake has finished deciding about.
+
+    A message is settled once intake has said what it is: either a decision names it, or it was
+    chatter the bot deliberately stayed quiet about. The release policy needs this to decide when
+    an ack may go out, because an ack may only overtake an earlier message that has been settled
+    or has waited long enough — and "waited long enough" needs a moment to measure from, which is
+    the event's own time rather than the clock the policy is called with.
+
+    The time stored is the event's ``at``, so a fold is a pure function of the log: replaying the
+    same events gives the same settled times whenever the replay happens.
+
+    A decision settles every message in its burst at once, which is what makes a burst a burst. An
+    id already settled keeps its first time, because intake deciding twice about one message does
+    not make it settle later; the mapping is written with the earlier entry kept.
+
+    Args:
+        state: The state before the event.
+        event: The decision, or the deliberate silence, that settles one or more messages.
+
+    Returns:
+        The new settled-message times.
+    """
+    settled_times = _mapping_copy(state.settled_messages)
+
+    settling_ids: tuple[MessageId, ...] = ()
+
+    event_is_a_decision = isinstance(event, IntakeDecided)
+
+    if event_is_a_decision:
+        settling_ids = event.message_ids
+
+    if not event_is_a_decision:
+        settling_ids = (event.message_id,)
+
+    for one_message_id in settling_ids:
+        already_settled = one_message_id in settled_times
+
+        if already_settled:
+            continue
+
+        settled_times[one_message_id] = event.at
+
+    changes: _StateChanges = {"settled_messages": settled_times}
+
+    return changes
 
 
 def empty(chat_id: ChatId) -> ChatState:
@@ -1185,6 +1270,8 @@ def empty(chat_id: ChatId) -> ChatState:
 
     no_bot_messages: dict[MessageId, PostKey] = {}
 
+    no_settled_messages: dict[MessageId, datetime] = {}
+
     empty_state = ChatState(
         chat_id=chat_id,
         version=no_events_applied,
@@ -1198,6 +1285,7 @@ def empty(chat_id: ChatId) -> ChatState:
         pending_posts=no_pending_posts,
         confirmed_posts=no_confirmed_posts,
         post_requests=no_post_requests,
+        settled_messages=no_settled_messages,
         bot_messages=no_bot_messages,
     )
 

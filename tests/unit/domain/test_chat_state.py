@@ -35,6 +35,8 @@ from chatagent.domain.chat_state import (
 )
 from chatagent.domain.errors import DomainError, IllegalTransition, StateError
 from chatagent.domain.events import (
+    FIRST_CHUNK_INDEX,
+    MIN_CHUNK_COUNT,
     BurstCollected,
     ChatterIgnored,
     ClarificationAnswered,
@@ -197,6 +199,7 @@ EXPECTED_REQUEST_STEP_TOKENS: list[str] = [
     "amend_restart",
     "cancel",
     "post_full",
+    "post_next_chunk",
     "stale_worker_failed_retry",
     "stale_worker_failed_final",
 ]
@@ -502,6 +505,8 @@ def build_post_intended(
         revision=revision,
         part=part,
         payload=payload,
+        chunk_index=FIRST_CHUNK_INDEX,
+        chunk_count=MIN_CHUNK_COUNT,
     )
 
     return event
@@ -527,6 +532,8 @@ def build_reaction_intended(
         revision=None,
         part="ack",
         payload=payload,
+        chunk_index=FIRST_CHUNK_INDEX,
+        chunk_count=MIN_CHUNK_COUNT,
     )
 
     return event
@@ -3657,3 +3664,160 @@ def test_an_out_of_order_history_still_leaves_the_arrival_order_rising(
     state = fold(history.chat_id, history.events)
 
     assert_order_rises_by_seq(state)
+
+
+def build_intake_decided_over(index: int, message_ids: tuple[str, ...]) -> IntakeDecided:
+    """Return a decision that settles every message in one burst at once."""
+    decision = make_intake_decision(
+        kind="new",
+        target_request_id=None,
+        standalone_question="what is the price of NVDA",
+        tickers=("NVDA",),
+        depends_on=frozenset(),
+        cost_class="quick",
+        confidence="high",
+    )
+
+    arguments = build_base(index)
+
+    event = make_intake_decided(
+        **arguments,
+        message_ids=message_ids,
+        decision=decision,
+        source="rule",
+        model_call_id=None,
+    )
+
+    return event
+
+
+def test_an_empty_chat_has_settled_no_messages_and_holds_no_pending_posts() -> None:
+    """Both new indexes start empty, like every other index on an empty chat."""
+    state = empty(make_chat_id(CHAT_ID))
+
+    assert state.settled_messages == {}
+
+    assert state.pending_in_order == ()
+
+
+def test_a_decision_settles_every_message_in_its_burst_at_the_event_time() -> None:
+    """A burst is settled as a unit, which is what makes it a burst rather than three messages."""
+    state = empty(make_chat_id(CHAT_ID))
+
+    state = state.apply(build_message_received(1, build_message(FIRST_MESSAGE_ID, 0)))
+
+    state = state.apply(build_message_received(2, build_message("m-1", 1)))
+
+    state = state.apply(build_message_received(3, build_message("m-2", 2)))
+
+    decision = build_intake_decided_over(4, (FIRST_MESSAGE_ID, "m-1", "m-2"))
+
+    state = state.apply(decision)
+
+    assert sorted(state.settled_messages) == [FIRST_MESSAGE_ID, "m-1", "m-2"]
+
+    for one_message_id in state.settled_messages:
+        assert state.settled_messages[one_message_id] == decision.at
+
+
+def test_ignored_chatter_settles_the_message_it_names() -> None:
+    """Staying quiet on purpose is a decision, so the message settles rather than stays waiting."""
+    state = empty(make_chat_id(CHAT_ID))
+
+    state = state.apply(build_message_received(1, build_message(FIRST_MESSAGE_ID, 0)))
+
+    ignored = build_chatter_ignored(2)
+
+    state = state.apply(ignored)
+
+    assert state.settled_messages == {FIRST_MESSAGE_ID: ignored.at}
+
+
+def test_deciding_twice_about_one_message_keeps_the_first_time_it_settled() -> None:
+    """Intake deciding again does not make a message settle later than it did."""
+    state = empty(make_chat_id(CHAT_ID))
+
+    state = state.apply(build_message_received(1, build_message(FIRST_MESSAGE_ID, 0)))
+
+    first_decision = build_intake_decided_over(2, (FIRST_MESSAGE_ID,))
+
+    state = state.apply(first_decision)
+
+    second_decision = build_intake_decided_over(3, (FIRST_MESSAGE_ID,))
+
+    state = state.apply(second_decision)
+
+    assert second_decision.at > first_decision.at
+
+    assert state.settled_messages == {FIRST_MESSAGE_ID: first_decision.at}
+
+
+def test_a_collected_burst_settles_nothing_on_its_own() -> None:
+    """Closing a debounce window is not a decision about what the messages are."""
+    state = empty(make_chat_id(CHAT_ID))
+
+    state = state.apply(build_message_received(1, build_message(FIRST_MESSAGE_ID, 0)))
+
+    state = state.apply(build_burst_collected(2))
+
+    assert state.settled_messages == {}
+
+    assert state.version == 2
+
+
+def test_pending_posts_come_out_in_the_order_their_intentions_were_appended() -> None:
+    """The outbox sends in the order it decided to post, not the order a mapping iterates."""
+    state = empty(make_chat_id(CHAT_ID))
+
+    state = state.apply(build_post_intended(1, "k-first"))
+
+    state = state.apply(build_post_intended(2, "k-second"))
+
+    state = state.apply(build_post_intended(3, "k-third"))
+
+    ordered_keys: list[str] = []
+
+    for one_post in state.pending_in_order:
+        ordered_keys.append(one_post.post_key)
+
+    assert ordered_keys == ["k-first", "k-second", "k-third"]
+
+
+def test_confirming_a_post_in_the_middle_leaves_the_rest_in_order() -> None:
+    """A confirmation deletes one key from a copy, so it must not disturb the others' order."""
+    state = empty(make_chat_id(CHAT_ID))
+
+    state = state.apply(build_post_intended(1, "k-first"))
+
+    state = state.apply(build_post_intended(2, "k-second"))
+
+    state = state.apply(build_post_intended(3, "k-third"))
+
+    state = state.apply(build_post_confirmed(4, "k-second", "platform-2"))
+
+    remaining_keys: list[str] = []
+
+    for one_post in state.pending_in_order:
+        remaining_keys.append(one_post.post_key)
+
+    assert remaining_keys == ["k-first", "k-third"]
+
+
+def test_a_post_intended_after_a_confirmation_goes_to_the_back() -> None:
+    """Append order is intention order, so a later post never jumps an earlier pending one."""
+    state = empty(make_chat_id(CHAT_ID))
+
+    state = state.apply(build_post_intended(1, "k-first"))
+
+    state = state.apply(build_post_confirmed(2, "k-first", "platform-1"))
+
+    state = state.apply(build_post_intended(3, "k-second"))
+
+    state = state.apply(build_post_intended(4, "k-third"))
+
+    ordered_keys: list[str] = []
+
+    for one_post in state.pending_in_order:
+        ordered_keys.append(one_post.post_key)
+
+    assert ordered_keys == ["k-second", "k-third"]

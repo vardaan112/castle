@@ -1,7 +1,7 @@
 """The only definition of which events may change a request, and what each one does to it.
 
 Spec section 4 draws the request lifecycle as a table of legal moves, and this module is that
-table. ``TRANSITIONS`` holds the seventeen moves that need a handler, mapping a ``(state, event
+table. ``TRANSITIONS`` holds the eighteen moves that need a handler, mapping a ``(state, event
 type)`` pair to the pure handler that applies it, so the pairs a handler exists for are data a
 test can diff against the spec rather than control flow buried inside a function.
 
@@ -15,6 +15,11 @@ decides what some of those pairs do:
 - ``WorkerStarted`` is handled in two states for two different reasons: a first worker takes a
   QUEUED request, and a hedged worker joins a RUNNING one. Which of the two an event is allowed
   to be is a property of its ``hedge`` flag and of the workers already there, not of the key.
+- ``PostIntended`` is handled in two states for one reason: a long answer posts as several events
+  at one revision, so the first lands in READY and moves the request to POSTED, and the rest land
+  in POSTED and must change nothing. Which of the two an event is allowed to be is a property of
+  its ``chunk_index``, not of the key: a *first* chunk arriving in POSTED is the answer being
+  posted twice, and is refused.
 
 FAILED is reached by exactly one move: ``WorkerFailed`` with ``will_retry`` false and no other
 worker left. No event fails a request on its own.
@@ -55,6 +60,7 @@ from collections.abc import Callable, Mapping
 
 from chatagent.domain.errors import IllegalTransition
 from chatagent.domain.events import (
+    FIRST_CHUNK_INDEX,
     AmendRejected,
     Event,
     PostIntended,
@@ -625,6 +631,45 @@ def _post_full_answer(request: Request, event: Event) -> Request:
     return posted_request
 
 
+def _keep_posted_for_a_later_chunk(request: Request, event: Event) -> Request:
+    """Let a long answer's second and later chunks post without moving the request again.
+
+    A chunked answer is several ``PostIntended`` events sharing a request and a revision, so only
+    the first of them finds the request in READY. The rest arrive in POSTED, and POSTED is
+    terminal: without a rule they would be refused, and a long answer could only ever post its
+    first chunk.
+
+    What this must not do is wave through a *duplicate*. The first chunk's index is what separates
+    the two cases: an event at ``FIRST_CHUNK_INDEX`` in POSTED is the whole answer being posted a
+    second time, which the post key already refuses once the key is pending or confirmed, but which
+    this machine should refuse on its own rather than rely on a check in another module.
+
+    Args:
+        request: The request whose answer has already begun posting.
+        event: The PostIntended event, whose part ``transition`` has already checked is ``full``.
+
+    Returns:
+        The request unchanged, still POSTED at the revision it was posted at.
+
+    Raises:
+        IllegalTransition: If the post names a revision other than the one already posted, or is
+            a first chunk, which in POSTED means the answer is being posted twice.
+    """
+    if not isinstance(event, PostIntended) or event.revision != request.revision:
+        stale_reason = f"only revision {request.revision} may be posted"
+
+        raise IllegalTransition(request.state, event.type, stale_reason)
+
+    is_a_first_chunk = event.chunk_index == FIRST_CHUNK_INDEX
+
+    if is_a_first_chunk:
+        duplicate_reason = "this request's answer has already been posted"
+
+        raise IllegalTransition(request.state, event.type, duplicate_reason)
+
+    return request
+
+
 TRANSITIONS: Mapping[tuple[RequestState, str], TransitionHandler] = {
     (RequestState.WAITING, "RequestUnblocked"): _unblock,
     (RequestState.WAITING, "RequestAmended"): _amend_in_place,
@@ -643,6 +688,7 @@ TRANSITIONS: Mapping[tuple[RequestState, str], TransitionHandler] = {
     (RequestState.READY, "RequestCancelled"): _cancel,
     (RequestState.READY, "PostIntended"): _post_full_answer,
     (RequestState.POSTED, "AmendRejected"): _keep_posted,
+    (RequestState.POSTED, "PostIntended"): _keep_posted_for_a_later_chunk,
 }
 
 

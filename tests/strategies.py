@@ -42,6 +42,8 @@ from chatagent.domain.decisions import (
     IntakeKind,
 )
 from chatagent.domain.events import (
+    FIRST_CHUNK_INDEX,
+    MIN_CHUNK_COUNT,
     AmendMode,
     AmendRejected,
     BurstCollected,
@@ -1151,6 +1153,8 @@ def draw_post_intended(draw: st.DrawFn) -> PostIntended:
         revision=revision,
         part=part,
         payload=payload,
+        chunk_index=FIRST_CHUNK_INDEX,
+        chunk_count=MIN_CHUNK_COUNT,
     )
 
     return event

@@ -23,6 +23,13 @@ from chatagent.adapters.model_recorded import ErrorRecord, RecordedCall
 from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.events import EVENT_TYPE_NAMES, Event
 from chatagent.domain.messages import ChatMessage, InboundMessage, OutgoingPost, Reaction
+from chatagent.domain.policy import (
+    AckPlan,
+    AnswerPlan,
+    ApologyPlan,
+    OutboxConfig,
+    StatusPlan,
+)
 from chatagent.domain.requests import Request, RequestSpec
 from chatagent.ports.event_store import StoredEvent
 from chatagent.ports.model import (
@@ -37,6 +44,9 @@ from chatagent.ports.model import (
 )
 from tests.builders import (
     EVENT_BUILDERS,
+    make_ack_plan,
+    make_answer_plan,
+    make_apology_plan,
     make_chat_message,
     make_error_record,
     make_inbound_message,
@@ -45,11 +55,13 @@ from tests.builders import (
     make_model_request,
     make_model_response,
     make_named_tool_choice,
+    make_outbox_config,
     make_outgoing_post,
     make_reaction,
     make_recorded_call,
     make_request,
     make_request_spec,
+    make_status_plan,
     make_stored_event,
     make_text_block,
     make_tool_result_block,
@@ -71,6 +83,11 @@ VALUE_BUILDER_EXEMPTIONS = [
 ]
 
 VALUE_BUILDERS: list[tuple[type[BaseModel], ValueBuilder]] = [
+    (OutboxConfig, make_outbox_config),
+    (AckPlan, make_ack_plan),
+    (AnswerPlan, make_answer_plan),
+    (StatusPlan, make_status_plan),
+    (ApologyPlan, make_apology_plan),
     (ChatMessage, make_chat_message),
     (InboundMessage, make_inbound_message),
     (TextBlock, make_text_block),
