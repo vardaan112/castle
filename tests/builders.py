@@ -76,6 +76,7 @@ from chatagent.domain.policy import (
     AckPlan,
     AnswerPlan,
     ApologyPlan,
+    ClarifyPlan,
     OutboxConfig,
     StatusPlan,
 )
@@ -1148,6 +1149,24 @@ def make_apology_plan(
     }
 
     plan = ApologyPlan(**arguments)
+
+    return plan
+
+
+def make_clarify_plan(
+    *,
+    source_event_id: str,
+    reply_to: str,
+    text: str,
+) -> ClarifyPlan:
+    """Return the plan to ask one member what they meant, or to drop the question."""
+    arguments: dict[str, Any] = {
+        "source_event_id": source_event_id,
+        "reply_to": reply_to,
+        "text": text,
+    }
+
+    plan = ClarifyPlan(**arguments)
 
     return plan
 

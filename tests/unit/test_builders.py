@@ -27,6 +27,7 @@ from chatagent.domain.policy import (
     AckPlan,
     AnswerPlan,
     ApologyPlan,
+    ClarifyPlan,
     OutboxConfig,
     StatusPlan,
 )
@@ -64,6 +65,7 @@ from tests.builders import (
     make_apology_plan,
     make_bar,
     make_chat_message,
+    make_clarify_plan,
     make_correlation_input,
     make_correlation_result,
     make_drawdown_input,
@@ -120,6 +122,7 @@ VALUE_BUILDERS: list[tuple[type[BaseModel], ValueBuilder]] = [
     (AnswerPlan, make_answer_plan),
     (StatusPlan, make_status_plan),
     (ApologyPlan, make_apology_plan),
+    (ClarifyPlan, make_clarify_plan),
     (ChatMessage, make_chat_message),
     (InboundMessage, make_inbound_message),
     (TextBlock, make_text_block),

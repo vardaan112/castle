@@ -976,12 +976,16 @@ def _clarification_asked_changes(state: ChatState, event: ClarificationAsked) ->
     later than ``at``, so a window that does not run forwards is refused before any fold sees it,
     and a copy of that rule in this handler would be a branch no valid event could reach.
 
+    **It settles the messages it is about**, like an ``IntakeDecided``: asking is intake saying
+    what the burst is, namely a question it cannot answer yet. Nothing else would settle them if
+    the question ran out.
+
     Args:
         state: The state before the event.
         event: The ClarificationAsked event.
 
     Returns:
-        The new open questions, one per user.
+        The new open questions, one per user, and the messages the question settles.
 
     Raises:
         StateError: If that user already has an open question.
@@ -1006,7 +1010,12 @@ def _clarification_asked_changes(state: ChatState, event: ClarificationAsked) ->
 
     new_open_questions = _mapping_with(state.open_questions, user_id, new_question)
 
-    changes: _StateChanges = {"open_questions": new_open_questions}
+    new_settled_messages = _settled_messages_with(state, event.message_ids)
+
+    changes: _StateChanges = {
+        "open_questions": new_open_questions,
+        "settled_messages": new_settled_messages,
+    }
 
     return changes
 
@@ -1305,15 +1314,43 @@ def _changes_for_event(state: ChatState, event: Event) -> _StateChanges:
     return request_changes
 
 
+def _settled_messages_with(
+    state: ChatState, settling_ids: tuple[MessageId, ...]
+) -> frozenset[MessageId]:
+    """Return the settled set with these ids added, which is the only way it ever grows.
+
+    Three events settle messages and all three come through here, so there is one place that
+    knows the set only ever grows and that adding an id already in it changes nothing.
+
+    Args:
+        state: The state before the event.
+        settling_ids: The messages the event settles.
+
+    Returns:
+        The new set of settled message ids.
+    """
+    settled_ids: list[MessageId] = []
+
+    for one_message_id in state.settled_messages:
+        settled_ids.append(one_message_id)
+
+    for one_message_id in settling_ids:
+        settled_ids.append(one_message_id)
+
+    new_settled_messages = frozenset(settled_ids)
+
+    return new_settled_messages
+
+
 def _settled_messages_changes(
     state: ChatState, event: IntakeDecided | ChatterIgnored
 ) -> _StateChanges:
     """Return the changes that record which messages intake has finished deciding about.
 
-    A message is settled once intake has said what it is: either a decision names it, or it was
-    chatter the bot deliberately stayed quiet about. The release policy reads membership and
-    nothing else — an ack may only overtake an earlier message that is in here, or one that has
-    waited longer than ``ack_wait_s``, measured from that message's own ``received_at``.
+    A message is settled once intake has said what it is: a decision names it, it was chatter the
+    bot stayed quiet about, or it was the burst a clarifying question was asked about. The release
+    policy reads membership and nothing else — an ack may only overtake an earlier message that is
+    in here, or one that has waited longer than ``ack_wait_s``.
 
     A decision settles every message in its burst at once, which is what makes a burst a burst.
 
@@ -1334,15 +1371,7 @@ def _settled_messages_changes(
     if not event_is_a_decision:
         settling_ids = (event.message_id,)
 
-    settled_ids: list[MessageId] = []
-
-    for one_message_id in state.settled_messages:
-        settled_ids.append(one_message_id)
-
-    for one_message_id in settling_ids:
-        settled_ids.append(one_message_id)
-
-    new_settled_messages = frozenset(settled_ids)
+    new_settled_messages = _settled_messages_with(state, settling_ids)
 
     changes: _StateChanges = {"settled_messages": new_settled_messages}
 
