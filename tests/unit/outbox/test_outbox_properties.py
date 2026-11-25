@@ -492,8 +492,24 @@ def test_the_forced_postless_spine_reaches_every_shape_it_claims_to(
 
     Every example, not most of them: a failed request, a cancelled one, a request left holding an
     answer in READY, and a request with a dependency that finished without being posted.
+
+    **The shapes are asserted on the scripted prefix, not on the final fold**, and the difference
+    is not a technicality. The spine ends with four freely drawn tail steps so that it is a floor
+    rather than a script, and a tail step is free to cancel or amend a request the script left
+    READY — which takes that shape back out of the final state. `make deep` found exactly that at
+    2000 examples, where forty never did: a history whose final fold held only CANCELLED and
+    FAILED. The scripted prefix is where the spine's guarantee actually lives, and the properties
+    see every intermediate state anyway, because the driver runs them after every event. So this
+    folds the prefix and asserts there; the tail's only job is variety, and the final history is
+    still checked for legality below.
     """
-    folded = fold(history.chat_id, history.events)
+    scripted_event_count = (
+        len(SPINE_CHAT_TOKENS) + len(SPINE_CREATION_PLAN) + len(SPINE_REQUEST_STEPS)
+    )
+
+    scripted_events = history.events[:scripted_event_count]
+
+    folded = fold(history.chat_id, scripted_events)
 
     reached: set[RequestState] = set()
 
@@ -526,6 +542,15 @@ def test_the_forced_postless_spine_reaches_every_shape_it_claims_to(
     held_failure = f"the spine left no answer held in READY: results holds {held_count}"
 
     assert held_count > 0, held_failure
+
+    whole_history = fold(history.chat_id, history.events)
+
+    legality_failure = (
+        f"the spine's tail left an illegal history: {len(history.events)} events folded to "
+        f"version {whole_history.version}"
+    )
+
+    assert whole_history.version == len(history.events), legality_failure
 
     dependent_failure = (
         f"the spine stopped creating a dependent request: {dependent_count} of them have one"
