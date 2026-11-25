@@ -111,8 +111,9 @@ NOTHING_PENDING = 0
 type InputSink = Callable[[ActorInput], None]
 """Where a collaborator puts an input for one chat's actor, which is that actor's ``submit``.
 
-It is handed over by ``attach`` rather than taken at construction, because the slot manager is one
-object for every chat in the process and has to reach a different actor per chat id.
+It is handed over by ``attach`` rather than taken at construction, because the scheduler and the
+debouncer are each one object for every chat in the process and have to reach a different actor
+per chat id.
 """
 
 
@@ -227,8 +228,8 @@ class SlotManager(Protocol):
         Args:
             chat_id: The chat the request belongs to.
             request_id: The request that wants to run.
-            cost_class: What the request will cost. ``SimpleSlotManager`` does not order by it;
-                part 7.1's priority queue is what it is carried for.
+            cost_class: What the request will cost. Neither manager in ``actor/slots.py`` orders
+                by it; part 7.1's priority queue is what it is carried for.
             delay_s: How long to wait before the request joins the queue.
         """
         ...
@@ -247,10 +248,12 @@ class SlotManager(Protocol):
 
 
 class PassThroughDebouncer:
-    """Closes every message into a burst of its own, at once: the debouncer part 4.4 replaces.
+    """Closes every message into a burst of its own, at once, with no window and no timer.
 
-    It is the honest no-op shape rather than a stub. A window that holds nothing back is still a
-    correct window, so the actor's own behaviour is testable before the timers exist.
+    It is the honest no-op shape rather than a stub: a window that holds nothing back is still a
+    correct window. ``ClockDebouncer`` is the one with real timers; this one stays because a test
+    about the actor should not also be a test about a window, and it is what the single-chat
+    scenario runner plays its goldens on.
     """
 
     def __init__(self) -> None:
@@ -448,6 +451,32 @@ class ChatActor:
     def dropped_input_count(self) -> int:
         """Return how many inputs contradicted the log and were logged and dropped."""
         return self._dropped_input_count
+
+    def restore(self, state: ChatState) -> None:
+        """Adopt a state folded from this chat's existing log, before the loop is started.
+
+        ``ActorRegistry`` creates an actor for a chat that may already have a log, and an actor
+        starting from empty would append under a version the store has moved past. The version
+        comes from the state because both count events applied. Part 9.1 is where recovery grows
+        past rebuilding: re-queuing what was RUNNING and re-sending intended posts are its job.
+
+        Args:
+            state: The chat as its own log folds to.
+
+        Raises:
+            StateError: If the loop has already started, because an actor that has taken an input
+                would have its own work silently replaced.
+        """
+        if self._loop_task is not None:
+            already_running = (
+                f"chat {self._chat_id} is already running, so its state cannot be restored"
+            )
+
+            raise StateError(already_running)
+
+        self._state = state
+
+        self._version = state.version
 
     def submit(self, actor_input: ActorInput) -> None:
         """Put one input on this actor's queue, or drop it once the actor has closed.

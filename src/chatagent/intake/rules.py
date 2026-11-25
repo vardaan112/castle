@@ -29,6 +29,7 @@ __all__ = [
     "RuleOutcome",
     "apply_rules",
     "normalised_text",
+    "text_is_a_stop_phrase",
 ]
 
 DEFAULT_BOT_HANDLE = "@castle"
@@ -110,7 +111,7 @@ class IntakeConfig:
     produces and consumes inside one call: frozen gives the same immutability, and an unknown
     keyword is a ``TypeError`` at construction, which is what ``extra="forbid"`` buys on a model.
 
-    The three burst fields are carried for the window in part 4.2 and read by nothing here.
+    The three burst fields are read by ``ClockDebouncer`` and by nothing in this module.
     """
 
     bot_handle: str = DEFAULT_BOT_HANDLE
@@ -187,7 +188,7 @@ needs.
 """
 
 
-def _text_is_a_stop_phrase(raw: str, config: IntakeConfig) -> bool:
+def text_is_a_stop_phrase(raw: str, config: IntakeConfig) -> bool:
     """Report whether the whole of one message's normalised text is a stop phrase.
 
     Equality is what keeps the rule safe: a phrase embedded in a longer sentence, as in "stop loss
@@ -420,7 +421,7 @@ def apply_rules(
 
     sender = last_message.sender
 
-    burst_ends_with_a_stop_phrase = _text_is_a_stop_phrase(last_message.text, config)
+    burst_ends_with_a_stop_phrase = text_is_a_stop_phrase(last_message.text, config)
 
     replied_to_id = last_message.reply_to
 
