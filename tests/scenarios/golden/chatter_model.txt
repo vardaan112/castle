@@ -1,0 +1,10 @@
+scenario: chatter_model
+
+-- chat --
+[09:00:00] msg_000001 alice: lunch at one?
+
+-- requests --
+
+
+-- log --
+[09:00:00] ChatterIgnored msg_000001

@@ -1,0 +1,14 @@
+scenario: model_fallback_becomes_new
+
+-- chat --
+[09:00:00] msg_000001 alice: what's the price of NVDA?
+[09:00:00] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
+[09:00:02] msg_000002 bot [req_0001_00000000:1:full] (reply to msg_000001 "what's the price of NVDA?"): Answer to: what's the price of NVDA? (rev 1)
+
+-- requests --
+req_0001_00000000 alice seq=0 rev=1 POSTED quick "what's the price of NVDA?"
+
+-- log --
+[09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
+[09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
+[09:00:02] ResultReady req_0001_00000000 rev=1 attempt=1

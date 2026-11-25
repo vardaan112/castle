@@ -12,6 +12,7 @@ dependencies = [
     "uvicorn[standard]",
     "structlog",
     "httpx",
+    "httpx2",
 ]
 
 [dependency-groups]
@@ -82,7 +83,6 @@ branch = true
 source = ["chatagent"]
 omit = [
     "*/chatagent/adapters/market_massive.py",
-    "*/chatagent/adapters/model_anthropic.py",
     "*/chatagent/adapters/store_redpanda.py",
     "*/chatagent/adapters/gateway_web.py",
 ]
@@ -118,6 +118,7 @@ forbidden_modules = [
     "asyncio",
     "aiosqlite",
     "httpx",
+    "httpx2",
     "anthropic",
     "fastapi",
     "structlog",

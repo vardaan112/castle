@@ -2226,10 +2226,6 @@ ADAPTER_COVERAGE_OMIT_REASONS = {
         "the Massive MarketData adapter calls a paid HTTP API, so its behaviour is pinned by the "
         "market fake and by live-marked tests rather than by coverage of the real client"
     ),
-    "model_anthropic.py": (
-        "the Anthropic ModelClient calls the network and costs money per run, so the recorded and "
-        "scripted model adapters carry the 100% bar in its place"
-    ),
     "store_redpanda.py": (
         "the Redpanda EventStore needs a broker, so the SQLite and memory stores carry the 100% "
         "bar and tests/contracts/event_store_contract.py carries the behaviour"
