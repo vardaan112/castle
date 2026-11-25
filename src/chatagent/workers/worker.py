@@ -4,20 +4,23 @@ Each turn drains the steer queue at the tool boundary, says so through the job's
 asks the model once, and runs every tool it asked for together. A turn that asks for no tool is the
 answer. A provider failure becomes a failure the chat can decide to retry; a cancellation is
 re-raised untouched, because the actor cancels only work nobody wants and an apology for it would
-be worse than silence. Sixteen turns is a hard cap until part 6.5's budgets arrive.
+be worse than silence. A run that spends its cost class's budget of turns, tokens or wall seconds
+is a failure the chat never retries, because a second attempt would spend the same budget again.
 """
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from importlib import resources
-from typing import Literal
+from types import MappingProxyType
+from typing import Literal, get_args
 
 from chatagent.domain.events import MAX_ANSWER_LENGTH, FailureReason
 from chatagent.domain.ids import ChatId, ModelCallId, RequestId, Revision, WorkerId
 from chatagent.domain.messages import ChatMessage
-from chatagent.domain.requests import RequestSpec
+from chatagent.domain.requests import CostClass, RequestSpec
+from chatagent.ports.clock import Clock
 from chatagent.ports.ids import IdGen
 from chatagent.ports.market_data import MarketData, PortfolioSource
 from chatagent.ports.model import (
@@ -40,6 +43,7 @@ from chatagent.workers.tools import TOOL_SPECS, ToolCallRecord, ToolContext, Too
 
 __all__ = [
     "CONTEXT_HEADING",
+    "DEFAULT_BUDGETS",
     "DEFAULT_MAX_TOKENS",
     "DEFAULT_TEMPERATURE",
     "DEFAULT_WORKER_MODEL",
@@ -49,13 +53,15 @@ __all__ = [
     "NO_RETRY_AFTER",
     "NO_TICKERS_TEXT",
     "REQUIRED_PROMPT_PHRASES",
+    "TOKEN_BUDGET_REASON",
     "TRUNCATED_ANSWER_REASON",
-    "TURN_CAP_REASON",
-    "TURN_LIMIT",
+    "TURN_BUDGET_REASON",
     "UNKNOWN_FAILURE_REASON",
+    "WALL_BUDGET_REASON",
     "WORKER_PROMPT_FILE",
     "WORKER_SYSTEM_PROMPT",
     "WORKER_TOOL_CHOICE",
+    "Budget",
     "Steer",
     "SteerAck",
     "SteerQueue",
@@ -114,13 +120,6 @@ DEFAULT_MAX_TOKENS = 2000
 
 DEFAULT_TEMPERATURE = 0.0
 
-TURN_LIMIT = 16
-"""How many model calls one worker may make before it gives up.
-
-A hard cap rather than a config field: it is the safety net under every other budget, and part
-6.5's real budgets are the tunable ones. Hitting it is a failure, not an answer.
-"""
-
 WORKER_PURPOSE: Literal["worker"] = "worker"
 
 WORKER_TOOL_CHOICE: ToolChoice = "auto"
@@ -155,13 +154,75 @@ EMPTY_ANSWER_REASON: FailureReason = "internal"
 
 TRUNCATED_ANSWER_REASON: FailureReason = "budget_tokens"
 
-TURN_CAP_REASON: FailureReason = "budget_turns"
+TURN_BUDGET_REASON: FailureReason = "budget_turns"
+
+TOKEN_BUDGET_REASON: FailureReason = "budget_tokens"
+
+WALL_BUDGET_REASON: FailureReason = "budget_wall"
 
 MAX_TOKENS_STOP_REASON = "max_tokens"
 
 NOTHING = 0
 
+NO_SECONDS = 0.0
+
 FIRST_TURN = 0
+
+NO_TOKENS = 0
+
+
+@dataclass(frozen=True)
+class Budget:
+    """What one run of a cost class may spend: model turns, tokens, and seconds on the clock."""
+
+    turns: int
+
+    tokens: int
+
+    wall_s: float
+
+    def __post_init__(self) -> None:
+        """Reject a budget that would stop a run before it had asked anything.
+
+        Raises:
+            ValueError: If any of the three limits is not positive.
+        """
+        turns_are_positive = self.turns > NOTHING
+
+        if not turns_are_positive:
+            turns_message = f"a budget needs at least one turn, got {self.turns}"
+
+            raise ValueError(turns_message)
+
+        tokens_are_positive = self.tokens > NOTHING
+
+        if not tokens_are_positive:
+            tokens_message = f"a budget needs a positive token limit, got {self.tokens}"
+
+            raise ValueError(tokens_message)
+
+        wall_is_positive = self.wall_s > NO_SECONDS
+
+        if not wall_is_positive:
+            wall_message = f"a budget needs a positive wall limit, got {self.wall_s}"
+
+            raise ValueError(wall_message)
+
+
+DEFAULT_BUDGETS: Mapping[CostClass, Budget] = MappingProxyType(
+    {
+        "quick": Budget(turns=4, tokens=20_000, wall_s=30.0),
+        "medium": Budget(turns=8, tokens=60_000, wall_s=90.0),
+        "deep": Budget(turns=16, tokens=150_000, wall_s=300.0),
+    }
+)
+"""What a request of each cost class may spend before the run is given up on.
+
+The spec names no figures, so these are derived and recorded as a deviation. ``deep`` keeps the
+sixteen turns that used to be the hard cap, so nothing is loosened, and the smaller classes step
+down from it. A wall budget sits far above ``status_after_s`` and above the p95 a hedge starts at,
+or it would fire before either could happen.
+"""
 
 
 def one_line(raw: str, limit: int) -> str:
@@ -249,7 +310,11 @@ WORKER_SYSTEM_PROMPT = _load_worker_prompt()
 
 @dataclass(frozen=True)
 class WorkerConfig:
-    """The tunables one worker runs under: which model, how long an answer, how warm."""
+    """The tunables one worker runs under: which model, how long an answer, how warm, what budget.
+
+    ``budgets`` is a table rather than three numbers because each cost class has its own, and a
+    run reads the entry for the class its request was given.
+    """
 
     model: str = DEFAULT_WORKER_MODEL
 
@@ -257,12 +322,14 @@ class WorkerConfig:
 
     temperature: float = DEFAULT_TEMPERATURE
 
+    budgets: Mapping[CostClass, Budget] = DEFAULT_BUDGETS
+
     def __post_init__(self) -> None:
         """Reject a configuration no model call could be built from.
 
         Raises:
-            ValueError: If the model name is empty, the token cap is not positive, or the
-                temperature is outside nought to one.
+            ValueError: If the model name is empty, the token cap is not positive, the
+                temperature is outside nought to one, or a cost class has no budget.
         """
         model_is_empty = self.model.strip() == ""
 
@@ -284,6 +351,16 @@ class WorkerConfig:
             temperature_message = f"temperature must be between 0 and 1, got {self.temperature}"
 
             raise ValueError(temperature_message)
+
+        every_cost_class = get_args(CostClass)
+
+        for one_cost_class in every_cost_class:
+            budget_is_present = one_cost_class in self.budgets
+
+            if not budget_is_present:
+                budget_message = f"no budget for the {one_cost_class} cost class"
+
+                raise ValueError(budget_message)
 
 
 type SteerAck = Callable[[Revision], None]
@@ -655,6 +732,23 @@ def tool_results_message(outcomes: tuple[ToolOutcome, ...]) -> ModelMessage:
     return message
 
 
+class _RunProgress:
+    """The revision one run has reached, readable after that run has been cancelled.
+
+    A wall-time breach cancels the loop, so the loop's own local revision is gone by the time the
+    failure has to be built. A steer the run really applied must still be the revision the failure
+    names, or the chat would apologise about a question nobody asked last.
+    """
+
+    def __init__(self, revision: Revision) -> None:
+        """Start at the revision the run was given.
+
+        Args:
+            revision: The revision the job was started at.
+        """
+        self.revision = revision
+
+
 class Worker:
     """Answers one request at a time by running the model's tool loop to its final text."""
 
@@ -665,6 +759,7 @@ class Worker:
         market: MarketData,
         portfolios: PortfolioSource,
         cache: ToolCache,
+        clock: Clock,
         ids: IdGen,
         config: WorkerConfig,
     ) -> None:
@@ -676,8 +771,9 @@ class Worker:
             market: Where market figures come from.
             portfolios: Where a member's positions come from.
             cache: The shared tool cache, so two requests about one symbol cost one fetch.
+            clock: The only place a wall budget is measured, so it is virtual in a simulation.
             ids: Where each model call's id comes from.
-            config: The tunables, which name the model.
+            config: The tunables, which name the model and carry the budget table.
         """
         self._model = model
 
@@ -688,6 +784,8 @@ class Worker:
         self._portfolios = portfolios
 
         self._cache = cache
+
+        self._clock = clock
 
         self._ids = ids
 
@@ -717,7 +815,11 @@ class Worker:
         return True
 
     async def run(self, job: WorkerJob) -> WorkerOutcome:
-        """Answer one request, or say why it could not be answered.
+        """Answer one request inside its budget, or say why it could not be answered.
+
+        The wall budget is spent through the clock, so a simulation breaches it in virtual time.
+        The revision a breach reports comes from the run's progress rather than from the job,
+        because the loop that knew it has been cancelled by the time the failure is built.
 
         Args:
             job: The request, the revision and the chat around it.
@@ -732,19 +834,36 @@ class Worker:
 
         self._steer_queues[job.worker_id] = steers
 
+        budget = self._config.budgets[job.spec.cost_class]
+
+        progress = _RunProgress(job.revision)
+
         try:
-            outcome = await self._answer(job, steers)
+            outcome = await self._clock.wait_for(
+                self._answer(job, steers, budget, progress), budget.wall_s
+            )
 
             return outcome
+        except TimeoutError:
+            breached = self._out_of_wall_time(job, progress.revision, budget)
+
+            return breached
         finally:
             self._steer_queues.pop(job.worker_id, None)
 
-    async def _answer(self, job: WorkerJob, steers: SteerQueue) -> WorkerOutcome:
-        """Run the loop: steer and say so, ask, run tools, repeat until an answer or the cap.
+    async def _answer(
+        self, job: WorkerJob, steers: SteerQueue, budget: Budget, progress: _RunProgress
+    ) -> WorkerOutcome:
+        """Run the loop: steer and say so, ask, run tools, repeat until an answer or a budget.
+
+        The turn and token budgets are both read before a turn is spent rather than after, so an
+        answer already in hand is never thrown away for an accounting breach the chat cannot undo.
 
         Args:
             job: The request, the revision and the chat around it.
             steers: This run's own queue of amendments.
+            budget: What this request's cost class may spend.
+            progress: Where the revision is published for a cancelled run's failure to read.
 
         Returns:
             The answer or the failure.
@@ -769,7 +888,16 @@ class Worker:
 
         turns_taken = FIRST_TURN
 
-        while turns_taken < TURN_LIMIT:
+        tokens_spent = NO_TOKENS
+
+        while turns_taken < budget.turns:
+            tokens_are_spent = tokens_spent > budget.tokens
+
+            if tokens_are_spent:
+                drained = self._out_of_tokens(job, revision, tokens_spent, budget)
+
+                return drained
+
             turns_taken = turns_taken + 1
 
             pending_steers = steers.drain()
@@ -778,6 +906,8 @@ class Worker:
                 spec = one_steer.spec
 
                 revision = one_steer.revision
+
+                progress.revision = revision
 
                 steer_block = TextBlock(text=steer_text(spec, revision))
 
@@ -797,6 +927,8 @@ class Worker:
                 refused = self._failed(job, revision, error)
 
                 return refused
+
+            tokens_spent = tokens_spent + response.input_tokens + response.output_tokens
 
             tool_uses = tool_uses_of(response)
 
@@ -823,13 +955,75 @@ class Worker:
 
             messages.append(tool_results_message(outcomes))
 
-        self._log_failure(job, revision, TURN_CAP_REASON, f"took all {TURN_LIMIT} turns")
-
-        capped = WorkerFailure(
-            revision=revision, reason=TURN_CAP_REASON, retry_after=NO_RETRY_AFTER
-        )
+        capped = self._out_of_turns(job, revision, budget)
 
         return capped
+
+    def _out_of_turns(self, job: WorkerJob, revision: Revision, budget: Budget) -> WorkerFailure:
+        """Return the failure a run that asked for a tool on every turn it had comes to.
+
+        Args:
+            job: The request being answered.
+            revision: The revision the run had reached.
+            budget: What this request's cost class may spend.
+
+        Returns:
+            The failure, which the chat never retries.
+        """
+        self._log_failure(job, revision, TURN_BUDGET_REASON, f"took all {budget.turns} turns")
+
+        failure = WorkerFailure(
+            revision=revision, reason=TURN_BUDGET_REASON, retry_after=NO_RETRY_AFTER
+        )
+
+        return failure
+
+    def _out_of_tokens(
+        self, job: WorkerJob, revision: Revision, tokens_spent: int, budget: Budget
+    ) -> WorkerFailure:
+        """Return the failure a run that has spent its token budget comes to.
+
+        Args:
+            job: The request being answered.
+            revision: The revision the run had reached.
+            tokens_spent: Every input and output token the run's turns reported.
+            budget: What this request's cost class may spend.
+
+        Returns:
+            The failure, which the chat never retries.
+        """
+        detail = f"spent {tokens_spent} tokens of {budget.tokens}"
+
+        self._log_failure(job, revision, TOKEN_BUDGET_REASON, detail)
+
+        failure = WorkerFailure(
+            revision=revision, reason=TOKEN_BUDGET_REASON, retry_after=NO_RETRY_AFTER
+        )
+
+        return failure
+
+    def _out_of_wall_time(
+        self, job: WorkerJob, revision: Revision, budget: Budget
+    ) -> WorkerFailure:
+        """Return the failure a run that passed its wall deadline comes to.
+
+        Args:
+            job: The request being answered.
+            revision: The revision the run had reached, read from its progress.
+            budget: What this request's cost class may spend.
+
+        Returns:
+            The failure, which the chat never retries.
+        """
+        detail = f"ran past its {budget.wall_s} seconds"
+
+        self._log_failure(job, revision, WALL_BUDGET_REASON, detail)
+
+        failure = WorkerFailure(
+            revision=revision, reason=WALL_BUDGET_REASON, retry_after=NO_RETRY_AFTER
+        )
+
+        return failure
 
     def _failed(self, job: WorkerJob, revision: Revision, error: ModelError) -> WorkerFailure:
         """Return the failure one provider error comes to, and log it.

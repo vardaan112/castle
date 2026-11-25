@@ -3,7 +3,7 @@ scenario: retry_then_success
 -- chat --
 [09:00:00] msg_000001 alice: what's the price of NVDA?
 [09:00:00] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
-[09:00:04] msg_000002 bot [req_0001_00000000:1:full] (reply to msg_000001 "what's the price of NVDA?"): Answer to: what's the price of NVDA? (rev 1)
+[09:00:05] msg_000002 bot [req_0001_00000000:1:full] (reply to msg_000001 "what's the price of NVDA?"): Answer to: what's the price of NVDA? (rev 1)
 
 -- requests --
 req_0001_00000000 alice seq=0 rev=1 POSTED quick "what's the price of NVDA?"
@@ -12,5 +12,5 @@ req_0001_00000000 alice seq=0 rev=1 POSTED quick "what's the price of NVDA?"
 [09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
 [09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
 [09:00:02] WorkerFailed req_0001_00000000 rev=1 attempt=1 reason=rate_limited will_retry=True
-[09:00:02] WorkerStarted req_0001_00000000 rev=1 attempt=2 worker=wrk_0001_00000001
-[09:00:04] ResultReady req_0001_00000000 rev=1 attempt=2
+[09:00:03] WorkerStarted req_0001_00000000 rev=1 attempt=2 worker=wrk_0001_00000001
+[09:00:05] ResultReady req_0001_00000000 rev=1 attempt=2

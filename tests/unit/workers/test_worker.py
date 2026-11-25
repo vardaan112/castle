@@ -2,7 +2,8 @@
 
 import asyncio
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import get_args
 
 import pytest
 
@@ -23,7 +24,7 @@ from chatagent.domain.ids import (
     make_worker_id,
 )
 from chatagent.domain.messages import ChatMessage
-from chatagent.domain.requests import RequestSpec
+from chatagent.domain.requests import CostClass, RequestSpec
 from chatagent.ports.model import (
     BadRequestError,
     ModelClient,
@@ -40,11 +41,12 @@ from chatagent.workers.cache import ToolCache
 from chatagent.workers.tools import TOOL_DEFINITIONS, TOOL_SPECS, ToolOutcome, ToolRunner
 from chatagent.workers.worker import (
     CONTEXT_HEADING,
+    DEFAULT_BUDGETS,
     DEFAULT_WORKER_MODEL,
     MAX_PROMPT_CHARACTERS,
     REQUIRED_PROMPT_PHRASES,
-    TURN_LIMIT,
     WORKER_SYSTEM_PROMPT,
+    Budget,
     Steer,
     SteerAck,
     SteerQueue,
@@ -94,6 +96,14 @@ FETCH_LATENCY_SECONDS = 4.0
 MAX_ADVANCES = 4
 
 A_SEED = 7
+
+PART_6_2_TURN_CAP = 16
+
+ONE_SECOND = 1.0
+
+ONE_TOKEN = 1
+
+NO_TOKENS_AT_ALL = 0
 
 
 def spec_for(question: str, tickers: tuple[str, ...]) -> RequestSpec:
@@ -170,6 +180,32 @@ def a_job() -> WorkerJob:
     return built
 
 
+def job_of_class(cost_class: CostClass, steer_applied: SteerAck | None = None) -> WorkerJob:
+    """Return a job of one cost class, so the run reads that class's own budget."""
+    acknowledge = steer_applied
+
+    if acknowledge is None:
+        acknowledge = SteerRecorder()
+
+    spec = make_request_spec(
+        question=NVDA_QUESTION, tickers=("NVDA",), as_of=AS_OF, cost_class=cost_class
+    )
+
+    messages = (message_from("alice", NVDA_QUESTION, 0),)
+
+    built = WorkerJob(
+        chat_id=CHAT,
+        request_id=make_request_id("req_0001_00000000"),
+        worker_id=make_worker_id("wrk_0001_00000000"),
+        revision=Revision(1),
+        spec=spec,
+        recent_messages=messages,
+        steer_applied=acknowledge,
+    )
+
+    return built
+
+
 def text_turn(text: str) -> ModelResponse:
     """Return a final turn carrying one piece of text."""
     block = make_text_block(text=text)
@@ -187,6 +223,20 @@ def quote_turn(call_id: str, ticker: str) -> ModelResponse:
 
     built = make_model_response(
         stop_reason="tool_use", content=(block,), input_tokens=10, output_tokens=5
+    )
+
+    return built
+
+
+def expensive_quote_turn(call_id: str, input_tokens: int, output_tokens: int) -> ModelResponse:
+    """Return a turn asking for one quote and reporting what it cost."""
+    block = make_tool_use_block(id=call_id, name="get_quote", input={"ticker": "NVDA"})
+
+    built = make_model_response(
+        stop_reason="tool_use",
+        content=(block,),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
     )
 
     return built
@@ -238,6 +288,7 @@ def parts_for(steps: tuple[ScriptStep, ...], latency_seconds: float) -> Parts:
         market,
         FakePortfolios(),
         cache,
+        clock,
         ids,
         WorkerConfig(),
     )
@@ -263,6 +314,7 @@ def parts_on(model: ModelClient, latency_seconds: float) -> Parts:
         market,
         FakePortfolios(),
         cache,
+        clock,
         ids,
         WorkerConfig(),
     )
@@ -336,6 +388,44 @@ class SuspendingModel:
         await forever.wait()
 
         raise AssertionError("the suspending model was released")
+
+
+class QuoteThenSilentModel:
+    """Asks for one quote, and then never answers again, so a run reaches its wall deadline.
+
+    The second call is what a steer is read at, so a test can breach the wall budget with the run
+    standing on the revision an amendment moved it to.
+    """
+
+    def __init__(self) -> None:
+        """Start with nothing asked."""
+        self.calls = 0
+
+        self.second_call_started = asyncio.Event()
+
+    async def create(self, request: ModelRequest) -> ModelResponse:
+        """Ask for a quote the first time, then wait forever.
+
+        Args:
+            request: The call, which is recorded only by its count.
+
+        Returns:
+            The quote turn, on the first call only.
+        """
+        self.calls = self.calls + 1
+
+        first_call = self.calls == 1
+
+        if first_call:
+            return quote_turn("call-1", "NVDA")
+
+        self.second_call_started.set()
+
+        forever = asyncio.Event()
+
+        await forever.wait()
+
+        raise AssertionError("the silent model was released")
 
 
 def test_the_prompt_is_under_its_character_cap() -> None:
@@ -857,18 +947,89 @@ async def test_a_cancellation_inside_a_tool_call_is_re_raised() -> None:
     await parts.clock.advance(FETCH_LATENCY_SECONDS)
 
 
-async def test_the_turn_cap_stops_a_model_that_never_answers() -> None:
-    """Sixteen model calls is the hard cap, and hitting it is a failure rather than an answer."""
+@pytest.mark.parametrize(
+    ("cost_class", "turns", "tokens", "wall_s"),
+    [
+        ("quick", 4, 20_000, 30.0),
+        ("medium", 8, 60_000, 90.0),
+        ("deep", 16, 150_000, 300.0),
+    ],
+)
+def test_the_table_names_one_budget_per_cost_class(
+    cost_class: CostClass, turns: int, tokens: int, wall_s: float
+) -> None:
+    """The three classes each have their own three limits, and these are the numbers."""
+    budget = DEFAULT_BUDGETS[cost_class]
+
+    assert budget.turns == turns
+
+    assert budget.tokens == tokens
+
+    assert budget.wall_s == wall_s
+
+
+def test_the_table_covers_every_cost_class() -> None:
+    """A class with no budget would be a request nothing stopped, so the table has all three."""
+    every_cost_class = get_args(CostClass)
+
+    assert len(every_cost_class) == 3
+
+    for one_cost_class in every_cost_class:
+        assert one_cost_class in DEFAULT_BUDGETS, f"{one_cost_class} has no budget"
+
+
+def test_no_cost_class_may_run_longer_than_the_cap_part_6_2_shipped() -> None:
+    """The hard cap this part replaced was sixteen turns, and no budget is allowed above it."""
+    assert DEFAULT_BUDGETS["deep"].turns == PART_6_2_TURN_CAP
+
+    for one_budget in DEFAULT_BUDGETS.values():
+        assert one_budget.turns <= PART_6_2_TURN_CAP, "a cost class may now run longer than before"
+
+
+@pytest.mark.parametrize(
+    ("turns", "tokens", "wall_s", "message"),
+    [
+        (0, 20_000, 30.0, "at least one turn"),
+        (4, 0, 30.0, "positive token limit"),
+        (4, 20_000, 0.0, "positive wall limit"),
+    ],
+)
+def test_a_budget_no_run_could_live_inside_is_refused(
+    turns: int, tokens: int, wall_s: float, message: str
+) -> None:
+    """A budget of nothing would fail every request before it had asked anything."""
+    with pytest.raises(ValueError, match=message):
+        Budget(turns=turns, tokens=tokens, wall_s=wall_s)
+
+
+def test_a_configuration_that_forgot_a_cost_class_is_refused() -> None:
+    """The table is checked where it is set, not on the first request of the missing class."""
+    half_a_table: dict[CostClass, Budget] = {
+        "quick": DEFAULT_BUDGETS["quick"],
+        "medium": DEFAULT_BUDGETS["medium"],
+    }
+
+    with pytest.raises(ValueError, match="no budget for the deep cost class"):
+        WorkerConfig(budgets=half_a_table)
+
+
+@pytest.mark.parametrize("cost_class", ["quick", "medium", "deep"])
+async def test_the_turn_budget_of_each_class_stops_a_model_that_never_answers(
+    cost_class: CostClass,
+) -> None:
+    """A model that asks for a tool on every turn is given its class's turns and no more."""
+    budget = DEFAULT_BUDGETS[cost_class]
+
     steps: list[ScriptStep] = []
 
-    for one_turn in range(TURN_LIMIT + 2):
+    for one_turn in range(budget.turns + 2):
         steps.append(quote_turn(f"call-{one_turn}", "NVDA"))
 
     model = ScriptedModel(tuple(steps))
 
     parts = parts_on(model, NO_LATENCY)
 
-    outcome = await parts.worker.run(a_job())
+    outcome = await parts.worker.run(job_of_class(cost_class))
 
     assert isinstance(outcome, WorkerFailure)
 
@@ -876,12 +1037,182 @@ async def test_the_turn_cap_stops_a_model_that_never_answers() -> None:
 
     assert outcome.retry_after is None
 
-    assert len(model.calls) == TURN_LIMIT
+    assert len(model.calls) == budget.turns
 
 
-def test_the_hard_cap_is_sixteen_turns() -> None:
-    """The number is the spec's own, and part 6.5's budgets are what may change it."""
-    assert TURN_LIMIT == 16
+async def test_the_token_budget_stops_a_run_that_has_spent_it() -> None:
+    """One turn over the token budget is the last turn: the run does not ask again."""
+    budget = DEFAULT_BUDGETS["quick"]
+
+    over_the_budget = expensive_quote_turn("call-1", budget.tokens, ONE_TOKEN)
+
+    model = ScriptedModel((over_the_budget, text_turn("never reached")))
+
+    parts = parts_on(model, NO_LATENCY)
+
+    outcome = await parts.worker.run(job_of_class("quick"))
+
+    assert isinstance(outcome, WorkerFailure)
+
+    assert outcome.reason == "budget_tokens"
+
+    assert outcome.retry_after is None
+
+    assert len(model.calls) == 1, "the run asked again after its token budget was spent"
+
+
+async def test_a_run_exactly_at_its_token_budget_may_ask_once_more() -> None:
+    """The breach is spending *over* the budget, so a run that spent all of it is still allowed."""
+    budget = DEFAULT_BUDGETS["quick"]
+
+    exactly_the_budget = expensive_quote_turn("call-1", budget.tokens, NO_TOKENS_AT_ALL)
+
+    model = ScriptedModel((exactly_the_budget, text_turn("NVDA: read as of 2 January.")))
+
+    parts = parts_on(model, NO_LATENCY)
+
+    outcome = await parts.worker.run(job_of_class("quick"))
+
+    assert isinstance(outcome, WorkerAnswer)
+
+    assert len(model.calls) == 2
+
+
+async def test_an_answer_that_cost_more_than_the_budget_is_still_the_answer() -> None:
+    """The budget is checked before a turn is spent, so an answer in hand is never discarded."""
+    budget = DEFAULT_BUDGETS["quick"]
+
+    said = make_text_block(text="NVDA: read as of 2 January.")
+
+    costly = make_model_response(
+        stop_reason="end_turn",
+        content=(said,),
+        input_tokens=budget.tokens,
+        output_tokens=budget.tokens,
+    )
+
+    parts = parts_for((costly,), NO_LATENCY)
+
+    outcome = await parts.worker.run(job_of_class("quick"))
+
+    assert isinstance(outcome, WorkerAnswer)
+
+    assert outcome.answer == "NVDA: read as of 2 January."
+
+
+async def test_the_wall_budget_fires_on_the_clock_and_not_a_second_early() -> None:
+    """Virtual time breaches a thirty-second budget in milliseconds, exactly at the deadline."""
+    budget = DEFAULT_BUDGETS["quick"]
+
+    model = SuspendingModel()
+
+    parts = parts_on(model, NO_LATENCY)
+
+    running = asyncio.ensure_future(parts.worker.run(job_of_class("quick")))
+
+    await model.entered.wait()
+
+    await parts.clock.advance(budget.wall_s - ONE_SECOND)
+
+    assert not running.done(), "the wall budget fired before its deadline"
+
+    await parts.clock.advance(ONE_SECOND)
+
+    assert running.done(), "the wall budget never fired"
+
+    outcome = await running
+
+    assert isinstance(outcome, WorkerFailure)
+
+    assert outcome.reason == "budget_wall"
+
+    assert outcome.retry_after is None
+
+    elapsed = parts.clock.now() - CLOCK_START
+
+    assert elapsed == timedelta(seconds=budget.wall_s)
+
+
+async def test_a_wall_breach_reports_the_revision_the_run_had_steered_to() -> None:
+    """The loop that knew the revision is cancelled, so the breach reads the run's progress."""
+    budget = DEFAULT_BUDGETS["quick"]
+
+    amended = spec_for("make it the last five years for NVDA", ("NVDA",))
+
+    recorder = SteerRecorder()
+
+    job = job_of_class("quick", recorder)
+
+    model = QuoteThenSilentModel()
+
+    parts = parts_on(model, FETCH_LATENCY_SECONDS)
+
+    running = asyncio.ensure_future(parts.worker.run(job))
+
+    await parts.market.first_read_started.wait()
+
+    landed = parts.worker.steer(job.worker_id, amended, Revision(2))
+
+    assert landed is True
+
+    await parts.clock.advance(FETCH_LATENCY_SECONDS)
+
+    await model.second_call_started.wait()
+
+    assert recorder.revisions == [Revision(2)]
+
+    await parts.clock.advance(budget.wall_s - FETCH_LATENCY_SECONDS)
+
+    assert running.done(), "the wall budget never fired"
+
+    outcome = await running
+
+    assert isinstance(outcome, WorkerFailure)
+
+    assert outcome.reason == "budget_wall"
+
+    assert outcome.revision == Revision(2)
+
+
+async def test_a_wall_breach_logs_the_three_ids_every_line_carries(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A run killed by its own deadline is as readable in the log as a provider failure."""
+    budget = DEFAULT_BUDGETS["quick"]
+
+    model = SuspendingModel()
+
+    parts = parts_on(model, NO_LATENCY)
+
+    job = job_of_class("quick")
+
+    with caplog.at_level("WARNING"):
+        running = asyncio.ensure_future(parts.worker.run(job))
+
+        await model.entered.wait()
+
+        await parts.clock.advance(budget.wall_s)
+
+        await running
+
+    assert "worker produced no answer" in caplog.text
+
+    assert f"chat_id={job.chat_id}" in caplog.text
+
+    assert f"request_id={job.request_id}" in caplog.text
+
+    assert "reason=budget_wall" in caplog.text
+
+
+async def test_a_finished_run_leaves_no_deadline_behind() -> None:
+    """The wall timer is cancelled with the run, so a chat full of answers schedules nothing."""
+    parts = parts_for((text_turn("NVDA closed at nothing you should act on."),), NO_LATENCY)
+
+    outcome = await parts.worker.run(job_of_class("quick"))
+
+    assert isinstance(outcome, WorkerAnswer)
+
+    assert parts.clock.pending_count() == 0, "the wall deadline outlived the run"
 
 
 async def test_a_turn_of_nothing_at_all_is_an_internal_failure() -> None:
@@ -1050,10 +1381,12 @@ async def test_two_workers_asking_about_one_symbol_cost_one_fetch() -> None:
 
     tools = ToolRunner(TOOL_DEFINITIONS)
 
-    first_worker = Worker(first_model, tools, market, FakePortfolios(), cache, ids, WorkerConfig())
+    first_worker = Worker(
+        first_model, tools, market, FakePortfolios(), cache, clock, ids, WorkerConfig()
+    )
 
     second_worker = Worker(
-        second_model, tools, market, FakePortfolios(), cache, ids, WorkerConfig()
+        second_model, tools, market, FakePortfolios(), cache, clock, ids, WorkerConfig()
     )
 
     first_messages = (message_from("alice", NVDA_QUESTION, 0),)

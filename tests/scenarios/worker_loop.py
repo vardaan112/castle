@@ -15,6 +15,7 @@ is visible in the chat, and the fetched-once claim is only legible if a reader c
 steer in a worker's queue with no boundary left to read it at.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -66,6 +67,7 @@ from tests.scenarios.scenario import At, timeline_of
 __all__ = [
     "MODEL_STEP_COUNT",
     "QUOTE_TOOL",
+    "ModelTurn",
     "SleepingModel",
     "WorkerScenario",
     "WorkerScenarioRun",
@@ -74,6 +76,7 @@ __all__ = [
     "run_worker_scenario",
     "scripted_turn",
     "tool_lines_of",
+    "tool_results_in",
 ]
 
 QUOTE_TOOL = "get_quote"
@@ -200,14 +203,30 @@ def _results_are_in(request: ModelRequest) -> bool:
     Returns:
         True once a turn's results have been handed back, which is this model's cue to answer.
     """
+    results_so_far = tool_results_in(request)
+
+    results_are_in = results_so_far > NOTHING_PENDING
+
+    return results_are_in
+
+
+def tool_results_in(request: ModelRequest) -> int:
+    """Return how many tool results this conversation already carries.
+
+    Args:
+        request: The call the worker built.
+
+    Returns:
+        The count, which is how far into its loop a worker is.
+    """
+    found = 0
+
     for one_message in request.messages:
         for one_block in one_message.content:
             if isinstance(one_block, ToolResultBlock):
-                return True
+                found = found + 1
 
-    nothing_yet = False
-
-    return nothing_yet
+    return found
 
 
 def scripted_turn(request: ModelRequest) -> ModelResponse:
@@ -272,6 +291,14 @@ def scripted_turn(request: ModelRequest) -> ModelResponse:
     return asked
 
 
+type ModelTurn = Callable[[ModelRequest], ModelResponse]
+"""What one model turn is: the request the worker built in, the response it answers with.
+
+A scenario names its own, so a runaway model that never stops asking for a tool is a scenario's
+choice rather than a second copy of this harness.
+"""
+
+
 @dataclass(frozen=True)
 class WorkerScenario:
     """One scripted conversation answered by the real worker loop."""
@@ -283,6 +310,8 @@ class WorkerScenario:
     fetch_latency_seconds: float
 
     model_latency_seconds: float = NO_MODEL_LATENCY
+
+    turn: ModelTurn = scripted_turn
 
 
 @dataclass(frozen=True)
@@ -516,7 +545,7 @@ async def run_worker_scenario(scenario: WorkerScenario) -> WorkerScenarioRun:
     steps: list[ScriptStep] = []
 
     for _ in range(MODEL_STEP_COUNT):
-        steps.append(scripted_turn)
+        steps.append(scenario.turn)
 
     model = ScriptedModel(tuple(steps))
 
@@ -533,6 +562,7 @@ async def run_worker_scenario(scenario: WorkerScenario) -> WorkerScenarioRun:
         market,
         FakePortfolios(),
         cache,
+        clock,
         ids,
         WorkerConfig(),
     )

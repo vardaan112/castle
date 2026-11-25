@@ -15,7 +15,7 @@ JSON-shaped field is allowed, against the house rule that no dicts cross module 
 a tool's schema and its arguments genuinely are arbitrary JSON chosen by whoever defines the tool.
 It is a carve-out for that reason and is not to be widened.
 
-The error taxonomy is what part 6.5's retry rules read. ``RateLimitedError`` and ``ServerError`` are
+The error taxonomy is what the retry rules read. ``RateLimitedError`` and ``ServerError`` are
 worth retrying and the first carries ``retry_after`` when the provider said one. A
 ``ModelTimeoutError`` is its own case, because a timeout may mean the work is still running, and a
 ``BadRequestError`` is never

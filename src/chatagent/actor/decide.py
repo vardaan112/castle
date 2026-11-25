@@ -109,6 +109,7 @@ __all__ = [
     "RETRY_BACKOFF_SECONDS",
     "ActorConfig",
     "Step",
+    "backoff_delay_s",
     "decide",
 ]
 
@@ -133,8 +134,14 @@ refused as malformed and an internal error are all states a second identical att
 again, so spending an attempt on one buys nothing and delays the apology the chat is owed.
 """
 
-RETRY_BACKOFF_SECONDS = 0.0
-"""The wait before a retry when the platform named none, which part 6.5 replaces with a backoff."""
+RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0, 2.0, 4.0)
+"""The wait before a retry when the platform named none, indexed by the attempt that failed.
+
+A platform that says ``retry_after`` is believed instead, because it knows when it will answer
+again. The table is for the failures that say nothing: a doubling wait, starting at one second so
+that a provider having a bad moment is not asked again inside it, and ending well short of the
+patience of somebody waiting in a chat.
+"""
 
 AMEND_IN_PLACE: AmendMode = "in_place"
 
@@ -147,6 +154,36 @@ STARTABLE_STATES: frozenset[RequestState] = frozenset([RequestState.QUEUED, Requ
 RESTARTING_STATES: frozenset[RequestState] = frozenset([RequestState.RUNNING, RequestState.READY])
 
 NO_ATTEMPTS = 0
+
+FIRST_ATTEMPT = 1
+
+FIRST_BACKOFF_INDEX = 0
+
+
+def backoff_delay_s(attempt: int) -> float:
+    """Return how long to wait before retrying the attempt that has just failed.
+
+    Args:
+        attempt: Which attempt failed, counted from one.
+
+    Returns:
+        That attempt's entry in ``RETRY_BACKOFF_SECONDS``. An attempt past the end of the table
+        takes its last entry, because a revision fence and a hedge can both produce a retry the
+        attempt budget alone would not have allowed, and such a retry still has to wait.
+    """
+    index = attempt - FIRST_ATTEMPT
+
+    if index < FIRST_BACKOFF_INDEX:
+        index = FIRST_BACKOFF_INDEX
+
+    last_index = len(RETRY_BACKOFF_SECONDS) - 1
+
+    if index > last_index:
+        index = last_index
+
+    delay_s = RETRY_BACKOFF_SECONDS[index]
+
+    return delay_s
 
 
 @dataclass(frozen=True)
@@ -1281,6 +1318,10 @@ def _on_worker_errored(
     failure from one of two hedged workers leaves the other running, so there is nothing to
     schedule even though a retry is still allowed.
 
+    **The wait is the platform's own when it named one, and the backoff table's otherwise.** A
+    platform that asked for a negative wait is floored at none rather than refused, because a
+    delay the scheduler cannot sleep would stop the whole chat over one bad header.
+
     Args:
         run: The step being decided.
         actor_input: The failure, naming the reason and any wait the platform asked for.
@@ -1329,7 +1370,10 @@ def _on_worker_errored(
     delay_s = actor_input.retry_after
 
     if delay_s is None:
-        delay_s = RETRY_BACKOFF_SECONDS
+        delay_s = backoff_delay_s(actor_input.attempt)
+
+    if delay_s < NO_DELAY:
+        delay_s = NO_DELAY
 
     _requeue_slot(run, actor_input.request_id, state_before, delay_s)
 
@@ -1351,8 +1395,9 @@ def _on_delivery_finished(
     answers "retry in zero seconds" would set a timer at the current instant, which fires
     immediately into a tick that changes nothing and sets the same timer again.
 
-    The floor is one resolution rather than a real backoff: spending longer is part 6.5's to
-    decide, and all that is owed here is a timer that really lies in the future.
+    The floor is one resolution rather than a backoff off ``RETRY_BACKOFF_SECONDS``: that table is
+    a worker's retry and is indexed by an attempt a delivery does not count, and all that is owed
+    here is a timer that really lies in the future.
 
     Args:
         run: The step being decided.

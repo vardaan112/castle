@@ -9,9 +9,11 @@ from hypothesis import strategies as st
 from chatagent.actor.decide import (
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_RESTART_THRESHOLD_S,
+    RETRY_BACKOFF_SECONDS,
     RETRYABLE_FAILURE_REASONS,
     ActorConfig,
     Step,
+    backoff_delay_s,
     decide,
 )
 from chatagent.actor.effects import (
@@ -1131,6 +1133,8 @@ def test_a_steered_run_that_gives_up_on_the_old_revision_does_not_end_the_reques
 
     assert len(slots) == 1
 
+    assert slots[0].delay_s == backoff_delay_s(1), "the forced retry was granted a slot at once"
+
 
 def test_a_running_run_that_gives_up_on_the_current_revision_still_ends_the_request() -> None:
     """The fence is on the revision alone, so a final failure of the live question still fails."""
@@ -1849,7 +1853,7 @@ def test_a_retryable_failure_with_budget_left_retries(reason: FailureReason) -> 
 
     assert len(slots) == 1
 
-    assert slots[0].delay_s == 0.0
+    assert slots[0].delay_s == backoff_delay_s(1)
 
 
 @pytest.mark.parametrize(
@@ -1888,6 +1892,143 @@ def test_a_failure_waits_as_long_as_the_platform_asked() -> None:
     assert len(slots) == 1
 
     assert slots[0].delay_s == 2.5
+
+    assert slots[0].delay_s != backoff_delay_s(1), "the table was used where a wait was given"
+
+
+def test_the_backoff_table_doubles_from_one_second() -> None:
+    """The three waits are the ones the part names, in the order the attempts spend them."""
+    assert RETRY_BACKOFF_SECONDS == (1.0, 2.0, 4.0)
+
+
+@pytest.mark.parametrize(
+    ("attempt", "delay_s"),
+    [(1, 1.0), (2, 2.0), (3, 4.0)],
+)
+def test_the_backoff_of_each_attempt_is_exact(attempt: int, delay_s: float) -> None:
+    """Indexed by the attempt that failed, counted from one."""
+    assert backoff_delay_s(attempt) == delay_s
+
+
+@pytest.mark.parametrize("attempt", [0, 4, 99])
+def test_an_attempt_outside_the_table_takes_its_nearest_entry(attempt: int) -> None:
+    """A fence or a hedge can produce a retry past the budget, and it still has to wait."""
+    delay_s = backoff_delay_s(attempt)
+
+    assert delay_s in RETRY_BACKOFF_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("attempt", "delay_s"),
+    [(1, 1.0), (2, 2.0)],
+)
+def test_a_retry_the_platform_said_nothing_about_waits_the_table(
+    attempt: int, delay_s: float
+) -> None:
+    """A provider that gave no guidance is backed off rather than retried at once."""
+    scenario = chat_with_request_in(RequestState.RUNNING)
+
+    assert scenario.request_id is not None
+
+    errored = WorkerErrored(
+        request_id=scenario.request_id,
+        revision=make_revision(1),
+        worker_id=make_worker_id("wrk-one"),
+        attempt=attempt,
+        reason="server_error",
+        retry_after=None,
+    )
+
+    step = run(scenario.state, errored)
+
+    slots = effects_of(step, RequestSlot)
+
+    assert len(slots) == 1
+
+    assert slots[0].delay_s == delay_s
+
+
+def test_a_platform_asking_for_a_negative_wait_is_floored_at_none() -> None:
+    """A delay the scheduler would refuse to sleep must not stop the whole chat."""
+    scenario = chat_with_request_in(RequestState.RUNNING)
+
+    step = run(scenario.state, errored_for(scenario, retry_after=-5.0))
+
+    slots = effects_of(step, RequestSlot)
+
+    assert len(slots) == 1
+
+    assert slots[0].delay_s == 0.0
+
+
+def test_a_platform_asking_for_no_wait_at_all_is_taken_at_its_word() -> None:
+    """Zero is a wait the platform named, so the table does not overrule it."""
+    scenario = chat_with_request_in(RequestState.RUNNING)
+
+    step = run(scenario.state, errored_for(scenario, retry_after=0.0))
+
+    slots = effects_of(step, RequestSlot)
+
+    assert len(slots) == 1
+
+    assert slots[0].delay_s == 0.0
+
+
+@pytest.mark.parametrize("reason", ["budget_turns", "budget_tokens", "budget_wall"])
+def test_no_budget_reason_is_retryable(reason: FailureReason) -> None:
+    """A retried breach would spend the same budget again and apologise three times slower."""
+    assert reason not in RETRYABLE_FAILURE_REASONS
+
+
+def test_the_retryable_set_is_the_three_the_part_names() -> None:
+    """Rate limit, server error and timeout: everything else in the taxonomy is final."""
+    expected = frozenset(["rate_limited", "server_error", "timeout"])
+
+    missing = expected - RETRYABLE_FAILURE_REASONS
+
+    extra = RETRYABLE_FAILURE_REASONS - expected
+
+    assert missing == frozenset(), f"these reasons are no longer retried: {missing}"
+
+    assert extra == frozenset(), f"these reasons are retried and should not be: {extra}"
+
+
+def test_a_stale_budget_breach_is_requeued_and_waits_its_attempts_backoff() -> None:
+    """The amended question has never been tried, so a spent budget cannot end it — but it waits.
+
+    This is the revision fence of part 6.3 meeting this part's backoff: the retry the fence forces
+    is still a retry, so it is delayed like any other rather than granted a slot at once.
+    """
+    scenario, steered = steered_chat()
+
+    assert scenario.request_id is not None
+
+    errored = WorkerErrored(
+        request_id=scenario.request_id,
+        revision=make_revision(1),
+        worker_id=make_worker_id("wrk-one"),
+        attempt=2,
+        reason="budget_wall",
+        retry_after=None,
+    )
+
+    step = run(steered, errored, offset_s=OLD_ENOUGH_S + 1.0)
+
+    failure = step.events[0]
+
+    assert isinstance(failure, WorkerFailed)
+
+    assert failure.will_retry is True
+
+    folded = folds_cleanly(steered, step)
+
+    assert folded.requests[scenario.request_id].state == RequestState.QUEUED
+
+    slots = effects_of(step, RequestSlot)
+
+    assert len(slots) == 1
+
+    assert slots[0].delay_s == backoff_delay_s(2)
 
 
 def test_a_failure_with_the_budget_spent_does_not_retry() -> None:
