@@ -38,7 +38,7 @@ for a future budget to be hardcoded.
 ``deadline`` is switched off for the same reason, and leaving it on was the other half of this
 problem coming back through a second door: Hypothesis defaults to failing any example that takes
 over 200 ms, which an outbox property routinely exceeds because one example folds a whole history,
-runs a delivery and advances a clock. Measured here at 414 ms on an idle machine. It is a wall-clock
+runs a delivery and advances a clock, and exceeds it even on an idle machine. It is a wall-clock
 judgement, so under ``-n auto`` on a loaded machine it fails examples that are doing nothing wrong,
 and it made the gate pass or fail depending on what else was running. Nothing guards against a real
 hang being silently tolerated: ``pytest-timeout`` does that, at 120 s for the gate and 900 s for
