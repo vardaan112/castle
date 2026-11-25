@@ -29,7 +29,7 @@ from tests.scenarios.worker_loop import (
 
 NVDA_PRICE = "what's the price of NVDA?"
 
-NARROW_TO_NVDA_CLOSE = "make that the NVDA close please"
+NARROW_TO_NVDA_CLOSE = "make that the NVDA close price please"
 
 SWITCH_TO_AMD = "actually make it the price of AMD"
 

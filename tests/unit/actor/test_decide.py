@@ -722,9 +722,13 @@ def amend_a_running_request(
     amended_tickers: tuple[str, ...],
     offset_s: float,
     config: ActorConfig = CONFIG,
+    running_cost_class: str = "quick",
+    amended_cost_class: str = "quick",
 ) -> tuple[Scenario, Step]:
     """Amend one running request, and hand back the scenario and the step it came to."""
-    scenario = chat_with_request_in(RequestState.RUNNING, tickers=running_tickers)
+    scenario = chat_with_request_in(
+        RequestState.RUNNING, tickers=running_tickers, cost_class=running_cost_class
+    )
 
     assert scenario.request_id is not None
 
@@ -732,13 +736,52 @@ def amend_a_running_request(
         scenario.state,
         resolved(
             scenario,
-            decision("amend", target_request_id=scenario.request_id, tickers=amended_tickers),
+            decision(
+                "amend",
+                target_request_id=scenario.request_id,
+                tickers=amended_tickers,
+                cost_class=amended_cost_class,
+            ),
         ),
         offset_s=offset_s,
         config=config,
     )
 
     return (scenario, step)
+
+
+COST_CLASS_CASES: list[tuple[str, str, str]] = [
+    ("quick", "quick", "steer"),
+    ("medium", "medium", "steer"),
+    ("quick", "medium", "restart"),
+    ("quick", "deep", "restart"),
+    ("deep", "quick", "restart"),
+]
+
+
+@pytest.mark.parametrize(("running_cost", "amended_cost", "expected_mode"), COST_CLASS_CASES)
+def test_a_running_request_is_steered_only_when_the_cost_class_is_unchanged(
+    running_cost: str, amended_cost: str, expected_mode: str
+) -> None:
+    """A changed cost class restarts, because a run's budget is bound before its first turn.
+
+    The worker reads the budget once from the starting class and a steer never re-reads it, so
+    steering a quick run onto a deep question would answer it under the quick budget and breach it
+    terminally: a budget failure is final, so the member would get an apology and no second
+    attempt. The symbols and the age are held constant here, so the class is the only thing
+    deciding. A lowered class restarts too, which is conservative rather than necessary.
+    """
+    _scenario, step = amend_a_running_request(
+        ("NVDA",),
+        ("NVDA",),
+        OLD_ENOUGH_S,
+        running_cost_class=running_cost,
+        amended_cost_class=amended_cost,
+    )
+
+    amendment = only_amendment(step)
+
+    assert amendment.mode == expected_mode
 
 
 def only_amendment(step: Step) -> RequestAmended:
@@ -3627,7 +3670,7 @@ def answered_chat() -> tuple[ClarifyChat, Step]:
 
 
 def test_an_answer_to_an_open_question_closes_it_and_reruns_intake_over_both() -> None:
-    """Spec part 5.4's answer path: the question closes and the whole exchange is read again."""
+    """The brief's answer path: the question closes and the whole exchange is read again."""
     chat, step = answered_chat()
 
     assert event_types(step) == ["BurstCollected", "IntakeDecided", "ClarificationAnswered"]
@@ -3677,7 +3720,7 @@ def test_an_answer_decision_from_a_sender_who_owes_nothing_reruns_nothing() -> N
 
 
 def test_a_question_at_its_expiry_is_dropped_and_the_chat_is_told() -> None:
-    """Spec part 5.4's timeout path, and the one thing that makes the wakeup productive."""
+    """The brief's timeout path, and the one thing that makes the wake-up productive."""
     chat = chat_with_an_open_question()
 
     step = advance(chat, Tick(), offset_s=CLARIFY_TIMEOUT_S)

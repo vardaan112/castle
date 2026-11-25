@@ -2086,7 +2086,7 @@ async def test_a_step_in_flight_finishes_and_nothing_behind_it_is_acted_on() -> 
     await parts.slots.aclose()
 
 
-NARROW_NVDA = "make that the NVDA close please"
+NARROW_NVDA = "make that the NVDA close price please"
 
 SWITCH_TO_AMD = "actually make it the price of AMD"
 

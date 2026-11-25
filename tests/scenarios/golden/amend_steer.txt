@@ -3,14 +3,14 @@ scenario: amend_steer
 -- chat --
 [09:00:00] msg_000001 alice: what's the price of NVDA?
 [09:00:00] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
-[09:00:06] msg_000002 alice (reply to msg_000001 "what's the price of NVDA?"): make that the NVDA close please
-[09:00:06] msg_000003 bot [req_0001_00000000:2:status] (reply to msg_000001 "what's the price of NVDA?"): Updated #2: make that the NVDA close please
-[09:00:16] msg_000004 bot [req_0001_00000000:2:full] (reply to msg_000001 "what's the price of NVDA?"): (updated: make that the NVDA close please)
+[09:00:06] msg_000002 alice (reply to msg_000001 "what's the price of NVDA?"): make that the NVDA close price please
+[09:00:06] msg_000003 bot [req_0001_00000000:2:status] (reply to msg_000001 "what's the price of NVDA?"): Updated #2: make that the NVDA close price please
+[09:00:16] msg_000004 bot [req_0001_00000000:2:full] (reply to msg_000001 "what's the price of NVDA?"): (updated: make that the NVDA close price please)
 
 Read NVDA with get_quote as of 2026-01-01.
 
 -- requests --
-req_0001_00000000 alice seq=0 rev=2 POSTED medium "make that the NVDA close please"
+req_0001_00000000 alice seq=0 rev=2 POSTED quick "make that the NVDA close price please"
 
 -- log --
 [09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED

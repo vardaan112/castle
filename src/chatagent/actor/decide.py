@@ -665,10 +665,13 @@ def _mode_for_a_running_request(
 ) -> AmendMode:
     """Return whether an amendment to a running request is steered into it or starts it again.
 
-    Both halves must hold, and they cut opposite ways. The symbols must be a subset, because that
-    is the only thing that makes the work done so far usable at all. And the run must be at least
-    ``threshold_s`` old, because a run younger than that has cost almost nothing and a clean
-    restart on the new question beats a conversation steered away from the old one.
+    Three things must hold. The symbols must be a subset, because that is the only thing that makes
+    the work done so far usable at all. The cost class must be unchanged, because a run's budget is
+    bound from it before the first turn and a steer never re-reads it, so steering a quick run onto
+    a deep question would leave it answering with the quick budget and failing terminally. And the
+    run must be at least ``threshold_s`` old, because a run younger than that has cost almost
+    nothing and a clean restart on the new question beats a conversation steered away from the old
+    one.
 
     The age is measured from the latest ``WorkerStarted``, which a running request always has and
     which a steer deliberately does not reset: a second steer measures the same run.
@@ -686,6 +689,11 @@ def _mode_for_a_running_request(
     tickers_fit = _tickers_are_a_subset(new_spec, target.spec)
 
     if not tickers_fit:
+        return AMEND_RESTART
+
+    cost_class_is_unchanged = new_spec.cost_class == target.spec.cost_class
+
+    if not cost_class_is_unchanged:
         return AMEND_RESTART
 
     started_at = run.state.started_at[target.request_id]
