@@ -1,0 +1,219 @@
+"""FakeWorkerRunner: a worker that spends time on the clock and answers in one fixed sentence.
+
+It stands where part 6.1's real worker will stand, and it has exactly the three properties the
+actor's tests need from one. It spends its cost class's worth of virtual time, so a quick answer
+really does overtake a deep one; it answers ``Answer to: <question> (rev <n>)``, so a transcript
+says which question and which revision an answer came from; and its failures are scripted per
+question and per attempt, so a retry and an exhausted budget are both reachable without a model.
+
+Cancellation is spec section 8's: the ``CancelledError`` is counted here for a test to read and
+then re-raised untouched, and the fake reports nothing at all. Nothing it counts reaches the log.
+"""
+
+import asyncio
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from chatagent.actor.chat_actor import ChatContext
+from chatagent.actor.effects import StartWorker
+from chatagent.actor.inputs import WorkerErrored, WorkerReported
+from chatagent.domain.events import FailureReason
+from chatagent.domain.ids import WorkerId
+from chatagent.domain.requests import CostClass
+from chatagent.ports.clock import Clock
+from chatagent.ports.ids import IdGen
+
+__all__ = [
+    "DEEP_SECONDS",
+    "DURATION_BY_COST_CLASS",
+    "MEDIUM_SECONDS",
+    "QUICK_SECONDS",
+    "FakeWorkerRunner",
+    "ScriptedFailure",
+    "answer_for",
+]
+
+QUICK_SECONDS = 2.0
+
+MEDIUM_SECONDS = 20.0
+
+DEEP_SECONDS = 180.0
+
+DURATION_BY_COST_CLASS: Mapping[CostClass, float] = {
+    "quick": QUICK_SECONDS,
+    "medium": MEDIUM_SECONDS,
+    "deep": DEEP_SECONDS,
+}
+
+FIRST_ATTEMPT = 1
+
+NO_TOOL_CALLS = ()
+
+
+@dataclass(frozen=True)
+class ScriptedFailure:
+    """One attempt that is scripted to fail, and what the platform asked the caller to wait."""
+
+    reason: FailureReason
+
+    retry_after: float | None = None
+
+
+def answer_for(question: str, revision: int) -> str:
+    """Return the answer this fake gives to one question at one revision.
+
+    It quotes the question so a transcript can be read against what was asked, and names the
+    revision so an amended answer is visibly the second one.
+
+    Args:
+        question: The request's question, as the spec stood when the worker started.
+        revision: The revision the worker was started at.
+
+    Returns:
+        The answer text.
+    """
+    answer = f"Answer to: {question} (rev {revision})"
+
+    return answer
+
+
+class FakeWorkerRunner:
+    """Answers a request after its cost class's worth of virtual time, or fails to a script."""
+
+    def __init__(
+        self,
+        clock: Clock,
+        ids: IdGen,
+        durations: Mapping[str, float] | None = None,
+        failures: Mapping[str, tuple[ScriptedFailure, ...]] | None = None,
+    ) -> None:
+        """Start a runner with optional per-question durations and failure scripts.
+
+        Args:
+            clock: The only place time is spent.
+            ids: Where each answer's model call id comes from.
+            durations: Seconds to spend, keyed by the question. A question not named here spends
+                its cost class's default.
+            failures: The failures to script, keyed by the question. The nth entry is the nth
+                attempt's failure, and an attempt past the end of the tuple succeeds.
+        """
+        self._clock = clock
+
+        self._ids = ids
+
+        self._durations: Mapping[str, float] = {}
+
+        if durations is not None:
+            self._durations = durations
+
+        self._failures: Mapping[str, tuple[ScriptedFailure, ...]] = {}
+
+        if failures is not None:
+            self._failures = failures
+
+        self.started: list[StartWorker] = []
+
+        self.contexts: list[ChatContext] = []
+
+        self.cancelled: list[WorkerId] = []
+
+    async def run(self, start: StartWorker, context: ChatContext) -> WorkerReported | WorkerErrored:
+        """Spend this request's time and then answer it, or fail the way the script says.
+
+        Args:
+            start: The request, revision, attempt and worker id to run.
+            context: What the chat looks like around the request, which this fake only records.
+
+        Returns:
+            The answer, or the scripted failure for this attempt.
+
+        Raises:
+            asyncio.CancelledError: If the actor cancelled this worker, which reports nothing.
+        """
+        self.started.append(start)
+
+        self.contexts.append(context)
+
+        question = start.spec.question
+
+        duration = self._duration_for(question, start.spec.cost_class)
+
+        try:
+            await self._clock.sleep(duration)
+        except asyncio.CancelledError:
+            self.cancelled.append(start.worker_id)
+
+            raise
+
+        scripted = self._failure_for(question, start.attempt)
+
+        if scripted is not None:
+            failed = WorkerErrored(
+                request_id=start.request_id,
+                revision=start.revision,
+                worker_id=start.worker_id,
+                attempt=start.attempt,
+                reason=scripted.reason,
+                retry_after=scripted.retry_after,
+            )
+
+            return failed
+
+        answer = answer_for(question, start.revision)
+
+        reported = WorkerReported(
+            request_id=start.request_id,
+            revision=start.revision,
+            worker_id=start.worker_id,
+            attempt=start.attempt,
+            answer=answer,
+            model_call_id=self._ids.new_model_call_id(),
+            tool_calls=NO_TOOL_CALLS,
+        )
+
+        return reported
+
+    def _duration_for(self, question: str, cost_class: CostClass) -> float:
+        """Return how long this question takes to answer.
+
+        Args:
+            question: The request's question.
+            cost_class: What the request was classified as costing.
+
+        Returns:
+            The override for this question, or the cost class's own duration.
+        """
+        override = self._durations.get(question)
+
+        if override is not None:
+            return override
+
+        default_duration = DURATION_BY_COST_CLASS[cost_class]
+
+        return default_duration
+
+    def _failure_for(self, question: str, attempt: int) -> ScriptedFailure | None:
+        """Return the failure scripted for one attempt at one question, or None to succeed.
+
+        Args:
+            question: The request's question.
+            attempt: Which attempt this is, counted from one.
+
+        Returns:
+            The scripted failure, or None when this attempt is meant to answer.
+        """
+        script = self._failures.get(question)
+
+        if script is None:
+            return None
+
+        index = attempt - FIRST_ATTEMPT
+
+        attempt_is_past_the_script = index >= len(script)
+
+        if attempt_is_past_the_script:
+            return None
+
+        scripted = script[index]
+
+        return scripted

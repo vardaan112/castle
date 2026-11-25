@@ -1,0 +1,22 @@
+scenario: amend_too_late
+
+-- chat --
+[09:00:00] msg_000001 alice: what's the price of NVDA?
+[09:00:00] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
+[09:00:02] msg_000002 bot [req_0001_00000000:1:full] (reply to msg_000001 "what's the price of NVDA?"): Answer to: what's the price of NVDA? (rev 1)
+[09:00:05] msg_000003 alice (reply to msg_000002 "Answer to: what's the price of NVDA? (rev 1)"): actually I meant AMD, what is the price of AMD?
+[09:00:05] msg_000003 bot [req_0001_00000001:1:ack] reacted 👀
+[09:00:07] msg_000004 bot [req_0001_00000001:1:full] (reply to msg_000003 "actually I meant AMD, what is the price of AMD?"): Answer to: actually I meant AMD, what is the price of AMD? (rev 1)
+
+-- requests --
+req_0001_00000000 alice seq=0 rev=1 POSTED quick "what's the price of NVDA?"
+req_0001_00000001 alice seq=1 rev=1 POSTED quick "actually I meant AMD, what is the price of AMD?"
+
+-- log --
+[09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
+[09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
+[09:00:02] ResultReady req_0001_00000000 rev=1 attempt=1
+[09:00:05] AmendRejected req_0001_00000000 reason=already_posted follow_up=req_0001_00000001
+[09:00:05] RequestCreated req_0001_00000001 rev=1 state=QUEUED replaces=req_0001_00000000
+[09:00:05] WorkerStarted req_0001_00000001 rev=1 attempt=1 worker=wrk_0001_00000001
+[09:00:07] ResultReady req_0001_00000001 rev=1 attempt=1

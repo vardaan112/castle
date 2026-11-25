@@ -25,7 +25,7 @@ coverage:
 	uv run coverage report --include='*/chatagent/ports/*' --fail-under=100
 	uv run coverage report --include='*/chatagent/outbox/*' --fail-under=100
 	uv run coverage report --include='*/chatagent/intake/rules.py,*/chatagent/intake/classifier.py' --fail-under=100
-	uv run coverage report --include='*/chatagent/actor/decide.py,*/chatagent/actor/inputs.py,*/chatagent/actor/effects.py' --fail-under=100
+	uv run coverage report --include='*/chatagent/actor/*' --fail-under=100
 	uv run coverage report --include='*/adapters/clock_fake.py,*/adapters/clock_real.py,*/adapters/ids_fake.py,*/adapters/ids_real.py,*/adapters/store_memory.py,*/adapters/gateway_memory.py,*/adapters/store_sqlite.py,*/adapters/_subscriptions.py,*/adapters/model_scripted.py,*/adapters/model_recorded.py,*/adapters/market_fake.py,*/adapters/__init__.py,*/workers/tools.py,*/workers/cache.py' --fail-under=100
 	uv run coverage report --fail-under=90
 

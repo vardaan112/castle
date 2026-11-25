@@ -1,0 +1,22 @@
+scenario: overlap_quick_first
+
+-- chat --
+[09:00:00] msg_000001 bob: do a deep dive on AMD's last quarter
+[09:00:00] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
+[09:00:01] msg_000002 alice: what's the price of NVDA?
+[09:00:01] msg_000002 bot [req_0001_00000001:1:ack] reacted 👀
+[09:00:03] msg_000003 bot [req_0001_00000000:1:status] (reply to msg_000001 "do a deep dive on AMD's last quarter"): On it: do a deep dive on AMD's last quarter
+[09:00:03] msg_000004 bot [req_0001_00000001:1:full] (reply to msg_000002 "what's the price of NVDA?"): Answer to: what's the price of NVDA? (rev 1)
+[09:03:00] msg_000005 bot [req_0001_00000000:1:full] (reply to msg_000001 "do a deep dive on AMD's last quarter"): Answer to: do a deep dive on AMD's last quarter (rev 1)
+
+-- requests --
+req_0001_00000000 bob seq=0 rev=1 POSTED deep "do a deep dive on AMD's last quarter"
+req_0001_00000001 alice seq=1 rev=1 POSTED quick "what's the price of NVDA?"
+
+-- log --
+[09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
+[09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
+[09:00:01] RequestCreated req_0001_00000001 rev=1 state=QUEUED
+[09:00:01] WorkerStarted req_0001_00000001 rev=1 attempt=1 worker=wrk_0001_00000001
+[09:00:03] ResultReady req_0001_00000001 rev=1 attempt=1
+[09:03:00] ResultReady req_0001_00000000 rev=1 attempt=1

@@ -2566,6 +2566,7 @@ def test_every_literal_an_active_decision_quotes_is_in_the_tree() -> None:
 LEDGER_IDENTIFIER_SHAPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 
 LEDGER_NAMES_NOT_IN_THE_TREE: dict[str, str] = {
+    "SystemExit": "a builtin exception, named by the row about a worker raising one",
     "snake_case": "a PEP 8 naming style, not a symbol",
     "UPPER_SNAKE": "a PEP 8 naming style, not a symbol",
     "CapWords": "a PEP 8 naming style, not a symbol",
