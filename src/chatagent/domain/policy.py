@@ -33,7 +33,15 @@ from chatagent.domain.events import (
     ResultReady,
 )
 from chatagent.domain.fields import MessageIdField, RequestIdField, RevisionField
-from chatagent.domain.ids import FIRST_REVISION, EventId, PostKey, Revision, WorkerId, make_post_key
+from chatagent.domain.ids import (
+    FIRST_REVISION,
+    EventId,
+    PostKey,
+    Revision,
+    Seq,
+    WorkerId,
+    make_post_key,
+)
 from chatagent.domain.messages import MAX_TEXT_LENGTH, MIN_TEXT_LENGTH, OutgoingPost, Reaction
 from chatagent.domain.requests import CostClass, Request, RequestState, is_terminal
 
@@ -48,6 +56,7 @@ __all__ = [
     "FIRST_CHUNK_INDEX",
     "MIN_MAX_POST_CHARS",
     "NEVER_POSTING_STATES",
+    "WAKEUP_RESOLUTION",
     "Accept",
     "AckPlan",
     "AnswerPlan",
@@ -60,6 +69,7 @@ __all__ = [
     "StatusPlan",
     "classify_result",
     "intend",
+    "next_wakeup",
     "plan",
     "post_key_for",
 ]
@@ -1099,6 +1109,255 @@ def plan(state: ChatState, now: datetime, config: OutboxConfig) -> tuple[PostPla
     every_plan = tuple(collected)
 
     return every_plan
+
+
+WAKEUP_RESOLUTION = timedelta(microseconds=1)
+"""The smallest step a wakeup can take past a deadline a strict comparison guards.
+
+A candidate wakeup is the first instant the work it exists for is actually possible, not the
+deadline itself, and for the ack wait those differ. ``_every_earlier_message_has_settled``
+releases an ack once the wait is *strictly* exceeded, so a tick landing exactly on
+``received_at + ack_wait_s`` releases nothing; waking one resolution later is the first moment it
+does. One microsecond is ``datetime``'s own resolution, so no representable instant is skipped.
+"""
+
+
+def _request_is_owed_an_ack(state: ChatState, request: Request) -> bool:
+    """Report whether this request still has an ack coming, by ``_ack_plans``' own three skips.
+
+    Args:
+        state: The chat state to read.
+        request: The request to ask about.
+
+    Returns:
+        True when the request is unfinished, unanswered and not yet acked.
+    """
+    request_has_finished = is_terminal(request.state)
+
+    if request_has_finished:
+        owes_nothing = False
+
+        return owes_nothing
+
+    answer_is_out = _answer_has_been_intended(state, request)
+
+    if answer_is_out:
+        too_late_to_ack = False
+
+        return too_late_to_ack
+
+    ack_key = post_key_for(request.request_id, request.revision, "ack")
+
+    ack_is_decided = _post_key_is_taken(state, ack_key)
+
+    still_owed = not ack_is_decided
+
+    return still_owed
+
+
+def _highest_seq_owed_an_ack(state: ChatState) -> Seq | None:
+    """Return the latest position any request still owed an ack sits at, or None if none is.
+
+    An unsettled message holds up only the acks of requests that come *after* it, so this is the
+    one number the ack deadlines have to be compared against: a message later than every request
+    awaiting an ack blocks nothing and is not a deadline at all.
+
+    The last one found is the answer rather than the largest, because ``request_order`` is kept in
+    ascending ``seq`` and ``seq`` is a key over a chat's requests. Comparing would be a second
+    statement of that ordering, and its "not larger" arm would be a branch no state can reach.
+
+    Args:
+        state: The chat state to read.
+
+    Returns:
+        The highest seq among the requests owed an ack, or None when every request has been acked,
+        answered or finished.
+    """
+    highest_seq: Seq | None = None
+
+    for one_request_id in state.request_order:
+        one_request = state.requests[one_request_id]
+
+        request_is_owed_an_ack = _request_is_owed_an_ack(state, one_request)
+
+        if not request_is_owed_an_ack:
+            continue
+
+        highest_seq = one_request.seq
+
+    return highest_seq
+
+
+def _ack_wakeups(state: ChatState, config: OutboxConfig) -> list[datetime]:
+    """Return the instant each ack-blocking unsettled message stops blocking.
+
+    Args:
+        state: The chat state to read.
+        config: The release policy's tunables, which carry the ack wait.
+
+    Returns:
+        One instant per unsettled message that is holding up some request's ack.
+    """
+    highest_seq = _highest_seq_owed_an_ack(state)
+
+    collected: list[datetime] = []
+
+    if highest_seq is None:
+        return collected
+
+    wait_window = timedelta(seconds=config.ack_wait_s)
+
+    for one_message in state.messages.values():
+        message_has_settled = one_message.message_id in state.settled_messages
+
+        if message_has_settled:
+            continue
+
+        message_blocks_an_ack = one_message.seq < highest_seq
+
+        if not message_blocks_an_ack:
+            continue
+
+        expiry = one_message.received_at + wait_window + WAKEUP_RESOLUTION
+
+        collected.append(expiry)
+
+    return collected
+
+
+def _status_wakeups(state: ChatState, config: OutboxConfig) -> list[datetime]:
+    """Return the instant each deep request that is still waiting becomes worth a status line.
+
+    Only an unamended request is here. An amended one is owed its "Updated" line the moment the
+    amendment lands, so ``_status_plans`` releases it in the same step and there is no deadline
+    left to wake for.
+
+    Args:
+        state: The chat state to read.
+        config: The release policy's tunables, which carry the status wait.
+
+    Returns:
+        One instant per deep request whose status line is still owed and not yet due.
+    """
+    status_window = timedelta(seconds=config.status_after_s)
+
+    collected: list[datetime] = []
+
+    for one_request_id in state.request_order:
+        one_request = state.requests[one_request_id]
+
+        request_has_finished = is_terminal(one_request.state)
+
+        if request_has_finished:
+            continue
+
+        request_is_ready = one_request.state == RequestState.READY
+
+        if request_is_ready:
+            continue
+
+        request_was_amended = one_request.revision > FIRST_REVISION
+
+        if request_was_amended:
+            continue
+
+        request_is_deep = one_request.spec.cost_class == DEEP_COST_CLASS
+
+        if not request_is_deep:
+            continue
+
+        status_key = post_key_for(one_request_id, one_request.revision, "status")
+
+        status_is_decided = _post_key_is_taken(state, status_key)
+
+        if status_is_decided:
+            continue
+
+        origin_message = state.messages[one_request.origin_message_id]
+
+        due_at = origin_message.received_at + status_window
+
+        collected.append(due_at)
+
+    return collected
+
+
+def _clarification_wakeups(state: ChatState) -> list[datetime]:
+    """Return the instant each open clarifying question runs out.
+
+    Args:
+        state: The chat state to read.
+
+    Returns:
+        One instant per question a user has been asked and not yet answered.
+    """
+    collected: list[datetime] = []
+
+    for one_question in state.open_questions.values():
+        collected.append(one_question.expires_at)
+
+    return collected
+
+
+def next_wakeup(state: ChatState, now: datetime, config: OutboxConfig) -> datetime | None:
+    """Return the earliest future instant a deadline alone will change what should be posted.
+
+    Three things in a chat come due without any event announcing them: an unsettled message that
+    is holding up a later request's ack, a deep request that has waited long enough to be worth
+    saying something about, and a clarifying question running out. Everything else the actor does
+    is driven by an input, so this is the whole of what a timer is for.
+
+    **Each candidate is the first instant its work is possible, not the deadline it is measured
+    from**, and the two differ wherever the rule that releases the work compares strictly. That is
+    what keeps the actor off a treadmill: a wakeup at an instant that releases nothing would be a
+    tick that changes nothing and schedules the same instant again.
+
+    The ``> now`` filter is the second half of the same guarantee, and it is needed for the
+    clarification deadline in particular: nothing in this part expires a question, so a question
+    already past its expiry would otherwise be returned for ever.
+
+    ``now`` is not in this function's sketch in the part brief, which takes the state and the
+    config alone. It is here because a candidate the state still holds and no rule will ever clear
+    cannot be told from a live one without it, and returning such a candidate is the spin this
+    function exists to avoid.
+
+    Args:
+        state: The chat state to read.
+        now: The time the decision is being made at, which must carry a timezone.
+        config: The release policy's tunables, which carry both waits.
+
+    Returns:
+        The earliest instant strictly after ``now`` that is worth waking for, or None when no
+        deadline is outstanding.
+    """
+    candidates: list[datetime] = []
+
+    for one_ack_wakeup in _ack_wakeups(state, config):
+        candidates.append(one_ack_wakeup)
+
+    for one_status_wakeup in _status_wakeups(state, config):
+        candidates.append(one_status_wakeup)
+
+    for one_clarification_wakeup in _clarification_wakeups(state):
+        candidates.append(one_clarification_wakeup)
+
+    earliest: datetime | None = None
+
+    for one_candidate in candidates:
+        candidate_has_passed = one_candidate <= now
+
+        if candidate_has_passed:
+            continue
+
+        if earliest is None:
+            earliest = one_candidate
+
+            continue
+
+        if one_candidate < earliest:
+            earliest = one_candidate
+
+    return earliest
 
 
 NEVER_POSTING_STATES: frozenset[RequestState] = frozenset(

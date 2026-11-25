@@ -1,0 +1,124 @@
+"""The seven side effects ``decide`` can ask for, as one closed union.
+
+An effect is a decision already taken, written as a value so that the deciding stays pure and the
+doing stays in one place. The actor runs them *after* the events they accompany are durably
+appended, which is what makes a crash between the two safe: the log says what was decided, and
+re-running an effect is either idempotent or harmless.
+
+Nothing here releases a scheduler slot. A grant that finds its request already running or finished
+produces no effect at all, because the actor releases the slot as part of taking the input off its
+queue: an effect for it could be lost with the step and leak the slot, or arrive twice and release
+a slot another request had since taken.
+"""
+
+from dataclasses import dataclass
+from datetime import datetime
+
+from chatagent.domain.ids import MessageId, RequestId, Revision, WorkerId
+from chatagent.domain.messages import ChatMessage
+from chatagent.domain.requests import CostClass, RequestSpec
+
+__all__ = [
+    "NO_DELAY",
+    "CancelWorkers",
+    "Debounce",
+    "Deliver",
+    "Effect",
+    "RequestSlot",
+    "RunIntakeModel",
+    "StartWorker",
+    "WakeAt",
+]
+
+NO_DELAY = 0.0
+"""The delay a slot is asked for with when nothing says to wait."""
+
+
+@dataclass(frozen=True)
+class Debounce:
+    """Put this message in its sender's burst window, which intake reads when the window closes."""
+
+    message: ChatMessage
+
+
+@dataclass(frozen=True)
+class RunIntakeModel:
+    """Ask the classifier about a burst the rules could not settle, as a task off the queue.
+
+    ``target_hint`` is the request a reply resolved to, passed through from the rules so the
+    classifier starts from what code already worked out.
+    """
+
+    message_ids: tuple[MessageId, ...]
+
+    target_hint: RequestId | None
+
+
+@dataclass(frozen=True)
+class RequestSlot:
+    """Ask the scheduler for a worker slot, after waiting the delay a retry calls for.
+
+    ``cost_class`` is carried because the scheduler orders its queue by it and would otherwise
+    have to read the request back out of a state it does not hold.
+    """
+
+    request_id: RequestId
+
+    cost_class: CostClass
+
+    delay_s: float = NO_DELAY
+
+
+@dataclass(frozen=True)
+class StartWorker:
+    """Start the worker task a granted slot paid for, on the spec and revision it was granted at."""
+
+    request_id: RequestId
+
+    worker_id: WorkerId
+
+    revision: Revision
+
+    attempt: int
+
+    spec: RequestSpec
+
+
+@dataclass(frozen=True)
+class CancelWorkers:
+    """Cancel the named worker tasks, because their work has been thrown away.
+
+    The ids are given in sorted order, so one chat's decisions read the same on every run: a
+    request's live workers are held in a frozenset, whose iteration order is not stable between
+    processes.
+    """
+
+    request_id: RequestId
+
+    worker_ids: tuple[WorkerId, ...]
+
+
+@dataclass(frozen=True)
+class Deliver:
+    """Send the posts the log now says are pending, one at a time, until they are gone.
+
+    It names no post. Which posts go out is read from the state at the moment delivery runs, so an
+    effect that listed them could only disagree with the log it was derived from.
+    """
+
+
+@dataclass(frozen=True)
+class WakeAt:
+    """Set a timer, so a deadline that no event will announce is looked at when it comes due."""
+
+    when: datetime
+
+
+type Effect = (
+    Debounce | RunIntakeModel | RequestSlot | StartWorker | CancelWorkers | Deliver | WakeAt
+)
+"""One thing the actor should do after this step's events are appended.
+
+The union carries no discriminator, like the inputs it answers: it is produced by ``decide`` and
+narrowed by the actor with ``isinstance`` in the same step.
+"""

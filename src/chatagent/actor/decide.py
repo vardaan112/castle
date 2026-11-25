@@ -1,0 +1,1414 @@
+"""``decide``: everything the actor works out about one input, with nothing done yet.
+
+One function takes the chat as it stands, one input and the time, and returns the events to append
+and the effects to run after they are appended. It touches no clock, no gateway and no store, so
+every judgment the actor makes is a value two plain arguments determine.
+
+**Every event it returns applies cleanly to the state it was given, in the order it is returned.**
+That is not checked afterwards; it is how this module is built. ``_Run`` folds each event onto its
+own state as it is decided, so a later decision in the same step reads the state the earlier events
+produced: a worker starts on the revision an amendment in the same step just raised, and a slot is
+asked for only when the fold really did leave the request queued. A version deciding everything
+against the entry state would pass a table test and break the moment two decisions interacted.
+
+**The tail runs after every input**, in one order: unblock what dependencies have freed, plan and
+write down the posts that are owed, deliver if anything is pending, then set a timer for whatever
+only time will bring. That is why ``Tick`` is an input at all — it contributes nothing but the
+tail, which is the whole of what the passage of time can change.
+
+``decide`` raises rather than returning when the log and the input disagree about something only a
+bug could produce: a result naming a revision the chat has not reached is ``classify_result``'s
+documented refusal, and spec section 4 gives the actor the job of logging and dropping such an
+event. An input that is merely out of date — a slot for a request that has since finished, a report
+from a worker that lost its race — is ordinary and produces an empty step.
+"""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from chatagent.actor.effects import (
+    NO_DELAY,
+    CancelWorkers,
+    Debounce,
+    Deliver,
+    Effect,
+    RequestSlot,
+    RunIntakeModel,
+    StartWorker,
+    WakeAt,
+)
+from chatagent.actor.inputs import (
+    ActorInput,
+    BurstClosed,
+    DeliveryFinished,
+    Incoming,
+    IntakeResolved,
+    SlotGranted,
+    WorkerErrored,
+    WorkerReported,
+)
+from chatagent.domain.chat_state import ChatState, unblockable
+from chatagent.domain.decisions import IntakeDecision
+from chatagent.domain.events import (
+    AmendMode,
+    AmendRejected,
+    BurstCollected,
+    ChatterIgnored,
+    Event,
+    FailureReason,
+    IntakeDecided,
+    IntakeSource,
+    MessageReceived,
+    PostFailed,
+    RequestAmended,
+    RequestCancelled,
+    RequestCreated,
+    RequestUnblocked,
+    ResultDiscarded,
+    ResultReady,
+    ToolCalled,
+    WorkerFailed,
+    WorkerStarted,
+)
+from chatagent.domain.ids import (
+    FIRST_REVISION,
+    EventId,
+    MessageId,
+    RequestId,
+    WorkerId,
+    next_revision,
+)
+from chatagent.domain.messages import ChatMessage
+from chatagent.domain.policy import (
+    WAKEUP_RESOLUTION,
+    Discard,
+    OutboxConfig,
+    classify_result,
+    intend,
+    next_wakeup,
+    plan,
+)
+from chatagent.domain.requests import (
+    MIN_QUESTION_LENGTH,
+    Request,
+    RequestSpec,
+    RequestState,
+    is_terminal,
+)
+from chatagent.intake.rules import IntakeConfig, NeedsModel, apply_rules
+from chatagent.outbox.outbox import PermanentFailure
+from chatagent.ports.ids import IdGen
+
+__all__ = [
+    "DEFAULT_MAX_ATTEMPTS",
+    "RETRYABLE_FAILURE_REASONS",
+    "RETRY_BACKOFF_SECONDS",
+    "ActorConfig",
+    "Step",
+    "decide",
+]
+
+DEFAULT_MAX_ATTEMPTS = 3
+
+RETRYABLE_FAILURE_REASONS: frozenset[FailureReason] = frozenset(
+    ["rate_limited", "server_error", "timeout"]
+)
+"""The failures another attempt could plausibly survive, which is the whole retry rule's input.
+
+Named once here rather than tested for inline, because the complement is the interesting half:
+every other member of ``FailureReason`` is final. A budget that has run out, a request the model
+refused as malformed and an internal error are all states a second identical attempt would reach
+again, so spending an attempt on one buys nothing and delays the apology the chat is owed.
+"""
+
+RETRY_BACKOFF_SECONDS = 0.0
+"""The wait before a retry when the platform named none, which part 6.5 replaces with a backoff."""
+
+AMEND_IN_PLACE: AmendMode = "in_place"
+
+AMEND_RESTART: AmendMode = "restart"
+
+STARTABLE_STATES: frozenset[RequestState] = frozenset([RequestState.QUEUED, RequestState.RUNNING])
+
+RESTARTING_STATES: frozenset[RequestState] = frozenset([RequestState.RUNNING, RequestState.READY])
+
+NO_ATTEMPTS = 0
+
+
+@dataclass(frozen=True)
+class ActorConfig:
+    """Everything ``decide`` is tuned by, gathered so one object is threaded through the actor."""
+
+    intake: IntakeConfig
+
+    outbox: OutboxConfig
+
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS
+
+
+@dataclass(frozen=True)
+class Step:
+    """What one input came to: the events to append, then the effects to run.
+
+    The two lists are kept apart rather than interleaved because the actor treats them differently
+    and in a fixed order: the events go to the store under an expected version, and only once that
+    append has returned do the effects run. A caller holding one list could not tell which half it
+    had, and running an effect before its event was durable is the crash this ordering exists to
+    survive.
+    """
+
+    events: tuple[Event, ...]
+
+    effects: tuple[Effect, ...]
+
+
+class _Run:
+    """One step being decided: the events and effects so far, and the state they fold onto.
+
+    This is the fold-cleanly contract made structural. ``add_event`` appends *and* applies, so
+    every read of ``state`` after it sees the event, and an event that does not apply raises here
+    rather than reaching the store.
+    """
+
+    def __init__(self, state: ChatState) -> None:
+        self.state = state
+
+        self.events: list[Event] = []
+
+        self.effects: list[Effect] = []
+
+        self.delivery_is_paused = False
+
+    def add_event(self, event: Event) -> None:
+        """Record one event and fold it onto the running state.
+
+        Args:
+            event: The event decided, which must apply to the state as it now stands.
+
+        Raises:
+            StateError: If the event contradicts what the log already says.
+            IllegalTransition: If no rule allows the event in its request's current state.
+        """
+        self.events.append(event)
+
+        self.state = self.state.apply(event)
+
+    def add_effect(self, effect: Effect) -> None:
+        """Record one effect for the actor to run after the append.
+
+        Args:
+            effect: The effect decided.
+        """
+        self.effects.append(effect)
+
+    def caused_by(self) -> EventId | None:
+        """Return the event the next one in this step follows, or None at the start of a step.
+
+        The chain is within the step, because an input is not an event and has no id of its own:
+        the first event a step decides is caused by something outside the log, and each one after
+        it is caused by the decision that came before.
+
+        Returns:
+            The id of the last event decided in this step, or None when none has been.
+        """
+        decided_count = len(self.events)
+
+        if decided_count == 0:
+            nothing_yet: EventId | None = None
+
+            return nothing_yet
+
+        last_event = self.events[-1]
+
+        return last_event.event_id
+
+
+def _sorted_worker_ids(request: Request) -> tuple[WorkerId, ...]:
+    """Return a request's live worker ids in one fixed order.
+
+    ``active_workers`` is a frozenset, so iterating it walks the ids in hash order, which differs
+    between processes. Sorting makes ``CancelWorkers`` the same value on every run, which is what
+    ``decide``'s determinism means.
+
+    Args:
+        request: The request whose workers are being cancelled.
+
+    Returns:
+        The live worker ids, ascending.
+    """
+    collected: list[WorkerId] = []
+
+    for one_worker_id in request.active_workers:
+        collected.append(one_worker_id)
+
+    collected.sort()
+
+    worker_ids = tuple(collected)
+
+    return worker_ids
+
+
+def _burst_messages(
+    state: ChatState, message_ids: tuple[MessageId, ...]
+) -> tuple[ChatMessage, ...]:
+    """Return the messages of a burst that this chat has actually received, in the given order.
+
+    An id the chat does not hold is dropped rather than guessed at: a request may only come from a
+    received message, so a burst that named one would produce a request no fold would accept. In a
+    running system the actor appends ``MessageReceived`` before it ever schedules the window, so
+    this drops nothing; it is what keeps the function total when something has gone wrong.
+
+    A repeat is dropped too, because ``BurstCollected`` refuses a burst that names one message
+    twice.
+
+    Args:
+        state: The chat state to read.
+        message_ids: The ids the window or the classifier named, in arrival order.
+
+    Returns:
+        The messages behind those ids, in the same order, without unknowns or repeats.
+    """
+    collected: list[ChatMessage] = []
+
+    seen_ids: list[MessageId] = []
+
+    for one_message_id in message_ids:
+        message_is_known = one_message_id in state.messages
+
+        if not message_is_known:
+            continue
+
+        message_is_a_repeat = one_message_id in seen_ids
+
+        if message_is_a_repeat:
+            continue
+
+        seen_ids.append(one_message_id)
+
+        collected.append(state.messages[one_message_id])
+
+    burst = tuple(collected)
+
+    return burst
+
+
+def _message_ids_of(burst: tuple[ChatMessage, ...]) -> tuple[MessageId, ...]:
+    """Return just the ids of a burst's messages, in the burst's own order.
+
+    Args:
+        burst: The messages the window collected.
+
+    Returns:
+        Their ids, in the same order.
+    """
+    collected: list[MessageId] = []
+
+    for one_message in burst:
+        collected.append(one_message.message_id)
+
+    message_ids = tuple(collected)
+
+    return message_ids
+
+
+def _requeue_slot(
+    run: _Run, request_id: RequestId, state_before: RequestState, delay_s: float
+) -> None:
+    """Ask for a slot when the event just folded is what put this request back in the queue.
+
+    The question is asked of the move rather than of the destination, and the difference matters:
+    a request that was already QUEUED has a slot outstanding, so a second one would run two
+    workers where the scheduler granted one. Only a request that *arrived* in QUEUED is owed one.
+
+    Args:
+        run: The step being decided, whose state already carries the event.
+        request_id: The request that may have been requeued.
+        state_before: The state that request was in before the event was folded.
+        delay_s: How long the scheduler should wait before granting, which a retry sets.
+    """
+    request_after = run.state.requests[request_id]
+
+    was_already_queued = state_before == RequestState.QUEUED
+
+    if was_already_queued:
+        return
+
+    is_queued_now = request_after.state == RequestState.QUEUED
+
+    if not is_queued_now:
+        return
+
+    slot = RequestSlot(
+        request_id=request_id,
+        cost_class=request_after.spec.cost_class,
+        delay_s=delay_s,
+    )
+
+    run.add_effect(slot)
+
+
+def _usable_dependencies(
+    state: ChatState, named: frozenset[RequestId], origin_seq: int
+) -> frozenset[RequestId]:
+    """Return the dependencies a new request may actually be created waiting on.
+
+    Three kinds are dropped. An id this chat never created and one that has already finished are
+    both requests whose unblocking event can never legitimately arrive, which is the part brief's
+    rule. A dependency at the same position as the new request or a later one is dropped for the
+    same reason from the other direction: the fold refuses it, because two requests cannot each
+    come before the other and a cycle would be a request waiting on itself.
+
+    Args:
+        state: The chat state to read.
+        named: The dependencies the decision asked for.
+        origin_seq: The position the new request will take.
+
+    Returns:
+        The dependencies that are known, unfinished and earlier.
+    """
+    collected: list[RequestId] = []
+
+    for one_request_id in named:
+        dependency = state.requests.get(one_request_id)
+
+        if dependency is None:
+            continue
+
+        dependency_has_finished = is_terminal(dependency.state)
+
+        if dependency_has_finished:
+            continue
+
+        dependency_is_earlier = dependency.seq < origin_seq
+
+        if not dependency_is_earlier:
+            continue
+
+        collected.append(one_request_id)
+
+    usable = frozenset(collected)
+
+    return usable
+
+
+def _can_create_request(state: ChatState, decision: IntakeDecision, origin: ChatMessage) -> bool:
+    """Report whether a request for this decision could be created from this origin message.
+
+    Two things stop it. A decision with no question cannot become a ``RequestSpec``, whose question
+    has a one-character floor; only an ``answer`` can arrive that way, since intake requires a
+    question for ``new`` and ``amend``. And a position another request already holds would be two
+    requests the outbox has no order between, which the fold refuses, so a burst whose first
+    message has already produced a request produces no second one.
+
+    Args:
+        state: The chat state to read.
+        decision: What intake concluded.
+        origin: The message the request would come from.
+
+    Returns:
+        True when the request can be built and appended.
+    """
+    question_length = len(decision.standalone_question)
+
+    question_is_missing = question_length < MIN_QUESTION_LENGTH
+
+    if question_is_missing:
+        nothing_to_ask = False
+
+        return nothing_to_ask
+
+    for one_request_id in state.request_order:
+        one_request = state.requests[one_request_id]
+
+        if one_request.seq == origin.seq:
+            position_is_taken = False
+
+            return position_is_taken
+
+    can_create = True
+
+    return can_create
+
+
+def _create_request(
+    run: _Run,
+    decision: IntakeDecision,
+    origin: ChatMessage,
+    request_id: RequestId,
+    replaces: RequestId | None,
+    now: datetime,
+    ids: IdGen,
+) -> None:
+    """Create one request from a decision, waiting or queued by what it still depends on.
+
+    Args:
+        run: The step being decided.
+        decision: What intake concluded, which supplies the question, tickers and cost class.
+        origin: The burst's first message, which the answer will quote and whose position the
+            request takes.
+        request_id: The id the request is created under, minted by the caller because the
+            rejected-amendment path has to name it in an event that comes first.
+        replaces: The request this one carries the amendment for, or None for an ordinary one.
+        now: The time to stamp the event and freeze the market data at.
+        ids: Where the event id comes from.
+    """
+    spec = RequestSpec(
+        question=decision.standalone_question,
+        tickers=decision.tickers,
+        as_of=now,
+        cost_class=decision.cost_class,
+    )
+
+    dependencies = _usable_dependencies(run.state, decision.depends_on, origin.seq)
+
+    dependency_count = len(dependencies)
+
+    created_state = RequestState.QUEUED
+
+    if dependency_count > 0:
+        created_state = RequestState.WAITING
+
+    request = Request(
+        request_id=request_id,
+        chat_id=run.state.chat_id,
+        requester=origin.sender,
+        origin_message_id=origin.message_id,
+        seq=origin.seq,
+        revision=FIRST_REVISION,
+        spec=spec,
+        state=created_state,
+        active_workers=frozenset(),
+        depends_on=dependencies,
+        replaces=replaces,
+        posted_revision=None,
+    )
+
+    creation = RequestCreated(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        request=request,
+    )
+
+    run.add_event(creation)
+
+    request_is_queued = created_state == RequestState.QUEUED
+
+    if request_is_queued:
+        slot = RequestSlot(
+            request_id=request_id,
+            cost_class=spec.cost_class,
+            delay_s=NO_DELAY,
+        )
+
+        run.add_effect(slot)
+
+
+def _create_fresh_request(
+    run: _Run,
+    decision: IntakeDecision,
+    burst: tuple[ChatMessage, ...],
+    now: datetime,
+    ids: IdGen,
+) -> None:
+    """Create a request for a decision that asks a new question, if one can be created.
+
+    Args:
+        run: The step being decided.
+        decision: What intake concluded.
+        burst: The messages the decision was made about.
+        now: The time to stamp the event at.
+        ids: Where the event and request ids come from.
+    """
+    origin = burst[0]
+
+    can_create = _can_create_request(run.state, decision, origin)
+
+    if not can_create:
+        return
+
+    request_id = ids.new_request_id()
+
+    _create_request(run, decision, origin, request_id, None, now, ids)
+
+
+def _amend_live_request(
+    run: _Run,
+    target: Request,
+    decision: IntakeDecision,
+    burst: tuple[ChatMessage, ...],
+    now: datetime,
+    ids: IdGen,
+) -> None:
+    """Take an amendment to a request that has not been posted, in place or by starting again.
+
+    A request that has not started yet only needs its spec replaced. One that is running or
+    holding an answer has work that the new question invalidates, so the work is thrown away and
+    the request goes back in the queue. Steering a running worker instead arrives in part 6.3.
+
+    Args:
+        run: The step being decided.
+        target: The request being amended, as it stands before the amendment.
+        decision: What intake concluded, which carries the new question.
+        burst: The messages the amendment arrived in.
+        now: The time to stamp the event and freeze the market data at.
+        ids: Where the event id comes from.
+    """
+    new_spec = RequestSpec(
+        question=decision.standalone_question,
+        tickers=decision.tickers,
+        as_of=now,
+        cost_class=decision.cost_class,
+    )
+
+    mode = AMEND_IN_PLACE
+
+    work_must_be_thrown_away = target.state in RESTARTING_STATES
+
+    if work_must_be_thrown_away:
+        mode = AMEND_RESTART
+
+    state_before = target.state
+
+    amendment = RequestAmended(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        request_id=target.request_id,
+        new_revision=next_revision(target.revision),
+        new_spec=new_spec,
+        amend_message_id=burst[-1].message_id,
+        mode=mode,
+    )
+
+    run.add_event(amendment)
+
+    worker_ids = _sorted_worker_ids(target)
+
+    worker_count = len(worker_ids)
+
+    if worker_count > 0:
+        run.add_effect(CancelWorkers(request_id=target.request_id, worker_ids=worker_ids))
+
+    _requeue_slot(run, target.request_id, state_before, NO_DELAY)
+
+
+def _reject_amendment(
+    run: _Run,
+    target: Request,
+    decision: IntakeDecision,
+    burst: tuple[ChatMessage, ...],
+    now: datetime,
+    ids: IdGen,
+) -> None:
+    """Turn an amendment that arrived after the answer into a follow-up request.
+
+    The posted request cannot change, so the edit becomes a new question that says what it
+    replaces. **The link is ``replaces``, not ``depends_on``**: the part brief says the follow-up
+    depends on the original, and the fold refuses that, because a dependency that has already
+    finished is one whose unblocking event can never arrive and POSTED is finished. ``replaces`` is
+    the field the domain model carries for exactly this chain, and it records the same fact without
+    asking the request to wait for something that has already happened.
+
+    Nothing is appended unless the follow-up can really be created, so the rejection never names a
+    request that does not exist.
+
+    Args:
+        run: The step being decided.
+        target: The posted request the amendment was aimed at.
+        decision: What intake concluded, which carries the amended question.
+        burst: The messages the amendment arrived in.
+        now: The time to stamp both events at.
+        ids: Where the event and request ids come from.
+    """
+    origin = burst[0]
+
+    can_create = _can_create_request(run.state, decision, origin)
+
+    if not can_create:
+        return
+
+    follow_up_id = ids.new_request_id()
+
+    rejection = AmendRejected(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        request_id=target.request_id,
+        reason="already_posted",
+        follow_up_request_id=follow_up_id,
+    )
+
+    run.add_event(rejection)
+
+    _create_request(run, decision, origin, follow_up_id, target.request_id, now, ids)
+
+
+def _apply_amendment(
+    run: _Run,
+    decision: IntakeDecision,
+    burst: tuple[ChatMessage, ...],
+    now: datetime,
+    ids: IdGen,
+) -> None:
+    """Carry out an amendment, by where the request it names has got to.
+
+    A target this chat never created, one the decision named none for, and one that was cancelled
+    or failed are all the same answer: there is nothing left to amend, so the burst asks a new
+    question instead. That is the reading the part brief gives, and it loses nothing — the user's
+    words are still answered, under a request of their own.
+
+    Args:
+        run: The step being decided.
+        decision: What intake concluded.
+        burst: The messages the amendment arrived in.
+        now: The time to stamp the events at.
+        ids: Where the event and request ids come from.
+    """
+    target_id = decision.target_request_id
+
+    target: Request | None = None
+
+    if target_id is not None:
+        target = run.state.requests.get(target_id)
+
+    if target is None:
+        _create_fresh_request(run, decision, burst, now, ids)
+
+        return
+
+    target_is_posted = target.state == RequestState.POSTED
+
+    if target_is_posted:
+        _reject_amendment(run, target, decision, burst, now, ids)
+
+        return
+
+    target_has_finished = is_terminal(target.state)
+
+    if target_has_finished:
+        _create_fresh_request(run, decision, burst, now, ids)
+
+        return
+
+    _amend_live_request(run, target, decision, burst, now, ids)
+
+
+def _apply_cancellation(
+    run: _Run,
+    decision: IntakeDecision,
+    burst: tuple[ChatMessage, ...],
+    now: datetime,
+    ids: IdGen,
+) -> None:
+    """Cancel the request a decision named, if there is still one to cancel.
+
+    Args:
+        run: The step being decided.
+        decision: What intake concluded, which names the target.
+        burst: The messages the cancellation arrived in, whose last one asked for it.
+        now: The time to stamp the event at.
+        ids: Where the event id comes from.
+    """
+    target_id = decision.target_request_id
+
+    if target_id is None:
+        return
+
+    target = run.state.requests.get(target_id)
+
+    if target is None:
+        return
+
+    target_has_finished = is_terminal(target.state)
+
+    if target_has_finished:
+        return
+
+    worker_ids = _sorted_worker_ids(target)
+
+    cancellation = RequestCancelled(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        request_id=target_id,
+        cancel_message_id=burst[-1].message_id,
+    )
+
+    run.add_event(cancellation)
+
+    worker_count = len(worker_ids)
+
+    if worker_count > 0:
+        run.add_effect(CancelWorkers(request_id=target_id, worker_ids=worker_ids))
+
+
+def _ignore_chatter(run: _Run, burst: tuple[ChatMessage, ...], now: datetime, ids: IdGen) -> None:
+    """Record that the bot is deliberately staying quiet about every message in this burst.
+
+    Args:
+        run: The step being decided.
+        burst: The messages intake read as conversation rather than a question.
+        now: The time to stamp the events at.
+        ids: Where the event ids come from.
+    """
+    for one_message in burst:
+        ignored = ChatterIgnored(
+            event_id=ids.new_event_id(),
+            chat_id=run.state.chat_id,
+            at=now,
+            causation_id=run.caused_by(),
+            message_id=one_message.message_id,
+        )
+
+        run.add_event(ignored)
+
+
+def _apply_decision(
+    run: _Run,
+    decision: IntakeDecision,
+    burst: tuple[ChatMessage, ...],
+    now: datetime,
+    ids: IdGen,
+) -> None:
+    """Carry out whatever intake concluded about one burst.
+
+    ``answer`` is treated as a new question until part 5.4 gives clarifications their own route,
+    which is the part brief's instruction. It is the one kind that can arrive without a question,
+    and such a decision creates nothing.
+
+    Args:
+        run: The step being decided.
+        decision: What intake concluded.
+        burst: The messages it concluded that about.
+        now: The time to stamp the events at.
+        ids: Where the event and request ids come from.
+    """
+    kind = decision.kind
+
+    if kind == "chatter":
+        _ignore_chatter(run, burst, now, ids)
+
+        return
+
+    if kind == "cancel":
+        _apply_cancellation(run, decision, burst, now, ids)
+
+        return
+
+    if kind == "amend":
+        _apply_amendment(run, decision, burst, now, ids)
+
+        return
+
+    _create_fresh_request(run, decision, burst, now, ids)
+
+
+def _on_incoming(run: _Run, actor_input: Incoming, now: datetime, ids: IdGen) -> None:
+    """Stamp a delivered message with its place in this chat and open its sender's window.
+
+    The position comes from the state rather than from the gateway, which is the whole reason
+    ``InboundMessage`` and ``ChatMessage`` differ: only the actor that owns the chat knows what
+    arrival order means in it.
+
+    A message this chat already holds is dropped. The gateway may deliver one twice, and the fold
+    refuses the second as the duplicate it is, so the duplicate is answered here instead of
+    becoming an append that cannot be made.
+
+    Args:
+        run: The step being decided.
+        actor_input: The delivered message.
+        now: The time to stamp the event at.
+        ids: Where the event id comes from.
+    """
+    inbound = actor_input.message
+
+    message_is_known = inbound.message_id in run.state.messages
+
+    if message_is_known:
+        return
+
+    stamped = ChatMessage(
+        message_id=inbound.message_id,
+        chat_id=inbound.chat_id,
+        sender=inbound.sender,
+        text=inbound.text,
+        reply_to=inbound.reply_to,
+        received_at=inbound.received_at,
+        seq=run.state.next_seq,
+    )
+
+    received = MessageReceived(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        message=stamped,
+    )
+
+    run.add_event(received)
+
+    run.add_effect(Debounce(message=stamped))
+
+
+def _on_burst_closed(
+    run: _Run, actor_input: BurstClosed, now: datetime, config: ActorConfig, ids: IdGen
+) -> None:
+    """Collect a closed window into a burst and let the rules settle it, or send it to the model.
+
+    Args:
+        run: The step being decided.
+        actor_input: The closed window, naming its sender and its messages.
+        now: The time to stamp the events at.
+        config: The tunables, whose intake half the rules read.
+        ids: Where the event and request ids come from.
+    """
+    burst = _burst_messages(run.state, actor_input.message_ids)
+
+    message_count = len(burst)
+
+    if message_count == 0:
+        return
+
+    message_ids = _message_ids_of(burst)
+
+    collected = BurstCollected(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        user_id=actor_input.user_id,
+        message_ids=message_ids,
+    )
+
+    run.add_event(collected)
+
+    outcome = apply_rules(run.state, burst, config.intake)
+
+    if isinstance(outcome, NeedsModel):
+        run.add_effect(RunIntakeModel(message_ids=message_ids, target_hint=outcome.target_hint))
+
+        return
+
+    decided = IntakeDecided(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        message_ids=message_ids,
+        decision=outcome.decision,
+        source="rule",
+        model_call_id=None,
+    )
+
+    run.add_event(decided)
+
+    _apply_decision(run, outcome.decision, burst, now, ids)
+
+
+def _on_intake_resolved(run: _Run, actor_input: IntakeResolved, now: datetime, ids: IdGen) -> None:
+    """Record the classifier's decision about a burst and carry it out.
+
+    **The source follows the call id rather than the input's name.** ``IntakeDecided`` requires the
+    two to agree in both directions, so a resolution that carries no call id cannot be recorded as
+    the model's: intake reached it without asking, which is what ``rule`` means. The part brief
+    writes this branch as "source model" and leaves ``model_call_id`` nullable, and those two
+    cannot both hold.
+
+    Args:
+        run: The step being decided.
+        actor_input: The decision, the burst it is about and the call that produced it.
+        now: The time to stamp the events at.
+        ids: Where the event and request ids come from.
+    """
+    burst = _burst_messages(run.state, actor_input.message_ids)
+
+    message_count = len(burst)
+
+    if message_count == 0:
+        return
+
+    model_call_id = actor_input.model_call_id
+
+    source: IntakeSource = "rule"
+
+    a_model_was_asked = model_call_id is not None
+
+    if a_model_was_asked:
+        source = "model"
+
+    decided = IntakeDecided(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        message_ids=_message_ids_of(burst),
+        decision=actor_input.decision,
+        source=source,
+        model_call_id=model_call_id,
+    )
+
+    run.add_event(decided)
+
+    _apply_decision(run, actor_input.decision, burst, now, ids)
+
+
+def _on_slot_granted(run: _Run, actor_input: SlotGranted, now: datetime, ids: IdGen) -> None:
+    """Spend a granted slot, or let the actor release it because there is nothing to run.
+
+    The revision and the attempt both come from the state rather than from the grant. A worker may
+    only start the revision that is current, and the attempt has to be the one after the count this
+    chat has recorded, so a grant that was minted before an amendment landed still starts correctly.
+
+    A grant for a request that is merely queued starts an ordinary worker even when the scheduler
+    asked for a hedge: there is no run for a hedge to race, and wasting the slot would leave a
+    queued request waiting for a grant nobody will send again.
+
+    Args:
+        run: The step being decided.
+        actor_input: The grant, naming the request and the worker id to spend it under.
+        now: The time to stamp the event at.
+        ids: Where the event id comes from.
+    """
+    target = run.state.requests.get(actor_input.request_id)
+
+    if target is None:
+        return
+
+    request_can_start = target.state in STARTABLE_STATES
+
+    if not request_can_start:
+        return
+
+    request_is_running = target.state == RequestState.RUNNING
+
+    if request_is_running:
+        if not actor_input.hedge:
+            return
+
+        worker_is_already_live = actor_input.worker_id in target.active_workers
+
+        if worker_is_already_live:
+            return
+
+    attempts_so_far = run.state.attempts.get(actor_input.request_id, NO_ATTEMPTS)
+
+    attempt = attempts_so_far + 1
+
+    started = WorkerStarted(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        request_id=actor_input.request_id,
+        revision=target.revision,
+        attempt=attempt,
+        worker_id=actor_input.worker_id,
+        hedge=request_is_running,
+    )
+
+    run.add_event(started)
+
+    run.add_effect(
+        StartWorker(
+            request_id=actor_input.request_id,
+            worker_id=actor_input.worker_id,
+            revision=target.revision,
+            attempt=attempt,
+            spec=target.spec,
+        )
+    )
+
+
+def _on_worker_reported(run: _Run, actor_input: WorkerReported, now: datetime, ids: IdGen) -> None:
+    """Record a worker's tool calls and its answer, and fence the answer before anything posts.
+
+    The fence is read before the result is folded, because that is what ``classify_result`` is
+    documented to take: the chat as it stood when the worker reported. The result is appended
+    either way — the log says what the worker produced even when the chat has moved on — and a
+    discard is recorded beside it with the reason the fence gave.
+
+    Args:
+        run: The step being decided.
+        actor_input: The report, carrying the answer, the revision the worker saw and its tools.
+        now: The time to stamp the events at.
+        ids: Where the event ids come from.
+
+    Raises:
+        ValueError: If the report names a revision this chat has not reached, which is a caller
+            and log disagreement rather than a race, as ``classify_result`` documents.
+    """
+    target = run.state.requests.get(actor_input.request_id)
+
+    if target is None:
+        return
+
+    for one_call in actor_input.tool_calls:
+        called = ToolCalled(
+            event_id=ids.new_event_id(),
+            chat_id=run.state.chat_id,
+            at=now,
+            causation_id=run.caused_by(),
+            request_id=actor_input.request_id,
+            worker_id=actor_input.worker_id,
+            tool=one_call.tool,
+            args_hash=one_call.args_hash,
+            cache_hit=one_call.cache_hit,
+        )
+
+        run.add_event(called)
+
+    result = ResultReady(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        request_id=actor_input.request_id,
+        revision=actor_input.revision,
+        worker_id=actor_input.worker_id,
+        attempt=actor_input.attempt,
+        answer=actor_input.answer,
+        model_call_id=actor_input.model_call_id,
+    )
+
+    classification = classify_result(run.state, result)
+
+    state_before = target.state
+
+    run.add_event(result)
+
+    if isinstance(classification, Discard):
+        discarded = ResultDiscarded(
+            event_id=ids.new_event_id(),
+            chat_id=run.state.chat_id,
+            at=now,
+            causation_id=run.caused_by(),
+            request_id=actor_input.request_id,
+            revision=actor_input.revision,
+            reason=classification.reason,
+            worker_id=classification.worker_id,
+        )
+
+        run.add_event(discarded)
+
+    _requeue_slot(run, actor_input.request_id, state_before, NO_DELAY)
+
+
+def _on_worker_errored(
+    run: _Run, actor_input: WorkerErrored, now: datetime, config: ActorConfig, ids: IdGen
+) -> None:
+    """Record a worker giving up, and say in the event whether another attempt follows.
+
+    ``will_retry`` is two questions, and both have to be yes. The budget is the chat's own ledger
+    rather than the number the worker reports, because that ledger is what the next
+    ``WorkerStarted`` is checked against; and the reason has to be one a second attempt could
+    survive, since spending an attempt on a malformed request only delays the apology.
+
+    The slot is asked for only when the fold really did put the request back in the queue. A
+    failure from one of two hedged workers leaves the other running, so there is nothing to
+    schedule even though a retry is still allowed.
+
+    Args:
+        run: The step being decided.
+        actor_input: The failure, naming the reason and any wait the platform asked for.
+        now: The time to stamp the event at.
+        config: The tunables, which carry the retry budget.
+        ids: Where the event id comes from.
+    """
+    target = run.state.requests.get(actor_input.request_id)
+
+    if target is None:
+        return
+
+    attempts_so_far = run.state.attempts.get(actor_input.request_id, NO_ATTEMPTS)
+
+    budget_remains = attempts_so_far < config.max_attempts
+
+    reason_is_retryable = actor_input.reason in RETRYABLE_FAILURE_REASONS
+
+    will_retry = budget_remains and reason_is_retryable
+
+    state_before = target.state
+
+    failure = WorkerFailed(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        request_id=actor_input.request_id,
+        revision=actor_input.revision,
+        attempt=actor_input.attempt,
+        worker_id=actor_input.worker_id,
+        reason=actor_input.reason,
+        will_retry=will_retry,
+    )
+
+    run.add_event(failure)
+
+    if not will_retry:
+        return
+
+    delay_s = actor_input.retry_after
+
+    if delay_s is None:
+        delay_s = RETRY_BACKOFF_SECONDS
+
+    _requeue_slot(run, actor_input.request_id, state_before, delay_s)
+
+
+def _on_delivery_finished(
+    run: _Run, actor_input: DeliveryFinished, now: datetime, ids: IdGen
+) -> None:
+    """Close out a delivery: confirm what went, give up on what was refused, retry what may go.
+
+    The confirmations are already events, built by delivery against the intents they close, so they
+    are appended as they came rather than rebuilt. A permanent refusal takes its key out of the
+    queue so the posts behind it can move; a transient one sets a timer, because the posts are
+    still worth sending and nothing else will come back to say so.
+
+    **A transient refusal pauses this step's delivery, and its wait is never zero.** Both are the
+    same bug seen twice. The refused posts are still pending, so the tail would otherwise ask for a
+    delivery in this very step and retry at once, which is the opposite of the wait the platform
+    asked for and a tight loop against a service that is already refusing us. And a platform that
+    answers "retry in zero seconds" would set a timer at the current instant, which fires
+    immediately into a tick that changes nothing and sets the same timer again.
+
+    The floor is one resolution rather than a real backoff: spending longer is part 6.5's to
+    decide, and all that is owed here is a timer that really lies in the future.
+
+    Args:
+        run: The step being decided.
+        actor_input: The outcome delivery returned.
+        now: The time a retry's wait is measured from.
+        ids: Where a refusal's event id comes from.
+    """
+    outcome = actor_input.outcome
+
+    for one_confirmation in outcome.confirmations:
+        run.add_event(one_confirmation)
+
+    halt = outcome.halted_by
+
+    if halt is None:
+        return
+
+    if isinstance(halt, PermanentFailure):
+        refusal = PostFailed(
+            event_id=ids.new_event_id(),
+            chat_id=run.state.chat_id,
+            at=now,
+            causation_id=run.caused_by(),
+            post_key=halt.post_key,
+            reason=halt.reason,
+        )
+
+        run.add_event(refusal)
+
+        return
+
+    run.delivery_is_paused = True
+
+    requested_wait = timedelta(seconds=halt.seconds)
+
+    wait_is_usable = requested_wait >= WAKEUP_RESOLUTION
+
+    if not wait_is_usable:
+        requested_wait = WAKEUP_RESOLUTION
+
+    run.add_effect(WakeAt(when=now + requested_wait))
+
+
+def _unblock_what_is_ready(run: _Run, now: datetime, ids: IdGen) -> None:
+    """Queue every waiting request whose dependencies have all finished.
+
+    One pass is enough: unblocking a request does not finish it, so nothing here can make another
+    request unblockable that was not already.
+
+    Args:
+        run: The step being decided.
+        now: The time to stamp the events at.
+        ids: Where the event ids come from.
+    """
+    ready_ids = unblockable(run.state)
+
+    for one_request_id in ready_ids:
+        one_request = run.state.requests[one_request_id]
+
+        unblocked = RequestUnblocked(
+            event_id=ids.new_event_id(),
+            chat_id=run.state.chat_id,
+            at=now,
+            causation_id=run.caused_by(),
+            request_id=one_request_id,
+        )
+
+        run.add_event(unblocked)
+
+        run.add_effect(
+            RequestSlot(
+                request_id=one_request_id,
+                cost_class=one_request.spec.cost_class,
+                delay_s=NO_DELAY,
+            )
+        )
+
+
+def _write_down_the_posts(run: _Run, now: datetime, config: ActorConfig, ids: IdGen) -> None:
+    """Ask the release policy what should go out now and write every answer down before any send.
+
+    Args:
+        run: The step being decided.
+        now: The time the release decision is made at.
+        config: The tunables, whose outbox half is the release policy's.
+        ids: Where the event ids come from.
+    """
+    plans = plan(run.state, now, config.outbox)
+
+    intended = intend(plans, run.state, ids, now, run.caused_by(), config.outbox)
+
+    for one_event in intended:
+        run.add_event(one_event)
+
+
+def _deliver_if_anything_waits(run: _Run, delivery_in_flight: bool) -> None:
+    """Ask for a delivery when posts are waiting, nothing is running and nothing asked us to wait.
+
+    Spec section 9 puts one post in flight per chat, and delivery takes no lock of its own, so the
+    "already running" half is the actor's to answer. It is a parameter rather than a field of the
+    chat because it is a fact about this process: a crash with it recorded in the log would leave a
+    chat that never posts again.
+
+    The third condition is the step's own: a transient refusal in this step already set the timer
+    that will restart delivery, and asking for one now would ignore the wait entirely.
+
+    Args:
+        run: The step being decided.
+        delivery_in_flight: Whether a delivery for this chat is running right now.
+    """
+    pending_count = len(run.state.pending_posts)
+
+    nothing_waits = pending_count == 0
+
+    if nothing_waits:
+        return
+
+    if delivery_in_flight:
+        return
+
+    if run.delivery_is_paused:
+        return
+
+    run.add_effect(Deliver())
+
+
+def _set_the_timer(run: _Run, now: datetime, config: ActorConfig) -> None:
+    """Set a timer for the earliest deadline no event will announce, if there is one.
+
+    Args:
+        run: The step being decided.
+        now: The time the deadlines are measured against.
+        config: The tunables, which carry both waits.
+    """
+    when = next_wakeup(run.state, now, config.outbox)
+
+    if when is None:
+        return
+
+    run.add_effect(WakeAt(when=when))
+
+
+def _run_the_tail(
+    run: _Run, now: datetime, config: ActorConfig, ids: IdGen, delivery_in_flight: bool
+) -> None:
+    """Do the four things that follow every input, in the one order they are allowed in.
+
+    The order is the rule. Unblocking first means a dependency that finished in this very step
+    frees its dependents before the release policy is asked what to post, so nothing is held
+    against a state one event out of date. Planning before delivering means the posts this step
+    decided are in ``pending_posts`` when delivery is asked for. Setting the timer last means it is
+    measured against everything this step did, so a deadline this step satisfied is not woken for.
+
+    Args:
+        run: The step being decided.
+        now: The time every decision in the tail is made at.
+        config: The tunables.
+        ids: Where the event ids come from.
+        delivery_in_flight: Whether a delivery for this chat is running right now.
+    """
+    _unblock_what_is_ready(run, now, ids)
+
+    _write_down_the_posts(run, now, config, ids)
+
+    _deliver_if_anything_waits(run, delivery_in_flight)
+
+    _set_the_timer(run, now, config)
+
+
+def decide(
+    state: ChatState,
+    actor_input: ActorInput,
+    now: datetime,
+    config: ActorConfig,
+    ids: IdGen,
+    delivery_in_flight: bool,
+) -> Step:
+    """Work out everything one input comes to, as events to append and effects to run after.
+
+    Pure given ``ids``: the same state, input, time and config decide the same step, and the only
+    thing that varies is which fresh ids the generator hands out. Every event returned applies to
+    the given state in the order returned, because each one is folded onto a running copy as it is
+    decided and an event that would not apply raises here instead.
+
+    ``Tick`` is handled by having no branch of its own. It contributes nothing but the tail, which
+    every other input runs as well, and that is exactly what a timer has to say: nothing has
+    happened, so look again at what the passage of time alone has made possible.
+
+    Args:
+        state: The chat as it stands, which this function only reads.
+        actor_input: The one thing that arrived.
+        now: The time to decide at, taken from the injected clock by the caller.
+        config: The tunables for intake, the outbox and the retry budget.
+        ids: Where every event and request id comes from.
+        delivery_in_flight: Whether a delivery for this chat is running right now.
+
+    Returns:
+        The events to append, in order, and the effects to run once they are appended.
+
+    Raises:
+        StateError: If an event this decided contradicts the log, which is a bug here.
+        IllegalTransition: If an event this decided is not allowed in its request's state.
+        ValueError: If the input and the log disagree about something only a bug could produce,
+            such as a result naming a revision the chat has not reached.
+    """
+    run = _Run(state)
+
+    if isinstance(actor_input, Incoming):
+        _on_incoming(run, actor_input, now, ids)
+
+    elif isinstance(actor_input, BurstClosed):
+        _on_burst_closed(run, actor_input, now, config, ids)
+
+    elif isinstance(actor_input, IntakeResolved):
+        _on_intake_resolved(run, actor_input, now, ids)
+
+    elif isinstance(actor_input, SlotGranted):
+        _on_slot_granted(run, actor_input, now, ids)
+
+    elif isinstance(actor_input, WorkerReported):
+        _on_worker_reported(run, actor_input, now, ids)
+
+    elif isinstance(actor_input, WorkerErrored):
+        _on_worker_errored(run, actor_input, now, config, ids)
+
+    elif isinstance(actor_input, DeliveryFinished):
+        _on_delivery_finished(run, actor_input, now, ids)
+
+    _run_the_tail(run, now, config, ids, delivery_in_flight)
+
+    step = Step(events=tuple(run.events), effects=tuple(run.effects))
+
+    return step

@@ -1,0 +1,152 @@
+"""The eight things that can arrive in a chat actor's inbox, as one closed union.
+
+Each input names where its work came from rather than what should happen next: the gateway reports
+a message, the debounce timer reports a closed window, intake reports a decision, the scheduler
+reports a slot, a worker reports an answer or a failure, the timer ticks and a delivery finishes.
+What to do about any of them is ``decide``'s judgment, not the input's.
+
+They are frozen dataclasses rather than Pydantic models because they never leave the process: one
+is built by the actor's own caller and read by ``decide`` in the same call, so there is nothing to
+serialise and nothing to validate across a boundary that does not exist.
+"""
+
+from dataclasses import dataclass
+
+from chatagent.domain.decisions import IntakeDecision
+from chatagent.domain.events import FailureReason
+from chatagent.domain.ids import MessageId, ModelCallId, RequestId, Revision, UserId, WorkerId
+from chatagent.domain.messages import InboundMessage
+from chatagent.outbox.outbox import DeliveryOutcome
+from chatagent.workers.tools import ToolCallRecord
+
+__all__ = [
+    "ActorInput",
+    "BurstClosed",
+    "DeliveryFinished",
+    "Incoming",
+    "IntakeResolved",
+    "SlotGranted",
+    "Tick",
+    "WorkerErrored",
+    "WorkerReported",
+]
+
+
+@dataclass(frozen=True)
+class Incoming:
+    """The gateway delivered a message, which this chat has not yet given a position."""
+
+    message: InboundMessage
+
+
+@dataclass(frozen=True)
+class BurstClosed:
+    """The debounce window closed, so one sender's run of messages is ready for intake."""
+
+    user_id: UserId
+
+    message_ids: tuple[MessageId, ...]
+
+
+@dataclass(frozen=True)
+class IntakeResolved:
+    """The classifier came back about one burst, so the model's decision can be carried out."""
+
+    message_ids: tuple[MessageId, ...]
+
+    decision: IntakeDecision
+
+    model_call_id: ModelCallId | None
+
+
+@dataclass(frozen=True)
+class SlotGranted:
+    """The scheduler freed a slot for one request, and minted the worker id to spend it under.
+
+    ``hedge`` is what the scheduler asked for rather than what will happen: a grant that finds its
+    request merely queued starts an ordinary worker, because there is no run for a hedge to race.
+    """
+
+    request_id: RequestId
+
+    worker_id: WorkerId
+
+    hedge: bool
+
+
+@dataclass(frozen=True)
+class WorkerReported:
+    """A worker finished and is handing back its answer, the revision it saw and its tool calls.
+
+    ``revision`` is the revision the worker last saw, which is the fence the outbox checks: a
+    worker that was amended under reports the old number and its answer is discarded.
+    """
+
+    request_id: RequestId
+
+    revision: Revision
+
+    worker_id: WorkerId
+
+    attempt: int
+
+    answer: str
+
+    model_call_id: ModelCallId | None
+
+    tool_calls: tuple[ToolCallRecord, ...]
+
+
+@dataclass(frozen=True)
+class WorkerErrored:
+    """A worker gave up, naming what went wrong and how long the platform asked us to wait.
+
+    Whether another attempt follows is not the worker's call: it depends on the retry budget the
+    chat's own log has recorded, so ``decide`` works it out rather than reading it from here.
+    """
+
+    request_id: RequestId
+
+    revision: Revision
+
+    worker_id: WorkerId
+
+    attempt: int
+
+    reason: FailureReason
+
+    retry_after: float | None
+
+
+@dataclass(frozen=True)
+class Tick:
+    """A timer the actor set has come due, so every deadline is worth looking at again.
+
+    It carries nothing. A tick is not news about one request; it is the actor asking what the
+    passage of time alone has made possible, which is the tail every other input also runs.
+    """
+
+
+@dataclass(frozen=True)
+class DeliveryFinished:
+    """A delivery came back, carrying what it confirmed and why it stopped early."""
+
+    outcome: DeliveryOutcome
+
+
+type ActorInput = (
+    Incoming
+    | BurstClosed
+    | IntakeResolved
+    | SlotGranted
+    | WorkerReported
+    | WorkerErrored
+    | Tick
+    | DeliveryFinished
+)
+"""One thing that arrived in the actor's inbox, in the eight shapes it can take.
+
+The union carries no discriminator field, like the other in-process unions in this system: it is
+built by the actor and narrowed by ``decide`` with ``isinstance`` in the same call, so a tag would
+be a second place each input's kind is written down.
+"""
