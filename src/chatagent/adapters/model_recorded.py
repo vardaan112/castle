@@ -332,7 +332,8 @@ def _require_every_request_field_is_compared() -> None:
 
     The diff claims to name the *first* differing field, and the only thing that makes the claim
     true is that ``_comparison_entries`` produces an entry for every field the hash is computed
-    from. This checks that against the entries the function **actually returns**, both ways round.
+    from. This checks that against the entries the function **actually returns**, in that one
+    direction: a produced entry that no field declares passes the guard.
 
     The earlier version of this guard checked a separate tuple that merely listed the field order,
     which is a second spelling of the same thing: dropping the ``temperature``, ``tool_choice`` and

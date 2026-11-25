@@ -1,20 +1,16 @@
 # CLAUDE.md — conventions for Claude Code
 
-Castle is a Python 3.12 asyncio group-chat agent: a bot in a group chat answers many overlapping
-questions at once, keeps the answers clear and ordered, and handles edits and cancels mid-run. Models
-make judgments; code makes every decision that must be right. One `ChatActor` per chat is the only
-writer, every change is an appended event, current state is a fold over events, and everything
-nondeterministic (clock, ids, randomness, model calls, market data, gateway) is an injected port with
-a fake.
+Castle is a Python 3.12 asyncio group-chat agent: a bot answers many overlapping questions at once,
+keeps them ordered, and handles edits and cancels mid-run. Models judge; code decides whatever must be
+right. One `ChatActor` per chat is the only writer, every change is an appended event, state is a fold
+over events, and everything nondeterministic is an injected port with a fake.
 
-**`SPEC.md` is the source of truth.** Read it before acting on any part prompt. Never edit `SPEC.md`
-unless explicitly told to. If the spec and this file disagree, the spec wins and this file is wrong.
+**`SPEC.md` is the source of truth.** Read it before any part. Never edit it unless told to; if it
+and this file disagree, the spec wins.
 
-**One session per checkout.** Two sessions shared this tree once, each read the other's writes as a
-misbehaving subagent, and test files were overwritten five times. A second session copies the tree.
+**One session per checkout.** A second session copies the tree.
 
-**This file's own size cap is 200 lines.** Shorten the prose to stay under it, never a rule: a rule
-that no longer fits goes in full and something else gets tightened.
+**This file's own cap is 200 lines.** Shorten prose to stay under it, never a rule.
 
 ## Commands
 
@@ -30,13 +26,12 @@ that no longer fits goes in full and something else gets tightened.
 | **`make check`** | lint + type + imports + test + coverage: the gate for every part |
 | `make deep` | the whole suite under the deep Hypothesis profile |
 
-Hypothesis profiles, chosen by `HYPOTHESIS_PROFILE`: `default` (derandomized, 200 examples) keeps
-`make check` reproducible; `deep` (randomized, 2000) is `make deep`. An unregistered name fails
-loudly at conftest import. Neither profile sets a `deadline`, and `too_slow` is suppressed: both
-judge one example in wall-clock time, so both fail on a loaded machine. A hang is caught instead
-by `pytest-timeout`, 120 s at the gate and 900 s for `deep`. A property generating a whole chat
-history takes `@slow_property`: 40 under `default`, 2000 under `deep`. Never
-`@settings(max_examples=N)` on a test — it **overrides** the profile, capping `make deep`.
+Hypothesis profiles, chosen by `HYPOTHESIS_PROFILE`: `default` (derandomized, 200) keeps `make
+check` reproducible; `deep` (randomized, 2000) is `make deep`, and an unregistered name fails at
+conftest import. Neither sets a `deadline` and `too_slow` is suppressed: both judge one example in
+wall-clock time, so both fail on a loaded machine. A hang is caught by `pytest-timeout`, 120 s at
+the gate and 900 s for `deep`. A whole-chat-history property takes `@slow_property`: 40 under
+`default`, 2000 under `deep`. Never `@settings(max_examples=N)` — it **overrides** the profile.
 
 ## The loop for every part
 
@@ -55,11 +50,10 @@ history takes `@slow_property`: 40 under `default`, 2000 under `deep`. Never
    supersedes. Which file is not a style choice: `DECISIONS.md` (`date | part | decision | reason |
    status`) takes **spec deviations and design rulings**, plus a question nobody can answer yet,
    marked `NEEDS-REVIEW`; `KNOWN_LIMITS.md` (`area | limit | why accepted | what would fix it`)
-   takes **declined sweep findings and known limits**. Its fourth column is the point of the split:
-   a limit with no exit written down becomes a defect, found by whoever trips over it.
+   takes **declined sweep findings and known limits**.
 7. **Report.** Print the report in the exact format below, and write it to `.reports/part-X.Y.md`.
    **`.reports/` is gitignored and never committed**: working notes, not a repo artifact; an
-   explicit `sl add` beats the ignore, which is how three once got tracked.
+   explicit `sl add` beats the ignore.
 8. **Verify.** The report is checked, then the part is committed.
 
 ## Report format
@@ -79,9 +73,7 @@ history takes `@slow_property`: 40 under `default`, 2000 under `deep`. Never
 Coverage bar, enforced by `make coverage` rather than by reading the report: **100% line and
 branch on `domain/`** and on **`ports/`**, **100% on the adapters a part names** (each part adds its
 own files to that run's `--include`), **90% overall**. A `--fail-under=100` must really be 100, so a
-single partial branch fails the gate. A bar a report merely asserts is a bar that silently slips, so
-a part that promises 100% on a file puts that file in the gate. `outbox` has its own
-package-level line in the gate as of part 3.2, beside `domain/` and `ports/`. Adapters that hit the
+single partial branch fails the gate. A part that promises 100% on a file puts that file in the gate. `outbox` has its own gate line. Adapters that hit the
 network are excluded and tested by contract tests with fakes.
 
 This repo is **Sapling**, not git: there is no `.git`. The report format above is reproduced from
@@ -90,8 +82,6 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 
 ## Design conventions
 
-- `domain/` is pure: no I/O, no asyncio, no clock or random calls. Never call `datetime.now()`,
-  `uuid4()`, `random` or `asyncio.sleep` outside `adapters/`.
 - Every state change is a new event type in `events.py`, a state machine row, and a test.
 - `ChatState.version` and the store's versions count **events applied**: an empty chat is 0.
 - Only `ChatActor` appends events or posts; workers and intake return values.
@@ -118,6 +108,17 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
   one. Copy `event_store_contract.py`: module-level tests behind a factory fixture. Use the clock
   suite's class-per-adapter shape only when adapters differ by a *method* the suite calls, and a
   harness only when the port lacks an operation the suite needs.
+
+## Prose discipline
+
+- **A docstring says what and why in about six lines.** No history, no "an earlier version said",
+  no measurements. A docstring that has to argue for itself is a `DECISIONS.md` row.
+- **A ledger cell is at most three sentences.** Anything longer belongs in the part's report.
+- **Measurements live in `.reports/`**, never in a docstring or a ledger cell: a figure in prose
+  goes stale silently and nothing re-runs it.
+- **A behaviour change fixes every docstring and every ledger row naming the symbol it changed, in
+  the same commit.** This is the house's top recurring defect. `test_conventions.py` holds a live
+  row's quoted literals *and* its backticked identifiers to the tree; the rest is a reader's job.
 
 ## Naming
 
@@ -185,8 +186,7 @@ or names its own paths.
 ## Sweep scope
 
 - **Fix what an honest mistake would cause.** Deliberate evasion is a known limit, not a defence:
-  `getattr` with a computed attribute, `eval`, `exec` and `sys.modules` all slip past an `ast`
-  scanner; write the limit down rather than chase it.
+  write the limit down rather than chase it.
 - **Keep tests proportional:** ~3 cases per rule, unless it has real branches.
 
 ## Commits

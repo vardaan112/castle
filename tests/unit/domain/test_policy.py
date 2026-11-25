@@ -1383,8 +1383,9 @@ def test_a_short_answer_is_one_chunk_and_carries_no_marker() -> None:
 def test_the_chunk_marker_is_counted_inside_the_limit() -> None:
     """The suffix must not push a chunk over the limit, which a split-then-label does.
 
-    Eighteen characters at a limit of ten is the exact boundary: counting the suffix gives five
-    bodies of four, four and six, so four chunks land on exactly ten characters. Splitting first
+    Eighteen characters at a limit of ten is the exact boundary: counting the six-character
+    suffix gives five bodies of four, four, four, four and two, so four chunks land on exactly
+    ten characters. Splitting first
     and labelling afterwards gives two bodies of ten and eight and a first chunk of sixteen, so
     the two implementations disagree on both the chunk count and the longest chunk.
     """

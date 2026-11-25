@@ -168,7 +168,10 @@ class SqliteEventStore:
         connection: aiosqlite.Connection,
         read_connection: aiosqlite.Connection,
     ) -> None:
-        """Wrap two connections whose pragmas are set and whose schema is already checked.
+        """Wrap two connections whose schema is already checked, the writer's pragmas with it.
+
+        ``_prepare_file`` runs on the write connection only, so the read connection carries
+        SQLite's defaults. Harmless, because a read connection never fsyncs.
 
         ``open`` is the way in: it is what sets WAL mode, creates the tables and refuses a file
         this adapter cannot read. Building a store around connections that have had none of that
@@ -330,7 +333,9 @@ class SqliteEventStore:
             chat_id: The chat to measure.
 
         Returns:
-            The count of events the chat holds, which is 0 for a chat the store has never held.
+            The highest version the chat holds, read as ``MAX(version)``, which is 0 for a chat
+            the store has never held and is the count of events for any history this adapter
+            wrote.
         """
         current_version = await self._current_version(chat_id)
 

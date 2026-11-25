@@ -90,6 +90,11 @@ class MemoryEventStore:
     async def read(self, chat_id: ChatId, after: int = 0) -> list[StoredEvent]:
         """Read one chat's events in version order.
 
+        This store can never raise ``CorruptEventError``: it hands back the very ``StoredEvent``
+        objects ``append`` validated, so there is no serialised form between the two calls to be
+        corrupted. The shared contract suite therefore does not test a corrupt read, which would
+        be vacuous here; ``SqliteEventStore`` is held to it by a test of its own.
+
         Args:
             chat_id: The chat to read. A chat the store has never held reads as empty.
             after: Return only versions strictly greater than this. The default of 0 returns the

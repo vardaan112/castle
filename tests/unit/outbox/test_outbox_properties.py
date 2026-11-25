@@ -274,9 +274,10 @@ def draw_postless_spine_history(draw: st.DrawFn) -> ChatHistory:
     decision, a deliberate silence, then four requests of which the third waits on the first. The
     first request fails outright, which is what an apology is owed for. The third is unblocked once
     it has, runs, and goes READY holding an answer whose one dependency is terminal but was never
-    posted. The second simply goes READY. The fourth is cancelled while running, which is the only
-    way a cancel survives this harness: a request that reaches READY is posted by the outbox in that
-    same step, and a cancel arriving afterwards is a move POSTED does not allow and is dropped. A
+    posted. The second simply goes READY. The fourth is cancelled while running. A cancel from
+    WAITING or QUEUED survives this harness too; the shape that does not survive is a cancel
+    aimed at a request that reached READY, because the outbox posts it in that same step and a
+    cancel arriving afterwards is a move POSTED does not allow. A
     tail of ordinary postless steps follows, so the spine is a floor rather than a script.
 
     Args:

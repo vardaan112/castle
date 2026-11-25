@@ -89,8 +89,10 @@ class IdGen(Protocol):
     def new_worker_id(self) -> WorkerId:
         """Return a fresh worker id, prefixed ``wrk_``.
 
-        A worker id is never reused, including across a restart: the identity fence described in
-        this module's docstring is unsound the moment one is.
+        A reused worker id makes the identity fence described in this module's docstring
+        unsound, which is why this kind's promise is stated as strictly as the other three. The
+        restart caveat in that docstring applies here too: a fake generator rebuilt on the same
+        seed mints the same worker ids again.
 
         Returns:
             An id **this generator** has not returned before, which sorts as a string after

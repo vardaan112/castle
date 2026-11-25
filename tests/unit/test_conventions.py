@@ -2100,3 +2100,239 @@ def test_every_literal_an_active_decision_quotes_is_in_the_tree() -> None:
     )
 
     assert missing == [], failure_message
+
+
+LEDGER_IDENTIFIER_SHAPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+
+LEDGER_NAMES_NOT_IN_THE_TREE: dict[str, str] = {
+    "snake_case": "a PEP 8 naming style, not a symbol",
+    "UPPER_SNAKE": "a PEP 8 naming style, not a symbol",
+    "CapWords": "a PEP 8 naming style, not a symbol",
+    "Error": "the suffix ruff's N818 asks for, not a class this repo defines",
+    "collect_ignore": "pytest's own hook, named as one way a guardrail suite could be emptied",
+    "PytestDeprecationWarning": "pytest's class, named by the row that configured the warning away",
+    "Union[...]": "typing's spelling, recorded as the one this repo rejected",
+    "types.UnionType": "a standard library type the row reasons about",
+    "union_tag_not_found": "a pydantic error code, not a name this project defines",
+    "union_tag_invalid": "a pydantic error code, not a name this project defines",
+    'ZoneInfo("Europe/London")': "a standard library zone used in a past round-trip probe",
+    "TzInfo(0)": "pydantic's repr for a zero offset, quoted from that probe's output",
+    "F_FULLFSYNC": "a macOS fsync flag, named to bound a durability claim",
+    "object.__setattr__": "a standard library escape hatch the row names as a hazard",
+    "operator.attrgetter": "a standard library indirection the ast scanner cannot see",
+    "asyncio.Lock.acquire": "a standard library method whose fast path the row reasons about",
+    "_get_loop()": "an asyncio internal the row names to explain why a limit is false",
+    "current_task() is None": "an asyncio call inside a condition the row quotes",
+    "gc.collect()": "a standard library call used in one of the row's measurements",
+    "sqlite3.DatabaseError": "a standard library exception this adapter lets through untyped",
+    "__del__": "a dunder the fix column proposes and the build deliberately does not write",
+    "split_to_budget": "the public name row 49's fix column proposes for a module not written yet",
+}
+
+
+def strip_call_and_subscript(span: str) -> str:
+    """Return a backticked span with any call parentheses or subscript removed.
+
+    Args:
+        span: The text between one pair of backticks in a ledger row.
+
+    Returns:
+        The leading dotted name, so ``st.text()`` and ``Union[...]`` reduce to a bare name.
+    """
+    stripped = span.strip()
+
+    paren_at = stripped.find("(")
+
+    if paren_at >= 0:
+        stripped = stripped[:paren_at]
+
+    bracket_at = stripped.find("[")
+
+    if bracket_at >= 0:
+        stripped = stripped[:bracket_at]
+
+    return stripped
+
+
+def ledger_span_is_an_identifier(span: str) -> bool:
+    """Report whether a backticked ledger span names a symbol rather than prose.
+
+    A dotted name always counts. A bare name counts when it carries an underscore or is written
+    in CapWords, which leaves out single lowercase words, SQL keywords, shell fragments, file
+    names, part numbers and anything holding a space.
+
+    Args:
+        span: The text between one pair of backticks in a ledger row.
+
+    Returns:
+        True when the span should be held to the tree.
+    """
+    stripped = strip_call_and_subscript(span)
+
+    if not LEDGER_IDENTIFIER_SHAPE.match(stripped):
+        return False
+
+    parts = stripped.split(".")
+
+    if len(parts) > 1:
+        return True
+
+    bare_name = parts[0]
+
+    if "_" in bare_name:
+        return True
+
+    if not bare_name[0].isupper():
+        return False
+
+    has_a_lowercase_letter = False
+
+    for one_character in bare_name[1:]:
+        if one_character.islower():
+            has_a_lowercase_letter = True
+
+    return has_a_lowercase_letter
+
+
+def read_live_ledger_identifiers() -> list[tuple[str, int, str, str]]:
+    """Return every backticked symbol a live ledger row names, with where it was found.
+
+    ``DECISIONS.md`` rows carry a status and only ``Active`` ones are read, because a Superseded
+    row exists to record what used to be true. Every ``KNOWN_LIMITS.md`` table row is read: that
+    file has no status column, so each of its rows is a limit the build currently accepts.
+
+    Returns:
+        One ``(file name, line number, span, final name)`` tuple per symbol named.
+    """
+    this_file = pathlib.Path(__file__).resolve()
+
+    repo_root = this_file.parents[2]
+
+    rows: list[tuple[str, int]] = []
+
+    row_texts: list[str] = []
+
+    decisions_text = (repo_root / "DECISIONS.md").read_text(encoding="utf-8")
+
+    decisions_line_number = 0
+
+    for one_line in decisions_text.splitlines():
+        decisions_line_number = decisions_line_number + 1
+
+        if not one_line.startswith("|"):
+            continue
+
+        if not one_line.rstrip().endswith("| Active |"):
+            continue
+
+        rows.append(("DECISIONS.md", decisions_line_number))
+
+        row_texts.append(one_line)
+
+    limits_text = (repo_root / "KNOWN_LIMITS.md").read_text(encoding="utf-8")
+
+    limits_line_number = 0
+
+    for one_line in limits_text.splitlines():
+        limits_line_number = limits_line_number + 1
+
+        if not one_line.startswith("|"):
+            continue
+
+        if one_line.startswith("| ---") or one_line.startswith("| area "):
+            continue
+
+        rows.append(("KNOWN_LIMITS.md", limits_line_number))
+
+        row_texts.append(one_line)
+
+    found: list[tuple[str, int, str, str]] = []
+
+    row_index = 0
+
+    for one_row in rows:
+        one_row_text = row_texts[row_index]
+
+        row_index = row_index + 1
+
+        for one_match in re.finditer(r"`([^`]+)`", one_row_text):
+            one_span = one_match.group(1)
+
+            if not ledger_span_is_an_identifier(one_span):
+                continue
+
+            dotted_name = strip_call_and_subscript(one_span)
+
+            name_parts = dotted_name.split(".")
+
+            final_name = name_parts[-1]
+
+            found.append((one_row[0], one_row[1], one_span, final_name))
+
+    return found
+
+
+def test_every_identifier_a_live_ledger_row_names_exists_in_the_tree() -> None:
+    """Hold the ledgers' backticked symbols to the symbols that exist under `src/` or `tests/`.
+
+    This is the sibling of the quoted-literal guard above and catches the other half of the same
+    defect: a rename or a deletion lands in the code and a ledger row goes on naming the old
+    symbol, so a later part reads a decision about something that is not there. The Stage B exit
+    audit surfaced its first two findings exactly this way.
+
+    Only live rows are read — `Active` in `DECISIONS.md`, every table row in `KNOWN_LIMITS.md`,
+    which has no status column. A span is held to the tree only when it is shaped like a symbol,
+    so prose, file names, part numbers and SQL keywords are left alone, and the names a row may
+    legitimately mention that this repo does not define are exempted one by one with a reason.
+    """
+    named_identifiers = read_live_ledger_identifiers()
+
+    assert len(named_identifiers) > 0, "no live ledger row names a symbol; has the format changed?"
+
+    this_file = pathlib.Path(__file__).resolve()
+
+    repo_root = this_file.parents[2]
+
+    searched_text = ""
+
+    for one_root_name in ["src", "tests"]:
+        for one_path in (repo_root / one_root_name).rglob("*.py"):
+            searched_text = searched_text + one_path.read_text(encoding="utf-8")
+
+    missing: list[str] = []
+
+    exemptions_used: set[str] = set()
+
+    for one_file, one_line_number, one_span, one_final_name in named_identifiers:
+        if one_span in LEDGER_NAMES_NOT_IN_THE_TREE:
+            exemptions_used.add(one_span)
+
+            continue
+
+        word_pattern = r"\b" + re.escape(one_final_name) + r"\b"
+
+        if re.search(word_pattern, searched_text):
+            continue
+
+        missing.append(f"{one_file}:{one_line_number} names `{one_span}`")
+
+    missing_message = (
+        f"these live ledger rows name a symbol that exists nowhere under src/ or tests/, so "
+        f"either the code was renamed or deleted under the row, or the row should be Superseded "
+        f"and replaced: {missing}"
+    )
+
+    assert missing == [], missing_message
+
+    unused_exemptions: list[str] = []
+
+    for one_exemption in LEDGER_NAMES_NOT_IN_THE_TREE:
+        if one_exemption not in exemptions_used:
+            unused_exemptions.append(one_exemption)
+
+    unused_message = (
+        f"these allow-list entries are no longer named by any live ledger row, so the exemption "
+        f"outlived its reason and should be deleted: {unused_exemptions}"
+    )
+
+    assert unused_exemptions == [], unused_message

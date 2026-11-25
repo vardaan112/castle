@@ -24,9 +24,10 @@ hand out the same event id and the fold will count a version that was never appe
 **Known limits, recorded rather than defended.** The counter is numbered from zero and padded to
 eight digits, so the 100,000,001st id of one kind would widen the field and break the text
 ordering, and a seed outside 0 to 9,999 widens or signs the seed field. Both need a branch that no
-test in this system could reach, and an unreachable branch is worse than this sentence. Every id
-still passes its ``make_*`` constructor in either case, because both stay far inside
-``MAX_ID_LENGTH`` and neither can be blank.
+test in this system could reach, and an unreachable branch is worse than this sentence. A
+widened counter still passes its ``make_*`` constructor, because it stays far inside
+``MAX_ID_LENGTH`` and cannot be blank; a seed wide enough to push an id past that limit does not,
+and ``__init__`` refuses such a seed rather than handing the id out.
 """
 
 from chatagent.domain.ids import (

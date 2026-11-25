@@ -1,9 +1,9 @@
 """The in-memory chat platform: scripted messages in, an ordered transcript out.
 
 This is the gateway every unit test, scenario and simulation runs against, and the reference the
-web gateway of part 10.1 is read against through the shared contract suite. It holds one process's
-worth of chat: nothing is durable, nothing reaches a network, and the only time it knows is the
-time the injected ``Clock`` reports.
+web gateway of part 10.1 will be read against once it joins the shared contract suite, whose
+factories hold this gateway alone today. It holds one process's worth of chat: nothing is durable,
+nothing reaches a network, and the only time it knows is the time the injected ``Clock`` reports.
 
 **One id counter, shared.** A platform hands out message ids in the order it accepted messages,
 and it does not keep one sequence for the humans and another for the bot. So one counter serves

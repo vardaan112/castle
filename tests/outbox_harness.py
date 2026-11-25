@@ -11,9 +11,10 @@ the whole reason the history may not contain one of its own.
 replaces one field and nothing else.
 
 * ``OutboxPolicy`` holds the four functions as data: the release policy, the result fence, the
-  intention builder and the delivery effect. ``default_policy()`` is the only place in the test
-  suite that says where they live, so a part with its own release rules passes its own policy and a
-  planted bug can be a wrapper rather than an edit.
+  intention builder and the delivery effect. ``default_policy()`` is the only place the *driver*
+  says where they live — the scripted unit tests import the real functions directly — so a part
+  with its own release rules passes its own policy and a planted bug can be a wrapper rather
+  than an edit.
 * ``Harness.gateway`` is the platform. It implements ``ChatGateway``, so a part may pass any other
   implementation.
 * ``Harness.clock`` and ``Harness.ids`` are the ``FakeClock`` and the seeded ``IdGen``, so one seed
@@ -177,8 +178,9 @@ class OutboxPolicy:
 def default_policy() -> OutboxPolicy:
     """Return the policy made of the four real functions parts 3.1 and 3.2 wrote.
 
-    This is the one place in the suite that names where those functions live, so a part that wants
-    its own release rule replaces the field rather than every call site.
+    This is the one place the *driver* names where those functions live, so a part that wants its
+    own release rule replaces the field rather than every call site. The scripted unit tests import
+    them directly and are unaffected by a swap here.
 
     Returns:
         The policy the properties run against.

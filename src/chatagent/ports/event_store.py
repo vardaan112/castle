@@ -16,9 +16,11 @@ The second is ``event_id`` uniqueness. The fold deliberately does **not** de-dup
 first place. A retry that appends the same event twice is rejected here, which is what lets the
 projection trust that one row is one event.
 
-``StoredEvent`` is a Pydantic model rather than a frozen dataclass. Every other value in the
-package is one, the house convention of ``frozen=True`` plus ``extra="forbid"`` is checked for
-every model in the package by ``tests/unit/test_conventions.py``, and the convention buys the two
+``StoredEvent`` is a Pydantic model rather than a frozen dataclass. Nearly every value the
+system passes around is one — the five frozen dataclasses in ``policy.py`` and ``outbox.py`` are
+the exception, and the model check does not walk them — the house convention of ``frozen=True``
+plus ``extra="forbid"`` is checked for every model in the package by
+``tests/unit/test_conventions.py``, and the convention buys the two
 constraints this record needs for free: ``chat_id`` runs through the same validator every event's
 ``chat_id`` runs through, and ``version >= 1`` is enforced by the field rather than assumed by the
 store that writes it.
@@ -236,8 +238,9 @@ class EventStore(Protocol):
             chat_id: The chat to measure.
 
         Returns:
-            The count of events the chat holds, which is 0 for a chat the store has never held and
-            is the number a first append must pass as expected_version.
+            The highest version the chat holds, which is 0 for a chat the store has never held,
+            is the number a first append must pass as expected_version, and equals the count of
+            events for any history a store wrote itself.
         """
         ...
 
