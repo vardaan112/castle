@@ -8,7 +8,7 @@ scenario: permanent_post_failure_moves_on
 [09:00:03] msg_000003 bot [req_0001_00000001:1:full] (reply to msg_000002 "what's the price of AMD?"): Answer to: what's the price of AMD? (rev 1)
 
 -- requests --
-req_0001_00000000 alice seq=0 rev=1 POSTED quick "what's the price of NVDA?"
+req_0001_00000000 alice seq=0 rev=1 POSTED quick "what's the price of NVDA?" [full refused: the platform blocked this post]
 req_0001_00000001 bob seq=1 rev=1 POSTED quick "what's the price of AMD?"
 
 -- log --

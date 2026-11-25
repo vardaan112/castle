@@ -537,6 +537,10 @@ def _entries_of(gateway: MemoryGateway) -> tuple[TranscriptEntry, ...]:
 def _render_requests(state: ChatState) -> str:
     """Return one line per request: who asked, where it ended and what it asked.
 
+    A request whose post the platform refused for good is annotated with the part that never
+    arrived and why. Without that a reader sees POSTED beside a question that was never answered,
+    because POSTED means the answer was written down rather than that it reached the chat.
+
     Args:
         state: The chat as it ended.
 
@@ -550,10 +554,35 @@ def _render_requests(state: ChatState) -> str:
 
         spec = one_request.spec
 
+        refusals: list[str] = []
+
+        refused_keys = sorted(state.failed_posts)
+
+        for one_key in refused_keys:
+            key_belongs_to_this_request = one_key.startswith(f"{one_request_id}:")
+
+            if not key_belongs_to_this_request:
+                continue
+
+            key_parts = one_key.split(":")
+
+            refused_part = key_parts[-1]
+
+            reason = state.failed_posts[one_key]
+
+            refusals.append(f"{refused_part} refused: {reason}")
+
+        refusal_text = ""
+
+        if len(refusals) > 0:
+            joined_refusals = "; ".join(refusals)
+
+            refusal_text = f" [{joined_refusals}]"
+
         line = (
             f"{one_request_id} {one_request.requester} seq={one_request.seq} "
             f"rev={one_request.revision} {one_request.state.value} {spec.cost_class} "
-            f'"{spec.question}"'
+            f'"{spec.question}"{refusal_text}'
         )
 
         lines.append(line)
