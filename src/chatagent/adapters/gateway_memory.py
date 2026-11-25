@@ -20,14 +20,25 @@ gateway that remembered the id but appended a second entry has posted twice, and
 it. So the key is looked up first and answered from the record, and only a key this gateway has
 never seen reaches the part that mints an id and appends an entry.
 
+**One key, one kind.** The seen keys are a single namespace, one mapping from key to the transcript
+entry that key produced, because `SPEC.md` line 356 gives the gateway *a set* of seen keys rather
+than one set per kind. A key a post has used is therefore refused for a reaction, and a key a
+reaction has used is refused for a post, both as a ``RejectedSendError``: the record it collides
+with does not go away, so the same call retried under the same key is refused again for the same
+reason, which is exactly what the permanent error type means. Holding the entry rather than a kind
+beside an optional id is what keeps ``post``'s replay returning that entry's own ``message_id``,
+and it makes the write order structural rather than remembered — a key cannot be recorded before
+its entry exists, because the entry is the thing recorded.
+
 **What a failure budget may be spent on.** ``fail_next`` arms the next sends to raise, and a test
 that arms one failure is testing one retry. Two kinds of call never spend from that budget. A send
-naming a message this gateway has not seen is a ``RejectedSendError``: the gateway refused it
-rather than attempting it, so there was no send for the platform to fail, and a budget quietly
-eaten by a typo in a test's ``reply_to`` would mean the retry that test was really writing never
-happens. A repeat ``post_key`` is answered from the record without reaching the platform at all,
-so it cannot fail either. The order inside the critical section is therefore: refuse what is
-permanently wrong, replay what is already posted, spend one armed failure, then post.
+this gateway refuses permanently is one: a ``reply_to`` or a reaction target it has not seen, and a
+key the other kind of send has already taken. The gateway refused those rather than attempting
+them, so there was no send for the platform to fail, and a budget quietly eaten by a typo in a
+test's ``reply_to`` would mean the retry that test was really writing never happens. A repeat
+``post_key`` of the same kind is the other: it is answered from the record without reaching the
+platform at all, so it cannot fail either. The order inside the critical section is therefore:
+refuse what is permanently wrong, replay what is already sent, spend one armed failure, then send.
 
 **The lock, and what a racing test can and cannot show.** ``post`` and ``react`` hold one
 gateway-wide ``asyncio.Lock`` around a critical section that is a plain synchronous method.
@@ -119,10 +130,14 @@ BOT_SENDER: UserId = make_user_id("bot")
 
 MISSING_QUOTE_TEXT = "(not in this transcript)"
 
+CROSS_KIND_REUSE_REASON = "post_key reused across kinds"
+
 TIMESTAMP_FORMAT = "%H:%M:%S"
 
 
 TranscriptKind = Literal["inbound", "post", "reaction"]
+
+SendKind = Literal["post", "reaction"]
 
 
 class TranscriptEntry(BaseModel):
@@ -338,9 +353,7 @@ class MemoryGateway:
 
         self._seen_message_ids: set[MessageId] = set()
 
-        self._post_ids_by_key: dict[PostKey, MessageId] = {}
-
-        self._reacted_post_keys: set[PostKey] = set()
+        self._entries_by_post_key: dict[PostKey, TranscriptEntry] = {}
 
         self._armed_errors: list[GatewayError] = []
 
@@ -425,7 +438,8 @@ class MemoryGateway:
             minted only on the first send of that key.
 
         Raises:
-            RejectedSendError: If ``reply_to`` names a message this gateway has not seen.
+            RejectedSendError: If ``reply_to`` names a message this gateway has not seen, or if a
+                reaction has already taken this ``post_key``.
             GatewayError: Whatever ``fail_next`` armed, when a failure is still armed and this
                 call is a send rather than a replay.
         """
@@ -441,7 +455,8 @@ class MemoryGateway:
             reaction: The emoji and the message it belongs on, carrying the key that fences it.
 
         Raises:
-            RejectedSendError: If the reaction names a message this gateway has not seen.
+            RejectedSendError: If the reaction names a message this gateway has not seen, or if a
+                post has already taken this ``post_key``.
             GatewayError: Whatever ``fail_next`` armed, when a failure is still armed and this
                 call is a send rather than a replay.
         """
@@ -504,7 +519,9 @@ class MemoryGateway:
         second, so **anything** that made the entry fail to build left a key recorded for a post the
         chat never saw — and the retry of that key then returned an id for a message that does not
         exist. Reproduced with a clock returning a naive instant. The entry is now built first and
-        the state mutated afterwards, which removes the shape rather than defending it.
+        the state mutated afterwards, which removes the shape rather than defending it. What the
+        key record holds is that entry, so the order is no longer a thing to remember: there is
+        nothing to record a key as until the entry exists.
 
         Args:
             post: What to send, carrying the key that fences it.
@@ -513,14 +530,19 @@ class MemoryGateway:
             The platform id of the message for this key.
 
         Raises:
-            RejectedSendError: If ``reply_to`` names a message this gateway has not seen.
+            RejectedSendError: If ``reply_to`` names a message this gateway has not seen, or if a
+                reaction has already taken this ``post_key``.
             GatewayError: Whatever ``fail_next`` armed, when this call is a real send.
         """
         self._check_message_is_known(post.reply_to)
 
-        already_posted_id = self._post_ids_by_key.get(post.post_key)
+        already_sent = self._entries_by_post_key.get(post.post_key)
 
-        if already_posted_id is not None:
+        if already_sent is not None:
+            self._check_key_kind_matches(already_sent, "post")
+
+            already_posted_id = already_sent.message_id
+
             return already_posted_id
 
         self._spend_one_armed_failure()
@@ -529,7 +551,7 @@ class MemoryGateway:
 
         message_id = self._mint_message_id()
 
-        self._record(
+        entry = self._record(
             kind="post",
             message_id=message_id,
             chat_id=post.chat_id,
@@ -540,7 +562,7 @@ class MemoryGateway:
             at=sent_at,
         )
 
-        self._post_ids_by_key[post.post_key] = message_id
+        self._entries_by_post_key[post.post_key] = entry
 
         self._seen_message_ids.add(message_id)
 
@@ -553,21 +575,24 @@ class MemoryGateway:
             reaction: The emoji and the message it belongs on, carrying the key that fences it.
 
         Raises:
-            RejectedSendError: If the reaction names a message this gateway has not seen.
+            RejectedSendError: If the reaction names a message this gateway has not seen, or if a
+                post has already taken this ``post_key``.
             GatewayError: Whatever ``fail_next`` armed, when this call is a real send.
         """
         self._check_message_is_known(reaction.message_id)
 
-        already_reacted = reaction.post_key in self._reacted_post_keys
+        already_sent = self._entries_by_post_key.get(reaction.post_key)
 
-        if already_reacted:
+        if already_sent is not None:
+            self._check_key_kind_matches(already_sent, "reaction")
+
             return
 
         self._spend_one_armed_failure()
 
         reacted_at = self._clock.now()
 
-        self._record(
+        entry = self._record(
             kind="reaction",
             message_id=reaction.message_id,
             chat_id=reaction.chat_id,
@@ -578,7 +603,32 @@ class MemoryGateway:
             at=reacted_at,
         )
 
-        self._reacted_post_keys.add(reaction.post_key)
+        self._entries_by_post_key[reaction.post_key] = entry
+
+    def _check_key_kind_matches(
+        self, already_sent: TranscriptEntry, sending_kind: SendKind
+    ) -> None:
+        """Refuse a ``post_key`` that the other kind of send has already taken.
+
+        One namespace holds every key this gateway has sent under, so the kind of the send a key
+        already carries is the kind every later send under that key has to be. A repeat of the same
+        kind is the outbox's retry and is answered from the record by the caller; the other kind is
+        a different send wearing a key that is already spoken for, and no later attempt can make it
+        free again, which is why the refusal is the permanent error rather than the transient one.
+
+        Args:
+            already_sent: The entry this key already produced.
+            sending_kind: The kind of the send now reusing the key.
+
+        Raises:
+            RejectedSendError: If the two kinds differ.
+        """
+        kinds_match = already_sent.kind == sending_kind
+
+        if kinds_match:
+            return
+
+        raise RejectedSendError(CROSS_KIND_REUSE_REASON)
 
     def _check_message_is_known(self, message_id: MessageId | None) -> None:
         """Refuse a send that names a message this gateway never handed out.
@@ -647,8 +697,12 @@ class MemoryGateway:
         reply_to: MessageId | None,
         post_key: PostKey | None,
         at: datetime,
-    ) -> None:
-        """Append one entry to the transcript.
+    ) -> TranscriptEntry:
+        """Append one entry to the transcript and hand it back.
+
+        The entry is returned so that a send can record its key *as* the entry it produced, which
+        is the one namespace of seen keys. Nothing else can be recorded for a key, so no key can be
+        recorded before the entry it stands for has been built.
 
         Args:
             kind: Whether the platform delivered this, the bot posted it or the bot reacted.
@@ -661,6 +715,9 @@ class MemoryGateway:
             post_key: The key that fenced it, or None for a delivery.
             at: The instant it happened, already read from the clock by the caller so that a
                 delivered message's ``received_at`` and its transcript ``at`` are one reading.
+
+        Returns:
+            The entry that was appended.
         """
         entry = TranscriptEntry(
             kind=kind,
@@ -674,6 +731,8 @@ class MemoryGateway:
         )
 
         self._entries.append(entry)
+
+        return entry
 
 
 _IMPLEMENTS_CHAT_GATEWAY: type[ChatGateway] = MemoryGateway
