@@ -173,7 +173,7 @@ inward. Only `app` and `cli` wire adapters. Seven `lint-imports` contracts in `p
 | ports depend only on domain | `ports` imports no adapters, intake, workers, actor, outbox, app, cli |
 | core never touches adapters | `intake`, `workers`, `actor`, `outbox` import no adapters, app, cli |
 | adapters stay at the edge | `adapters` imports no intake, workers, actor, outbox, app, cli |
-| only the actor appends events | `intake`, `workers` import no `ports.event_store` |
+| only the actor appends events | `intake`, `workers`, `outbox` import no `ports.event_store` |
 | everything else depends inward | layers `app \| cli` > `actor` > `intake \| workers \| outbox` > `ports` > `domain`; no outward or sibling imports |
 
 Every `chatagent` subpackage must be named by at least one contract, and the "domain is pure

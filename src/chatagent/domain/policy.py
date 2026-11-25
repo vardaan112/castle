@@ -271,7 +271,22 @@ STATUS_UPDATED_PREFIX = "Updated: "
 
 AMENDED_ANSWER_NOTE = "updated: "
 
-APOLOGY_PREFIX = "Sorry, I could not answer this: "
+APOLOGY_WITH_REASON = "Sorry, I couldn't finish this one ({reason}). Ask again any time."
+"""The apology for a FAILED request, naming the reason the last worker gave.
+
+The reason is one of ``FailureReason``'s eight slugs, so "rate_limited" and "timeout" produce
+visibly different apologies: two requests that died for different causes should not read alike in
+the chat when the log already knows which was which.
+"""
+
+APOLOGY_WITHOUT_REASON = "Sorry, I couldn't finish this one. Ask again any time."
+"""The apology for a FAILED request whose failure reason the state does not hold.
+
+No folded state reaches this: FAILED is entered only through a ``WorkerFailed``, and the fold
+records that event's reason, so a request in FAILED always has one. It is here because ``plan``
+must be total on any ``ChatState`` it is handed, including one built directly by a test, and
+because fabricating a reason would put a cause in the chat that nothing in the log supports.
+"""
 
 DEEP_COST_CLASS: CostClass = "deep"
 
@@ -994,7 +1009,12 @@ def _apology_plans(state: ChatState) -> tuple[ApologyPlan, ...]:
         if apology_is_decided:
             continue
 
-        apology_line = f"{APOLOGY_PREFIX}{one_request.spec.question}"
+        failure_reason = state.failure_reasons.get(one_request_id)
+
+        apology_line = APOLOGY_WITHOUT_REASON
+
+        if failure_reason is not None:
+            apology_line = APOLOGY_WITH_REASON.format(reason=failure_reason)
 
         one_plan = ApologyPlan(
             request_id=one_request_id,

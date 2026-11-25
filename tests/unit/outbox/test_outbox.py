@@ -39,7 +39,6 @@ from chatagent.domain.ids import (
 from chatagent.domain.messages import OutgoingPost, Reaction
 from chatagent.domain.policy import OutboxConfig
 from chatagent.outbox.outbox import (
-    DEFAULT_RETRY_AFTER_SECONDS,
     MILLISECONDS_PER_SECOND,
     DeliveryOutcome,
     PermanentFailure,
@@ -511,7 +510,7 @@ async def test_a_transient_failure_with_no_guidance_falls_back_to_one_second() -
 
     outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
 
-    assert outcome.halted_by == RetryAfter(seconds=DEFAULT_RETRY_AFTER_SECONDS)
+    assert outcome.halted_by == RetryAfter(seconds=1.0)
 
 
 async def test_a_transient_failure_stops_after_the_posts_that_did_get_through() -> None:
@@ -831,3 +830,50 @@ async def test_cancelling_a_delivery_part_way_through_posts_nothing_twice() -> N
     assert len(outcome.confirmations) == 3
 
     assert outcome.halted_by is None
+
+
+async def test_a_permanent_rejection_mid_batch_names_that_post_and_keeps_the_earlier_ones() -> None:
+    """A rejection of the second post must name the second key and still return the first's.
+
+    The three rejection tests above all refuse the *first* send, where "the post that failed" and
+    "the first pending post" are the same key and an empty confirmation tuple is the right answer
+    either way. Nothing pinned the pair apart, so a ``PermanentFailure`` built from
+    ``pending_posts[0]`` instead of the refused post, or a halt that threw its earned
+    confirmations away, both passed the whole suite. Either one costs a real post: the actor is
+    told the wrong key is dead for good, and the one that is really dead is retried for ever.
+    """
+    clock = FakeClock(BASE_TIME)
+
+    recorder = RecordingClock(clock)
+
+    gateway = MemoryGateway(clock)
+
+    ids = SeededIdGen(ID_SEED)
+
+    posts = [
+        status_post(number=1, text="first", reply_to=None),
+        status_post(number=2, text="second", reply_to=None),
+        status_post(number=3, text="third", reply_to=None),
+    ]
+
+    chat_state = pending_state(posts)
+
+    first_payload = posts[0].payload
+
+    assert isinstance(first_payload, OutgoingPost)
+
+    await gateway.post(first_payload)
+
+    gateway.fail_next(ONE_FAILURE, RejectedSendError(REJECTION_REASON))
+
+    outcome = await deliver(chat_state, gateway, recorder, ids, OutboxConfig())
+
+    assert len(outcome.confirmations) == 1
+
+    assert outcome.confirmations[0].post_key == posts[0].post_key
+
+    expected_failure = PermanentFailure(post_key=posts[1].post_key, reason=REJECTION_REASON)
+
+    assert outcome.halted_by == expected_failure
+
+    assert posted_texts(gateway) == ["first"]

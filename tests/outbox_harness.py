@@ -19,11 +19,11 @@ replaces one field and nothing else.
 * ``Harness.clock`` and ``Harness.ids`` are the ``FakeClock`` and the seeded ``IdGen``, so one seed
   reproduces a whole run, ids included.
 
-**Where the four functions come from.** ``classify_result``, ``intend`` and ``deliver`` are part 3.2
-and are imported at the top of this module like anything else. ``plan`` is part 3.1 and has not
-landed, so it is imported inside ``default_policy`` alone: that way the harness's types, the driver
-and the generator's postless option all import, type-check and run meanwhile, and exactly one
-function has to change if 3.1 puts ``plan`` somewhere other than ``chatagent.domain.policy``.
+**Where the four functions come from.** All four — ``plan`` from part 3.1 and
+``classify_result``, ``intend`` and ``deliver`` from part 3.2 — are imported at the top of this
+module like anything else. They are held on ``OutboxPolicy`` rather than called directly, so parts
+4.x and 8.x can swap one of them for their own without touching the driver, and ``default_policy``
+is the single place that says where the real ones live.
 
 **The order of a step, and why the fence comes before the fold.** ``classify_result``'s own contract
 is that it is given "the chat as it stands *before* this result has been applied to it": it reads
@@ -92,6 +92,7 @@ from chatagent.domain.policy import (
     PostPlan,
     classify_result,
     intend,
+    plan,
 )
 from chatagent.outbox.outbox import DeliveryHalt, DeliveryOutcome, deliver
 from chatagent.ports.clock import Clock
@@ -174,19 +175,14 @@ class OutboxPolicy:
 
 
 def default_policy() -> OutboxPolicy:
-    """Return the policy made of the real four functions parts 3.1 and 3.2 write.
+    """Return the policy made of the four real functions parts 3.1 and 3.2 wrote.
 
-    ``plan`` is imported here rather than at the top of the module because part 3.1 has not landed:
-    see this module's docstring. Everything else is an ordinary module-level import.
+    This is the one place in the suite that names where those functions live, so a part that wants
+    its own release rule replaces the field rather than every call site.
 
     Returns:
         The policy the properties run against.
-
-    Raises:
-        ImportError: Until part 3.1 has landed. The message names what is missing, which is the
-            honest state of this harness rather than something to skip over.
     """
-    from chatagent.domain.policy import plan
 
     policy = OutboxPolicy(
         plan=plan,

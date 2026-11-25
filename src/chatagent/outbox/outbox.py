@@ -214,6 +214,22 @@ async def deliver(
     next delivery re-sends it, and the gateway's idempotency on the key means the chat sees nothing
     twice.
 
+    **Two preconditions this function cannot check, and the caller owns.**
+
+    First, *the caller serialises deliveries per chat.* "One post in flight" holds within one call
+    and this function takes no lock, so two overlapping calls interleave their sends: measured, two
+    deliveries parked in each other's pacing gap put a later answer in the chat before an earlier
+    one, which is the very harm that stopping rather than skipping exists to avoid. With
+    overlapping pending sets the gateway's key fence stops the duplicate post, but both calls then
+    return confirmations for it and appending the second set raises. The actor is the only intended
+    caller and one actor per chat is the design, so this is a precondition rather than a lock.
+
+    Second, *the posts in the state handed here are already durably appended.* The cancellation
+    argument above rests on it: "every key that was sent is still pending" is only true if the
+    ``PostIntended`` reached the log before the send was attempted. The store's atomic
+    commit-and-publish and the actor's append-then-effect ordering supply that; nothing in this
+    module does.
+
     Args:
         state: The chat whose pending posts are to be sent.
         gateway: The platform to send through.

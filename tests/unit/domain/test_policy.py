@@ -48,7 +48,8 @@ from chatagent.domain.ids import (
 from chatagent.domain.messages import MAX_TEXT_LENGTH, ChatMessage
 from chatagent.domain.policy import (
     ACK_REVISION,
-    APOLOGY_PREFIX,
+    APOLOGY_WITH_REASON,
+    APOLOGY_WITHOUT_REASON,
     LINE_BREAK,
     PARAGRAPH_BREAK,
     STATUS_UPDATED_PREFIX,
@@ -452,6 +453,7 @@ def scripted_state(
     pending_posts: tuple[PostIntended, ...] = (),
     confirmed_keys: tuple[str, ...] = (),
     settled_message_ids: tuple[str, ...] = (),
+    failure_reasons: tuple[tuple[str, str], ...] = (),
 ) -> ChatState:
     """Return the state these values add up to, with the requests taken as the arrival order.
 
@@ -499,6 +501,15 @@ def scripted_state(
     for one_message_id in settled_message_ids:
         settled_index[one_message_id] = BASE_TIME
 
+    failure_index: dict[str, str] = {}
+
+    for one_pair in failure_reasons:
+        failed_request_id = one_pair[0]
+
+        failed_reason = one_pair[1]
+
+        failure_index[failed_request_id] = failed_reason
+
     built_state = evolve(
         empty(CHAT_ID),
         messages=message_index,
@@ -508,6 +519,7 @@ def scripted_state(
         pending_posts=pending_index,
         confirmed_posts=confirmed_index,
         settled_messages=settled_index,
+        failure_reasons=failure_index,
     )
 
     return built_state
@@ -522,6 +534,7 @@ def one_request_chat(
     results: tuple[ResultReady, ...] = (),
     pending_posts: tuple[PostIntended, ...] = (),
     confirmed_keys: tuple[str, ...] = (),
+    failure_reasons: tuple[tuple[str, str], ...] = (),
 ) -> ChatState:
     """Return the simplest chat there is: one message at seq 0 and the request it created."""
     only_message = message_at(message_id="m-0", seq=0)
@@ -543,6 +556,7 @@ def one_request_chat(
         pending_posts=pending_posts,
         confirmed_keys=confirmed_keys,
         settled_message_ids=("m-0",),
+        failure_reasons=failure_reasons,
     )
 
     return built_state
@@ -1701,7 +1715,11 @@ def test_a_status_line_is_planned_once_per_revision() -> None:
 
 def test_a_failed_request_gets_one_apology_quoting_its_question() -> None:
     """Spec section 4: retries exhausted posts a short apology quoting the question."""
-    state = one_request_chat(state=RequestState.FAILED, question="how did TSLA do?")
+    state = one_request_chat(
+        state=RequestState.FAILED,
+        question="how did TSLA do?",
+        failure_reasons=(("r-0", "timeout"),),
+    )
 
     plans = plan(state, BASE_TIME, DEFAULT_CONFIG)
 
@@ -1709,7 +1727,9 @@ def test_a_failed_request_gets_one_apology_quoting_its_question() -> None:
 
     assert len(planned_apologies) == 1
 
-    assert planned_apologies[0].text == f"{APOLOGY_PREFIX}how did TSLA do?"
+    assert planned_apologies[0].text == APOLOGY_WITH_REASON.format(reason="timeout")
+
+    assert "timeout" in planned_apologies[0].text
 
     assert planned_apologies[0].reply_to == "m-0"
 
@@ -2168,3 +2188,128 @@ def test_plan_does_not_touch_the_state_it_was_given(
     plan(state, now, config)
 
     assert state == before
+
+
+def test_two_requests_that_failed_differently_get_different_apologies() -> None:
+    """The reason is on the event the request died from, so the chat should not lose it.
+
+    A request that failed because the market API was rate limited and one that failed on a model
+    timeout are different news for the person who asked, and the log already knows which was which.
+    """
+    rate_limited_state = one_request_chat(
+        state=RequestState.FAILED, failure_reasons=(("r-0", "rate_limited"),)
+    )
+
+    timed_out_state = one_request_chat(
+        state=RequestState.FAILED, failure_reasons=(("r-0", "timeout"),)
+    )
+
+    rate_limited_apology = apologies_in(plan(rate_limited_state, BASE_TIME, DEFAULT_CONFIG))[0]
+
+    timed_out_apology = apologies_in(plan(timed_out_state, BASE_TIME, DEFAULT_CONFIG))[0]
+
+    assert rate_limited_apology.text != timed_out_apology.text
+
+    assert "rate_limited" in rate_limited_apology.text
+
+    assert "timeout" in timed_out_apology.text
+
+
+def test_a_failed_request_with_no_recorded_reason_still_gets_an_apology() -> None:
+    """``plan`` stays total on a state that holds no reason, without inventing one.
+
+    No folded state reaches this: FAILED is entered only through a ``WorkerFailed``, whose reason
+    the fold records. It is reachable only by building the state directly, as this test does, and
+    the alternative to the branch is either raising inside a pure function or naming a cause the
+    log does not support.
+    """
+    state = one_request_chat(state=RequestState.FAILED, failure_reasons=())
+
+    planned_apologies = apologies_in(plan(state, BASE_TIME, DEFAULT_CONFIG))
+
+    assert len(planned_apologies) == 1
+
+    assert planned_apologies[0].text == APOLOGY_WITHOUT_REASON
+
+    assert "(" not in planned_apologies[0].text
+
+
+def test_a_marker_still_fits_when_one_character_of_body_is_left() -> None:
+    """A budget of exactly one character is usable, so the numbering survives the tightest limit.
+
+    ``_bodies_for_marked_chunks`` gives up on the numbering when the budget the widest marker
+    leaves is below one character. Every existing case reaches that give-up through a *negative*
+    budget: a hundred chunks at a limit of seven need a ten-character marker. The boundary itself
+    was unpinned, so turning the guard into ``body_budget > MIN_TEXT_LENGTH`` passed the whole
+    suite while silently changing nine marked chunks into two unmarked ones.
+    """
+    chunks = chunks_for(answer="x" * 9, limit=7)
+
+    assert chunks == (
+        "x (1/9)",
+        "x (2/9)",
+        "x (3/9)",
+        "x (4/9)",
+        "x (5/9)",
+        "x (6/9)",
+        "x (7/9)",
+        "x (8/9)",
+        "x (9/9)",
+    )
+
+    for one_chunk in chunks:
+        assert len(one_chunk) == 7
+
+
+def test_a_requests_own_unsettled_message_does_not_hold_its_ack() -> None:
+    """Only a message *ahead* of the request holds its ack, and its own is not ahead of it.
+
+    A request is stamped with its origin message's own ``seq`` -- ``chat_state`` refuses any other
+    -- so the earlier-message loop is one comparison away from counting the request's own message
+    as an obstacle to its own ack. Every other ack test settles that message, so turning
+    ``one_message.seq < request.seq`` into ``<=`` passed the whole suite while holding every first
+    ack for the full ``ack_wait_s``: a request created before intake's decision was folded would
+    be acked three seconds late instead of at once.
+    """
+    only_message = message_at(message_id="m-0", seq=0)
+
+    only_request = request_at(
+        request_id="r-0", origin_message_id="m-0", seq=0, state=RequestState.QUEUED
+    )
+
+    state = scripted_state(
+        messages=(only_message,),
+        requests=(only_request,),
+        settled_message_ids=(),
+    )
+
+    plans = plan(state, BASE_TIME, DEFAULT_CONFIG)
+
+    planned_acks = acks_in(plans)
+
+    assert len(planned_acks) == 1
+
+    assert planned_acks[0].request_id == "r-0"
+
+
+def test_an_answer_exactly_at_the_limit_is_one_unmarked_post() -> None:
+    """The limit is inclusive, so the longest answer that still fits is a single post.
+
+    ``len(text) <= limit`` is the whole of what keeps an answer of exactly ``max_post_chars`` out
+    of the chunker, and nothing pinned it: turning it into ``<`` passed the entire suite while
+    splitting an answer of exactly the limit into two numbered posts. The four chunking properties
+    hold either way -- both rejoin to the text, both stay inside the limit, both are deterministic,
+    and neither is a lone marked chunk -- and every scripted case sits well short of the boundary
+    or well past it.
+    """
+    exact_answer = "x" * 40
+
+    chunks = chunks_for(answer=exact_answer, limit=40)
+
+    assert chunks == (exact_answer,)
+
+    one_character_longer = chunks_for(answer="x" * 41, limit=40)
+
+    assert len(one_character_longer) == 2
+
+    assert one_character_longer[0] == "x" * 34 + " (1/2)"

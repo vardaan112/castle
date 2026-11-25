@@ -93,6 +93,7 @@ from chatagent.domain.events import (
     ClarificationAsked,
     ClarificationExpired,
     Event,
+    FailureReason,
     IntakeDecided,
     MessageReceived,
     PostConfirmed,
@@ -331,6 +332,8 @@ class ChatState(BaseModel):
 
     settled_messages: dict[MessageIdField, UtcDatetime]
 
+    failure_reasons: dict[RequestIdField, FailureReason]
+
     @property
     def pending_in_order(self) -> tuple[PostIntended, ...]:
         """Return the posts still waiting to be confirmed, oldest intention first.
@@ -461,6 +464,7 @@ class _StateChanges(TypedDict, total=False):
     post_requests: dict[PostKey, RequestId | None]
     bot_messages: dict[MessageId, PostKey]
     settled_messages: dict[MessageId, datetime]
+    failure_reasons: dict[RequestId, FailureReason]
 
 
 def _results_after_transition(
@@ -1066,6 +1070,18 @@ def _request_event_changes(state: ChatState, event: _RequestEvent) -> _StateChan
 
         changes["attempts"] = new_attempts
 
+    if isinstance(event, WorkerFailed):
+        new_failure_reasons: dict[RequestId, FailureReason] = {}
+
+        for one_failed_request_id in state.failure_reasons:
+            new_failure_reasons[one_failed_request_id] = state.failure_reasons[
+                one_failed_request_id
+            ]
+
+        new_failure_reasons[request_id] = event.reason
+
+        changes["failure_reasons"] = new_failure_reasons
+
     return changes
 
 
@@ -1272,6 +1288,8 @@ def empty(chat_id: ChatId) -> ChatState:
 
     no_settled_messages: dict[MessageId, datetime] = {}
 
+    no_failure_reasons: dict[RequestId, FailureReason] = {}
+
     empty_state = ChatState(
         chat_id=chat_id,
         version=no_events_applied,
@@ -1286,6 +1304,7 @@ def empty(chat_id: ChatId) -> ChatState:
         confirmed_posts=no_confirmed_posts,
         post_requests=no_post_requests,
         settled_messages=no_settled_messages,
+        failure_reasons=no_failure_reasons,
         bot_messages=no_bot_messages,
     )
 

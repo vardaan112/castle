@@ -30,6 +30,15 @@ property's own assertions is relaxed: only Hypothesis' advisory about how long g
 This is deliberately set on the profiles rather than on one test, because any property that
 generates a whole chat history can reach it, and a per-test ``@settings`` would be one more place
 for a future budget to be hardcoded.
+
+``deadline`` is switched off for the same reason, and leaving it on was the other half of this
+problem coming back through a second door: Hypothesis defaults to failing any example that takes
+over 200 ms, which an outbox property routinely exceeds because one example folds a whole history,
+runs a delivery and advances a clock. Measured here at 414 ms on an idle machine. It is a wall-clock
+judgement, so under ``-n auto`` on a loaded machine it fails examples that are doing nothing wrong,
+and it made the gate pass or fail depending on what else was running. Nothing guards against a real
+hang being silently tolerated: ``pytest-timeout`` does that, at 120 s for the gate and 900 s for
+the deep profile, and it fails the run rather than one example.
 """
 
 settings.register_profile(
@@ -37,6 +46,7 @@ settings.register_profile(
     derandomize=True,
     max_examples=DEFAULT_MAX_EXAMPLES,
     suppress_health_check=LOAD_TOLERANT_HEALTH_CHECKS,
+    deadline=None,
 )
 
 settings.register_profile(
@@ -44,6 +54,7 @@ settings.register_profile(
     derandomize=False,
     max_examples=DEEP_MAX_EXAMPLES,
     suppress_health_check=LOAD_TOLERANT_HEALTH_CHECKS,
+    deadline=None,
 )
 
 REQUESTED_PROFILE_NAME = os.environ.get(PROFILE_ENVIRONMENT_VARIABLE, DEFAULT_PROFILE_NAME)
