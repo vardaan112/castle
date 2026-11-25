@@ -39,7 +39,7 @@ twenty-second field on an existing one, fails there rather than diverging betwee
 """
 
 from collections.abc import Callable
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from pydantic import JsonValue
@@ -81,6 +81,7 @@ from chatagent.domain.policy import (
 )
 from chatagent.domain.requests import Request, RequestSpec, RequestState
 from chatagent.ports.event_store import StoredEvent
+from chatagent.ports.market_data import Bar, Fundamentals, Holding, Position, Quote
 from chatagent.ports.model import (
     ContentBlock,
     ModelMessage,
@@ -92,6 +93,20 @@ from chatagent.ports.model import (
     ToolResultBlock,
     ToolSpec,
     ToolUseBlock,
+)
+from chatagent.workers.tools import (
+    CorrelationInput,
+    CorrelationResult,
+    DrawdownInput,
+    DrawdownResult,
+    EtfHoldingsInput,
+    FundamentalsInput,
+    PortfolioInput,
+    PriceHistoryInput,
+    QuoteInput,
+    ReturnsInput,
+    ReturnsResult,
+    ToolCallRecord,
 )
 
 
@@ -1135,3 +1150,245 @@ def make_apology_plan(
     plan = ApologyPlan(**arguments)
 
     return plan
+
+
+def make_quote(*, ticker: str, price: float, change_pct: float, as_of: datetime) -> Quote:
+    """Return one symbol's last traded price at an instant."""
+    arguments: dict[str, Any] = {
+        "ticker": ticker,
+        "price": price,
+        "change_pct": change_pct,
+        "as_of": as_of,
+    }
+
+    quote = Quote(**arguments)
+
+    return quote
+
+
+def make_bar(*, date: date, open: float, high: float, low: float, close: float, volume: int) -> Bar:
+    """Return one trading day's bar for one symbol."""
+    arguments: dict[str, Any] = {
+        "date": date,
+        "open": open,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": volume,
+    }
+
+    bar = Bar(**arguments)
+
+    return bar
+
+
+def make_fundamentals(
+    *,
+    ticker: str,
+    market_cap: float,
+    pe_ratio: float | None,
+    revenue_ttm: float | None,
+    as_of: datetime,
+) -> Fundamentals:
+    """Return one company's headline financials at an instant."""
+    arguments: dict[str, Any] = {
+        "ticker": ticker,
+        "market_cap": market_cap,
+        "pe_ratio": pe_ratio,
+        "revenue_ttm": revenue_ttm,
+        "as_of": as_of,
+    }
+
+    fundamentals = Fundamentals(**arguments)
+
+    return fundamentals
+
+
+def make_holding(*, ticker: str, weight: float) -> Holding:
+    """Return one underlying symbol inside a fund."""
+    arguments: dict[str, Any] = {"ticker": ticker, "weight": weight}
+
+    holding = Holding(**arguments)
+
+    return holding
+
+
+def make_position(*, ticker: str, shares: float) -> Position:
+    """Return one symbol a chat member holds."""
+    arguments: dict[str, Any] = {"ticker": ticker, "shares": shares}
+
+    position = Position(**arguments)
+
+    return position
+
+
+def make_quote_input(*, ticker: str) -> QuoteInput:
+    """Return the arguments get_quote takes."""
+    arguments: dict[str, Any] = {"ticker": ticker}
+
+    tool_input = QuoteInput(**arguments)
+
+    return tool_input
+
+
+def make_price_history_input(*, ticker: str, start: str, end: str) -> PriceHistoryInput:
+    """Return the arguments get_price_history takes."""
+    arguments: dict[str, Any] = {"ticker": ticker, "start": start, "end": end}
+
+    tool_input = PriceHistoryInput(**arguments)
+
+    return tool_input
+
+
+def make_fundamentals_input(*, ticker: str) -> FundamentalsInput:
+    """Return the arguments get_fundamentals takes."""
+    arguments: dict[str, Any] = {"ticker": ticker}
+
+    tool_input = FundamentalsInput(**arguments)
+
+    return tool_input
+
+
+def make_etf_holdings_input(*, etf: str) -> EtfHoldingsInput:
+    """Return the arguments get_etf_holdings takes."""
+    arguments: dict[str, Any] = {"etf": etf}
+
+    tool_input = EtfHoldingsInput(**arguments)
+
+    return tool_input
+
+
+def make_portfolio_input(*, user_id: str) -> PortfolioInput:
+    """Return the arguments get_portfolio takes."""
+    arguments: dict[str, Any] = {"user_id": user_id}
+
+    tool_input = PortfolioInput(**arguments)
+
+    return tool_input
+
+
+def make_returns_input(*, ticker: str, start: str, end: str) -> ReturnsInput:
+    """Return the arguments compute_returns takes."""
+    arguments: dict[str, Any] = {"ticker": ticker, "start": start, "end": end}
+
+    tool_input = ReturnsInput(**arguments)
+
+    return tool_input
+
+
+def make_drawdown_input(*, ticker: str, start: str, end: str) -> DrawdownInput:
+    """Return the arguments compute_drawdown takes."""
+    arguments: dict[str, Any] = {"ticker": ticker, "start": start, "end": end}
+
+    tool_input = DrawdownInput(**arguments)
+
+    return tool_input
+
+
+def make_correlation_input(
+    *, ticker_a: str, ticker_b: str, start: str, end: str
+) -> CorrelationInput:
+    """Return the arguments compute_correlation takes."""
+    arguments: dict[str, Any] = {
+        "ticker_a": ticker_a,
+        "ticker_b": ticker_b,
+        "start": start,
+        "end": end,
+    }
+
+    tool_input = CorrelationInput(**arguments)
+
+    return tool_input
+
+
+def make_returns_result(
+    *,
+    ticker: str,
+    start: date,
+    end: date,
+    start_close: float,
+    end_close: float,
+    total_return_pct: float,
+    trading_days: int,
+) -> ReturnsResult:
+    """Return what one symbol did over a window."""
+    arguments: dict[str, Any] = {
+        "ticker": ticker,
+        "start": start,
+        "end": end,
+        "start_close": start_close,
+        "end_close": end_close,
+        "total_return_pct": total_return_pct,
+        "trading_days": trading_days,
+    }
+
+    result = ReturnsResult(**arguments)
+
+    return result
+
+
+def make_drawdown_result(
+    *,
+    ticker: str,
+    start: date,
+    end: date,
+    peak_date: date,
+    peak_close: float,
+    trough_date: date,
+    trough_close: float,
+    max_drawdown_pct: float,
+    trading_days: int,
+) -> DrawdownResult:
+    """Return the deepest peak-to-trough fall inside a window."""
+    arguments: dict[str, Any] = {
+        "ticker": ticker,
+        "start": start,
+        "end": end,
+        "peak_date": peak_date,
+        "peak_close": peak_close,
+        "trough_date": trough_date,
+        "trough_close": trough_close,
+        "max_drawdown_pct": max_drawdown_pct,
+        "trading_days": trading_days,
+    }
+
+    result = DrawdownResult(**arguments)
+
+    return result
+
+
+def make_correlation_result(
+    *,
+    ticker_a: str,
+    ticker_b: str,
+    start: date,
+    end: date,
+    correlation: float,
+    trading_days: int,
+) -> CorrelationResult:
+    """Return how two symbols' daily returns moved together inside a window."""
+    arguments: dict[str, Any] = {
+        "ticker_a": ticker_a,
+        "ticker_b": ticker_b,
+        "start": start,
+        "end": end,
+        "correlation": correlation,
+        "trading_days": trading_days,
+    }
+
+    result = CorrelationResult(**arguments)
+
+    return result
+
+
+def make_tool_call_record(*, tool: str, args_hash: str, cache_hit: bool) -> ToolCallRecord:
+    """Return one tool call as the log will carry it."""
+    arguments: dict[str, Any] = {
+        "tool": tool,
+        "args_hash": args_hash,
+        "cache_hit": cache_hit,
+    }
+
+    record = ToolCallRecord(**arguments)
+
+    return record

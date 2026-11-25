@@ -1,0 +1,21 @@
+{
+  "description": "Return the positions one chat member holds.",
+  "input_schema": {
+    "additionalProperties": false,
+    "description": "The arguments get_portfolio takes: one chat member.",
+    "properties": {
+      "user_id": {
+        "description": "The chat member whose positions to read.",
+        "title": "User Id",
+        "type": "string"
+      }
+    },
+    "required": [
+      "user_id"
+    ],
+    "title": "PortfolioInput",
+    "type": "object"
+  },
+  "name": "get_portfolio",
+  "strict": true
+}

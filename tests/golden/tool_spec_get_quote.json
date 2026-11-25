@@ -1,0 +1,21 @@
+{
+  "description": "Return the latest price and day change for one symbol.",
+  "input_schema": {
+    "additionalProperties": false,
+    "description": "The arguments get_quote takes: one symbol.",
+    "properties": {
+      "ticker": {
+        "description": "The stock or fund symbol, such as NVDA.",
+        "title": "Ticker",
+        "type": "string"
+      }
+    },
+    "required": [
+      "ticker"
+    ],
+    "title": "QuoteInput",
+    "type": "object"
+  },
+  "name": "get_quote",
+  "strict": true
+}

@@ -1,0 +1,21 @@
+{
+  "description": "Return the underlying symbols a fund holds and the weight of each.",
+  "input_schema": {
+    "additionalProperties": false,
+    "description": "The arguments get_etf_holdings takes: one fund symbol.",
+    "properties": {
+      "etf": {
+        "description": "The fund symbol to look through, such as QQQ.",
+        "title": "Etf",
+        "type": "string"
+      }
+    },
+    "required": [
+      "etf"
+    ],
+    "title": "EtfHoldingsInput",
+    "type": "object"
+  },
+  "name": "get_etf_holdings",
+  "strict": true
+}

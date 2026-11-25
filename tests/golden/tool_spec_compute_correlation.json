@@ -1,0 +1,39 @@
+{
+  "description": "Return the correlation of two symbols' daily returns between two dates.",
+  "input_schema": {
+    "additionalProperties": false,
+    "description": "The arguments compute_correlation takes: two symbols and a window of dates.",
+    "properties": {
+      "end": {
+        "description": "The last day of the window, as YYYY-MM-DD.",
+        "title": "End",
+        "type": "string"
+      },
+      "start": {
+        "description": "The first day of the window, as YYYY-MM-DD.",
+        "title": "Start",
+        "type": "string"
+      },
+      "ticker_a": {
+        "description": "The first symbol to correlate, such as NVDA.",
+        "title": "Ticker A",
+        "type": "string"
+      },
+      "ticker_b": {
+        "description": "The second symbol to correlate, such as AMD.",
+        "title": "Ticker B",
+        "type": "string"
+      }
+    },
+    "required": [
+      "ticker_a",
+      "ticker_b",
+      "start",
+      "end"
+    ],
+    "title": "CorrelationInput",
+    "type": "object"
+  },
+  "name": "compute_correlation",
+  "strict": true
+}
