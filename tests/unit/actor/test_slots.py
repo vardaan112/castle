@@ -696,45 +696,61 @@ def test_one_chat_s_backlog_does_not_make_another_chat_wait_for_all_of_it() -> N
     assert manager.waiting_count() == 7
 
 
-def test_a_chat_that_keeps_asking_cannot_starve_one_that_asked_once() -> None:
-    """Twenty rounds of churn in one chat, and the quiet chat is served in the second round.
+def test_a_stream_of_new_chats_starves_an_established_one_until_part_7_1() -> None:
+    """A never-granted chat precedes **every** granted chat, so newcomers can starve a backlog.
 
-    What this establishes: with a fixed set of chats, a waiting chat's wait is bounded by one
-    grant per chat ahead of it in the rotation, however much traffic those chats have. What it
-    does not establish: anything about a process where new chats arrive for ever. A chat appended
-    to the back of the rotation cannot overtake one already in it, which is the argument for that
-    case; there is no test of it here.
+    This pins behaviour the spec forbids and this part does not fix: section 8 gives aging to part
+    7.1 and names "no starvation" as 7.1's bar, and 7.1 replaces this manager. The test exists so
+    that the limit is enforced rather than described, and so 7.1 has to delete it deliberately
+    rather than discover the case for itself.
     """
-    manager, _clock = build_fair_manager(per_chat=1, globally=1)
+    manager, _clock = build_fair_manager(per_chat=4, globally=1)
 
-    sink_a = RecordingSink()
+    established_sink = RecordingSink()
 
-    sink_b = RecordingSink()
+    manager.attach(CHAT_A, established_sink)
 
-    manager.attach(CHAT_A, sink_a)
+    for one_index in range(4):
+        manager.request(CHAT_A, request_number(one_index), QUICK, 0.0)
 
-    manager.attach(CHAT_B, sink_b)
+    assert len(established_sink.grants()) == 1
 
-    manager.request(CHAT_A, request_number(0), QUICK, 0.0)
+    newcomer_grants = 0
 
-    manager.request(CHAT_B, request_number(100), QUICK, 0.0)
+    holder_chat = CHAT_A
 
-    rounds_before_b_was_served = 0
+    holder_worker = established_sink.grants()[-1].worker_id
 
-    for one_round in range(20):
-        held_by_a = manager.held_count(CHAT_A)
+    for one_round in range(10):
+        newcomer_chat = make_chat_id(f"chat-new-{one_round}")
 
-        if held_by_a > 0:
-            manager.release(CHAT_A, sink_a.grants()[-1].worker_id)
+        newcomer_sink = RecordingSink()
 
-        manager.request(CHAT_A, request_number(one_round + 1), QUICK, 0.0)
+        manager.attach(newcomer_chat, newcomer_sink)
 
-        if len(sink_b.grants()) == 0:
-            rounds_before_b_was_served = rounds_before_b_was_served + 1
+        manager.request(newcomer_chat, request_number(500 + one_round), QUICK, 0.0)
 
-    assert len(sink_b.grants()) == 1
+        manager.release(holder_chat, holder_worker)
 
-    assert rounds_before_b_was_served <= 1, "B waited for one grant per chat, not for the churn"
+        grants_to_this_newcomer = newcomer_sink.grants()
+
+        assert len(grants_to_this_newcomer) == 1, (
+            f"round {one_round}: the newcomer took the free slot ahead of the backlog"
+        )
+
+        newcomer_grants = newcomer_grants + len(grants_to_this_newcomer)
+
+        holder_chat = newcomer_chat
+
+        holder_worker = grants_to_this_newcomer[-1].worker_id
+
+    assert newcomer_grants == 10, "every newcomer took the freed slot"
+
+    assert len(established_sink.grants()) == 1, (
+        "the established chat was granted once and then starved for ten rounds"
+    )
+
+    assert manager.waiting_count() == 3
 
 
 def test_two_chats_that_have_never_been_granted_are_served_in_arrival_order() -> None:
