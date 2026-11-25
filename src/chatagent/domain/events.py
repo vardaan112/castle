@@ -68,6 +68,7 @@ __all__ = [
     "IntakeSource",
     "MessageReceived",
     "PostConfirmed",
+    "PostFailed",
     "PostIntended",
     "PostPart",
     "RejectionReason",
@@ -125,6 +126,10 @@ FailureReason = Literal[
 DiscardReason = Literal["stale_revision", "cancelled", "hedge_loser", "speculative"]
 
 PostPart = Literal["ack", "status", "fast", "full", "clarify", "apology"]
+
+MIN_FAILURE_REASON_LENGTH = 1
+
+MAX_FAILURE_REASON_LENGTH = 500
 
 FIRST_CHUNK_INDEX = 0
 """The chunk index of an unsplit post, and of the first chunk of a split one.
@@ -761,6 +766,21 @@ class PostConfirmed(EventBase):
     platform_message_id: MessageIdField
 
 
+class PostFailed(EventBase):
+    """The gateway refused an intended post permanently, so the outbox gives up on that key.
+
+    The key leaves ``pending_posts`` and the reason is kept in ``failed_posts``. The request does
+    not move: a post that will never go out is not an answer that was never produced, and nothing
+    about the request's own progress has changed.
+    """
+
+    type: Literal["PostFailed"] = "PostFailed"
+
+    post_key: PostKeyField
+
+    reason: str = Field(min_length=MIN_FAILURE_REASON_LENGTH, max_length=MAX_FAILURE_REASON_LENGTH)
+
+
 class ChatterIgnored(EventBase):
     """The decision was ``chatter``, so the bot stayed quiet on purpose."""
 
@@ -862,6 +882,7 @@ Event = Annotated[
     | ResultDiscarded
     | PostIntended
     | PostConfirmed
+    | PostFailed
     | ChatterIgnored
     | ClarificationAsked
     | ClarificationAnswered

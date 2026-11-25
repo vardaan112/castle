@@ -58,6 +58,7 @@ from chatagent.domain.events import (
     IntakeSource,
     MessageReceived,
     PostConfirmed,
+    PostFailed,
     PostIntended,
     PostPart,
     RejectionReason,
@@ -146,6 +147,7 @@ from tests.builders import (
     make_named_tool_choice,
     make_outgoing_post,
     make_post_confirmed,
+    make_post_failed,
     make_post_intended,
     make_reaction,
     make_request,
@@ -198,6 +200,8 @@ EVENT_IDS: SearchStrategy[EventId] = USABLE_ID_TEXT.map(make_event_id)
 WORKER_IDS: SearchStrategy[WorkerId] = USABLE_ID_TEXT.map(make_worker_id)
 
 MODEL_CALL_IDS: SearchStrategy[ModelCallId] = USABLE_ID_TEXT.map(make_model_call_id)
+
+FAILURE_REASON_TEXTS: SearchStrategy[str] = st.text(min_size=1, max_size=120)
 
 POST_KEYS: SearchStrategy[PostKey] = USABLE_ID_TEXT.map(make_post_key)
 
@@ -1182,6 +1186,27 @@ def draw_post_confirmed(draw: st.DrawFn) -> PostConfirmed:
 
 
 @st.composite
+def draw_post_failed(draw: st.DrawFn) -> PostFailed:
+    """Draw a PostFailed naming the key the gateway refused and the reason it gave."""
+    base_values = draw(EVENT_BASE_VALUES)
+
+    post_key = draw(POST_KEYS)
+
+    reason = draw(FAILURE_REASON_TEXTS)
+
+    event = make_post_failed(
+        event_id=base_values.event_id,
+        chat_id=base_values.chat_id,
+        at=base_values.at,
+        causation_id=base_values.causation_id,
+        post_key=post_key,
+        reason=reason,
+    )
+
+    return event
+
+
+@st.composite
 def draw_chatter_ignored(draw: st.DrawFn) -> ChatterIgnored:
     """Draw a ChatterIgnored naming the message the bot stayed quiet about."""
     base_values = draw(EVENT_BASE_VALUES)
@@ -1310,6 +1335,8 @@ POST_INTENDED_EVENTS: SearchStrategy[PostIntended] = draw_post_intended()
 
 POST_CONFIRMED_EVENTS: SearchStrategy[PostConfirmed] = draw_post_confirmed()
 
+POST_FAILED_EVENTS: SearchStrategy[PostFailed] = draw_post_failed()
+
 CHATTER_IGNORED_EVENTS: SearchStrategy[ChatterIgnored] = draw_chatter_ignored()
 
 CLARIFICATION_ASKED_EVENTS: SearchStrategy[ClarificationAsked] = draw_clarification_asked()
@@ -1336,6 +1363,7 @@ ALL_EVENT_STRATEGIES: list[SearchStrategy[Event]] = [
     RESULT_DISCARDED_EVENTS,
     POST_INTENDED_EVENTS,
     POST_CONFIRMED_EVENTS,
+    POST_FAILED_EVENTS,
     CHATTER_IGNORED_EVENTS,
     CLARIFICATION_ASKED_EVENTS,
     CLARIFICATION_ANSWERED_EVENTS,

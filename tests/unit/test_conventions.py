@@ -1964,7 +1964,7 @@ def read_coverage_include_patterns() -> list[str]:
 
 
 def test_every_coverage_gate_pattern_matches_a_file_that_exists() -> None:
-    """Hold the coverage gates' include lists to the files on disk, in both directions.
+    """Hold every coverage-gate include pattern to a file that exists under `src/`.
 
     The adapters gate is a hand-written list of ten filenames, and a wrong name in it does not
     fail: measured, ``--include='*/adapters/clock_fake.py,*/adapters/NOSUCHFILE.py'`` exits 0 and

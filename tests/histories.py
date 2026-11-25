@@ -98,6 +98,7 @@ from tests.builders import (
     make_message_received,
     make_outgoing_post,
     make_post_confirmed,
+    make_post_failed,
     make_post_intended,
     make_request,
     make_request_amended,
@@ -1551,6 +1552,8 @@ ADVANCE_REQUEST = "advance_request"
 
 CONFIRM_POST = "confirm_post"
 
+FAIL_POST = "fail_post"
+
 ASK_CLARIFICATION = "ask_clarification"
 
 ANSWER_CLARIFICATION = "answer_clarification"
@@ -1565,6 +1568,7 @@ CHAT_STEP_TOKENS = [
     CREATE_REQUEST,
     ADVANCE_REQUEST,
     CONFIRM_POST,
+    FAIL_POST,
     ASK_CLARIFICATION,
     ANSWER_CLARIFICATION,
     EXPIRE_CLARIFICATION,
@@ -1578,6 +1582,7 @@ CHAT_STEP_WEIGHTS: dict[str, int] = {
     CREATE_REQUEST: 3,
     ADVANCE_REQUEST: 6,
     CONFIRM_POST: 3,
+    FAIL_POST: 1,
     ASK_CLARIFICATION: 2,
     ANSWER_CLARIFICATION: 1,
     EXPIRE_CLARIFICATION: 1,
@@ -2008,6 +2013,8 @@ def chat_level_step_tokens(walk: ChatWalk) -> list[str]:
 
     if pending_count > 0:
         tokens.append(CONFIRM_POST)
+
+        tokens.append(FAIL_POST)
 
     free_users = users_without_open_question(walk)
 
@@ -2720,6 +2727,39 @@ def draw_chat_confirm_post(draw: st.DrawFn, walk: ChatWalk, index: int) -> tuple
     return step
 
 
+def draw_chat_fail_post(draw: st.DrawFn, walk: ChatWalk, index: int) -> tuple[Event, ChatWalk]:
+    """Draw the gateway refusing a pending post for good, so the outbox gives up on its key."""
+    pending_keys = list(walk.pending_post_keys)
+
+    key_choices = st.sampled_from(pending_keys)
+
+    post_key = draw(key_choices)
+
+    arguments = build_chat_step_base(walk.chat_id, index)
+
+    event = make_post_failed(
+        **arguments,
+        post_key=post_key,
+        reason="the platform refused that text",
+    )
+
+    kept_keys: list[PostKey] = []
+
+    for one_key in walk.pending_post_keys:
+        if one_key == post_key:
+            continue
+
+        kept_keys.append(one_key)
+
+    kept_keys_tuple = tuple(kept_keys)
+
+    next_walk = replace(walk, pending_post_keys=kept_keys_tuple)
+
+    step = (event, next_walk)
+
+    return step
+
+
 def draw_chat_ask_clarification(
     draw: st.DrawFn, walk: ChatWalk, index: int
 ) -> tuple[Event, ChatWalk]:
@@ -2900,6 +2940,11 @@ def draw_chat_token_step(
         confirm_step = draw_chat_confirm_post(draw, walk, index)
 
         return confirm_step
+
+    if token == FAIL_POST:
+        failed_step = draw_chat_fail_post(draw, walk, index)
+
+        return failed_step
 
     if token == ASK_CLARIFICATION:
         ask_step = draw_chat_ask_clarification(draw, walk, index)

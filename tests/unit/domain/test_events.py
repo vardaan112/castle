@@ -25,6 +25,7 @@ from chatagent.domain.events import (
     IntakeDecided,
     MessageReceived,
     PostConfirmed,
+    PostFailed,
     PostIntended,
     RejectionReason,
     RequestAmended,
@@ -75,6 +76,7 @@ EXPECTED_EVENT_TYPE_NAMES = [
     "ResultDiscarded",
     "PostIntended",
     "PostConfirmed",
+    "PostFailed",
     "ChatterIgnored",
     "ClarificationAsked",
     "ClarificationAnswered",
@@ -553,6 +555,19 @@ def build_post_confirmed_arguments() -> dict[str, Any]:
     return arguments
 
 
+def build_post_failed_arguments() -> dict[str, Any]:
+    """Return a valid keyword argument set for PostFailed."""
+    arguments = build_base_event_arguments()
+
+    arguments["type"] = "PostFailed"
+
+    arguments["post_key"] = "request-1:1:full"
+
+    arguments["reason"] = "the platform refused that text"
+
+    return arguments
+
+
 def build_chatter_ignored_arguments() -> dict[str, Any]:
     """Return a valid keyword argument set for ChatterIgnored."""
     arguments = build_base_event_arguments()
@@ -625,6 +640,7 @@ EVENT_CASES: list[tuple[type[BaseModel], ArgumentBuilder]] = [
     (ResultDiscarded, build_result_discarded_arguments),
     (PostIntended, build_post_intended_arguments),
     (PostConfirmed, build_post_confirmed_arguments),
+    (PostFailed, build_post_failed_arguments),
     (ChatterIgnored, build_chatter_ignored_arguments),
     (ClarificationAsked, build_clarification_asked_arguments),
     (ClarificationAnswered, build_clarification_answered_arguments),
@@ -683,7 +699,7 @@ def test_event_union_holds_exactly_the_expected_types() -> None:
 
     assert extra_names == []
 
-    assert len(published_names) == 21
+    assert len(published_names) == 22
 
 
 def test_event_type_names_match_the_union_members() -> None:

@@ -96,6 +96,7 @@ CHAT_EVENTS: frozenset[str] = frozenset(
         "BurstCollected",
         "IntakeDecided",
         "PostConfirmed",
+        "PostFailed",
         "ChatterIgnored",
         "ClarificationAsked",
         "ClarificationAnswered",

@@ -172,6 +172,7 @@ EXPECTED_CHAT_STEP_TOKENS: list[str] = [
     "create_request",
     "advance_request",
     "confirm_post",
+    "fail_post",
     "ask_clarification",
     "answer_clarification",
     "expire_clarification",
@@ -241,6 +242,7 @@ CHAT_SITUATION_TOKENS: dict[str, list[str]] = {
         "ignore_chatter",
         "advance_request",
         "confirm_post",
+        "fail_post",
         "ask_clarification",
     ],
     ONE_OPEN_QUESTION: [
@@ -2421,7 +2423,7 @@ def test_no_two_posts_of_one_chat_share_a_post_key(history: ChatHistory) -> None
         seen_keys.append(one_event.post_key)
 
 
-def test_the_chat_token_list_is_the_ten_steps_this_file_expects() -> None:
+def test_the_chat_token_list_is_the_eleven_steps_this_file_expects() -> None:
     """The chat-level token universe, transcribed by hand rather than read back."""
     sorted_tokens = sorted(CHAT_STEP_TOKENS)
 
@@ -2429,7 +2431,7 @@ def test_the_chat_token_list_is_the_ten_steps_this_file_expects() -> None:
 
     assert sorted_tokens == sorted_expected
 
-    assert len(CHAT_STEP_TOKENS) == 10
+    assert len(CHAT_STEP_TOKENS) == 11
 
 
 def test_the_chat_weight_table_covers_exactly_the_chat_tokens() -> None:

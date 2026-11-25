@@ -97,6 +97,7 @@ from chatagent.domain.events import (
     IntakeDecided,
     MessageReceived,
     PostConfirmed,
+    PostFailed,
     PostIntended,
     RequestAmended,
     RequestCancelled,
@@ -334,6 +335,8 @@ class ChatState(BaseModel):
 
     failure_reasons: dict[RequestIdField, FailureReason]
 
+    failed_posts: dict[PostKeyField, str]
+
     @property
     def pending_in_order(self) -> tuple[PostIntended, ...]:
         """Return the posts still waiting to be confirmed, oldest intention first.
@@ -465,6 +468,7 @@ class _StateChanges(TypedDict, total=False):
     bot_messages: dict[MessageId, PostKey]
     settled_messages: dict[MessageId, datetime]
     failure_reasons: dict[RequestId, FailureReason]
+    failed_posts: dict[PostKey, str]
 
 
 def _results_after_transition(
@@ -854,6 +858,44 @@ def _post_intended_changes(state: ChatState, event: PostIntended) -> _StateChang
     return changes
 
 
+def _post_failed_changes(state: ChatState, event: PostFailed) -> _StateChanges:
+    """Return the changes giving up on one post key the gateway refused permanently.
+
+    The key leaves ``pending_posts`` so delivery stops retrying it and the queue behind it moves
+    on, and the reason is kept in ``failed_posts`` so the log says why nothing was sent. The
+    request is not touched: a post that will never go out is not an answer that was never produced.
+
+    Args:
+        state: The state before the event.
+        event: The refusal, naming the key and the reason the gateway gave.
+
+    Returns:
+        The new pending posts and the new failed-post reasons.
+
+    Raises:
+        StateError: If the key is not pending, since there is nothing to give up on.
+    """
+    post_key = event.post_key
+
+    key_is_pending = post_key in state.pending_posts
+
+    if not key_is_pending:
+        missing_message = f"post {post_key} is not waiting to be sent"
+
+        raise StateError(missing_message)
+
+    new_pending_posts = _mapping_without(state.pending_posts, post_key)
+
+    new_failed_posts = _mapping_with(state.failed_posts, post_key, event.reason)
+
+    changes: _StateChanges = {
+        "pending_posts": new_pending_posts,
+        "failed_posts": new_failed_posts,
+    }
+
+    return changes
+
+
 def _post_confirmed_changes(state: ChatState, event: PostConfirmed) -> _StateChanges:
     """Return the changes a confirmation makes: the key moves, and the platform id is recorded.
 
@@ -1216,6 +1258,11 @@ def _changes_for_event(state: ChatState, event: Event) -> _StateChanges:
 
         return unblocked_changes
 
+    if isinstance(event, PostFailed):
+        failed_changes = _post_failed_changes(state, event)
+
+        return failed_changes
+
     request_changes = _request_event_changes(state, event)
 
     return request_changes
@@ -1313,6 +1360,8 @@ def empty(chat_id: ChatId) -> ChatState:
 
     no_failure_reasons: dict[RequestId, FailureReason] = {}
 
+    no_failed_posts: dict[PostKey, str] = {}
+
     empty_state = ChatState(
         chat_id=chat_id,
         version=no_events_applied,
@@ -1328,6 +1377,7 @@ def empty(chat_id: ChatId) -> ChatState:
         post_requests=no_post_requests,
         settled_messages=no_settled_messages,
         failure_reasons=no_failure_reasons,
+        failed_posts=no_failed_posts,
         bot_messages=no_bot_messages,
     )
 

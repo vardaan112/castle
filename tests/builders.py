@@ -57,6 +57,7 @@ from chatagent.domain.events import (
     IntakeDecided,
     MessageReceived,
     PostConfirmed,
+    PostFailed,
     PostIntended,
     RequestAmended,
     RequestCancelled,
@@ -837,6 +838,30 @@ def make_post_confirmed(
     return event
 
 
+def make_post_failed(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    post_key: str,
+    reason: str,
+) -> PostFailed:
+    """Return the event that gives up on one post key the gateway refused permanently."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "post_key": post_key,
+        "reason": reason,
+    }
+
+    event = PostFailed(**arguments)
+
+    return event
+
+
 def make_chatter_ignored(
     *,
     event_id: str,
@@ -955,6 +980,7 @@ EVENT_BUILDERS: dict[str, EventBuilder] = {
     "ResultDiscarded": make_result_discarded,
     "PostIntended": make_post_intended,
     "PostConfirmed": make_post_confirmed,
+    "PostFailed": make_post_failed,
     "ChatterIgnored": make_chatter_ignored,
     "ClarificationAsked": make_clarification_asked,
     "ClarificationAnswered": make_clarification_answered,

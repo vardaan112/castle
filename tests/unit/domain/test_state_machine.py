@@ -14,7 +14,7 @@ There are two matrices rather than one because a cell's answer is no longer a fu
 ``(state, event type)`` alone. Three of the event types are reports from a worker, and whether the
 request is *tracking* that worker decides the answer: an untracked report changes nothing in all
 seven states, while the same event from a tracked worker is a move in RUNNING and refused
-everywhere else. ``IDLE_MATRIX`` is the whole seven-by-twenty-one grid for a request tracking
+everywhere else. ``IDLE_MATRIX`` is the whole seven-by-twenty-two grid for a request tracking
 nothing, which is the shape every created request and every finished request has.
 ``BUSY_MATRIX`` is the four live states for a request tracking the one worker the canonical
 events come from.
@@ -53,6 +53,7 @@ from chatagent.domain.events import (
     IntakeDecided,
     MessageReceived,
     PostConfirmed,
+    PostFailed,
     PostIntended,
     PostPart,
     RequestAmended,
@@ -91,6 +92,7 @@ from tests.builders import (
     make_message_received,
     make_outgoing_post,
     make_post_confirmed,
+    make_post_failed,
     make_post_intended,
     make_request,
     make_request_amended,
@@ -159,6 +161,7 @@ EXPECTED_EVENT_TYPE_NAMES: list[str] = [
     "ResultDiscarded",
     "PostIntended",
     "PostConfirmed",
+    "PostFailed",
     "ChatterIgnored",
     "ClarificationAsked",
     "ClarificationAnswered",
@@ -170,6 +173,7 @@ EXPECTED_CHAT_EVENT_NAMES: list[str] = [
     "BurstCollected",
     "IntakeDecided",
     "PostConfirmed",
+    "PostFailed",
     "ChatterIgnored",
     "ClarificationAsked",
     "ClarificationAnswered",
@@ -307,6 +311,7 @@ IDLE_MATRIX_BY_EVENT_TYPE: dict[str, dict[RequestState, Expected]] = {
     "BurstCollected": expectation_for_every_state(VALUE_ERROR),
     "IntakeDecided": expectation_for_every_state(VALUE_ERROR),
     "PostConfirmed": expectation_for_every_state(VALUE_ERROR),
+    "PostFailed": expectation_for_every_state(VALUE_ERROR),
     "ChatterIgnored": expectation_for_every_state(VALUE_ERROR),
     "ClarificationAsked": expectation_for_every_state(VALUE_ERROR),
     "ClarificationAnswered": expectation_for_every_state(VALUE_ERROR),
@@ -387,6 +392,7 @@ BUSY_MATRIX_BY_EVENT_TYPE: dict[str, dict[RequestState, Expected]] = {
     "BurstCollected": expectation_for_live_states(VALUE_ERROR),
     "IntakeDecided": expectation_for_live_states(VALUE_ERROR),
     "PostConfirmed": expectation_for_live_states(VALUE_ERROR),
+    "PostFailed": expectation_for_live_states(VALUE_ERROR),
     "ChatterIgnored": expectation_for_live_states(VALUE_ERROR),
     "ClarificationAsked": expectation_for_live_states(VALUE_ERROR),
     "ClarificationAnswered": expectation_for_live_states(VALUE_ERROR),
@@ -1118,6 +1124,21 @@ def build_post_confirmed(request: Request) -> PostConfirmed:
     return event
 
 
+def build_post_failed(request: Request) -> PostFailed:
+    """Return a PostFailed for the request's chat."""
+    arguments = build_base_arguments(request)
+
+    post_key = f"{request.request_id}:{request.revision}:full"
+
+    event = make_post_failed(
+        **arguments,
+        post_key=post_key,
+        reason="the platform refused that text",
+    )
+
+    return event
+
+
 def build_chatter_ignored(request: Request) -> ChatterIgnored:
     """Return a ChatterIgnored for the request's chat."""
     arguments = build_base_arguments(request)
@@ -1185,6 +1206,7 @@ CANONICAL_BUILDERS: dict[str, CanonicalBuilder] = {
     "ResultDiscarded": build_result_discarded,
     "PostIntended": build_post_intended,
     "PostConfirmed": build_post_confirmed,
+    "PostFailed": build_post_failed,
     "ChatterIgnored": build_chatter_ignored,
     "ClarificationAsked": build_clarification_asked,
     "ClarificationAnswered": build_clarification_answered,
@@ -1306,7 +1328,7 @@ def test_terminal_and_non_terminal_state_lists_partition_every_state() -> None:
 
 
 def test_event_type_list_in_this_file_matches_the_event_union() -> None:
-    """The twenty-one event names this file reasons about are the union's own membership."""
+    """The twenty-two event names this file reasons about are the union's own membership."""
     published_names = list(EVENT_TYPE_NAMES)
 
     sorted_published = sorted(published_names)
@@ -1315,7 +1337,7 @@ def test_event_type_list_in_this_file_matches_the_event_union() -> None:
 
     assert sorted_published == sorted_expected
 
-    assert len(EXPECTED_EVENT_TYPE_NAMES) == 21
+    assert len(EXPECTED_EVENT_TYPE_NAMES) == 22
 
 
 def test_non_full_post_parts_are_every_part_the_union_allows_except_full() -> None:
@@ -1339,8 +1361,8 @@ def test_non_full_post_parts_are_every_part_the_union_allows_except_full() -> No
     assert "full" not in NON_FULL_POST_PARTS
 
 
-def test_chat_events_are_exactly_the_eight_chat_level_types() -> None:
-    """CHAT_EVENTS holds the eight types that address a chat rather than one request."""
+def test_chat_events_are_exactly_the_nine_chat_level_types() -> None:
+    """CHAT_EVENTS holds the nine types that address a chat rather than one request."""
     expected_chat_events = frozenset(EXPECTED_CHAT_EVENT_NAMES)
 
     assert expected_chat_events == CHAT_EVENTS
@@ -1358,7 +1380,7 @@ def test_telemetry_events_are_exactly_tool_called_and_result_discarded() -> None
 
 
 def test_request_events_are_every_type_that_is_not_chat_level() -> None:
-    """REQUEST_EVENTS and CHAT_EVENTS partition the twenty-one types between them."""
+    """REQUEST_EVENTS and CHAT_EVENTS partition the twenty-two types between them."""
     all_type_names = frozenset(EXPECTED_EVENT_TYPE_NAMES)
 
     overlapping_names = REQUEST_EVENTS & CHAT_EVENTS
@@ -1389,7 +1411,7 @@ def test_both_matrices_cover_every_pair_they_claim_to() -> None:
 
     assert sorted(idle_keys - idle_cases) == []
 
-    assert len(IDLE_MATRIX) == 147
+    assert len(IDLE_MATRIX) == 154
 
     busy_keys = set(BUSY_MATRIX.keys())
 
@@ -1399,7 +1421,7 @@ def test_both_matrices_cover_every_pair_they_claim_to() -> None:
 
     assert sorted(busy_keys - busy_cases) == []
 
-    assert len(BUSY_MATRIX) == 84
+    assert len(BUSY_MATRIX) == 88
 
 
 def test_transitions_covers_exactly_the_legal_pairs() -> None:
@@ -1509,7 +1531,7 @@ def assert_cell_is_decided(
 def test_every_pair_is_decided_for_a_request_with_no_worker(
     state: RequestState, event_type: str
 ) -> None:
-    """Each of the 147 pairs produces the exact request the idle table says, or an error."""
+    """Each of the 154 pairs produces the exact request the idle table says, or an error."""
     expectation = IDLE_MATRIX[(state, event_type)]
 
     request = build_request_in(state)
