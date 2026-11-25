@@ -266,7 +266,9 @@ async def deliver(
         except TransientSendError as transient_error:
             retry_hint = _retry_hint_for(transient_error)
 
-            paused = DeliveryOutcome(confirmations=tuple(confirmations), halted_by=retry_hint)
+            earned_so_far = tuple(confirmations)
+
+            paused = DeliveryOutcome(confirmations=earned_so_far, halted_by=retry_hint)
 
             return paused
         except RejectedSendError as rejected_error:
@@ -274,9 +276,9 @@ async def deliver(
                 post_key=one_post.post_key, reason=rejected_error.reason
             )
 
-            stopped = DeliveryOutcome(
-                confirmations=tuple(confirmations), halted_by=permanent_failure
-            )
+            earned = tuple(confirmations)
+
+            stopped = DeliveryOutcome(confirmations=earned, halted_by=permanent_failure)
 
             return stopped
 
@@ -288,6 +290,8 @@ async def deliver(
 
         post_index = post_index + 1
 
-    delivered = DeliveryOutcome(confirmations=tuple(confirmations), halted_by=None)
+    every_confirmation = tuple(confirmations)
+
+    delivered = DeliveryOutcome(confirmations=every_confirmation, halted_by=None)
 
     return delivered

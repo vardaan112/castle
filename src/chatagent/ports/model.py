@@ -227,7 +227,11 @@ def request_hash(request: ModelRequest) -> str:
     """
     rendered = canonical_json(request)
 
-    digest = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+    encoded = rendered.encode("utf-8")
+
+    hasher = hashlib.sha256(encoded)
+
+    digest = hasher.hexdigest()
 
     return digest
 

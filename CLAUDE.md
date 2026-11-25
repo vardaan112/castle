@@ -26,7 +26,7 @@ that no longer fits goes in full and something else gets tightened.
 | `make type` | `pyright` in strict mode |
 | `make imports` | `lint-imports`, the seven import contracts |
 | `make test` | `pytest` with branch coverage |
-| `make coverage` | the two coverage gates, over the data `make test` left behind |
+| `make coverage` | the five coverage gates, over the data `make test` left behind |
 | **`make check`** | lint + type + imports + test + coverage: the gate for every part |
 | `make deep` | the whole suite under the deep Hypothesis profile |
 
@@ -90,8 +90,8 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 
 ## Design conventions
 
-- `domain/` is pure: no I/O, no asyncio, no clock or random calls.
-- Never call `datetime.now()`, `uuid4()`, `random` or `asyncio.sleep` outside `adapters/`.
+- `domain/` is pure: no I/O, no asyncio, no clock or random calls. Never call `datetime.now()`,
+  `uuid4()`, `random` or `asyncio.sleep` outside `adapters/`.
 - Every state change is a new event type in `events.py`, a state machine row, and a test.
 - `ChatState.version` and the store's versions count **events applied**: an empty chat is 0.
 - Only `ChatActor` appends events or posts; workers and intake return values.
@@ -134,10 +134,9 @@ chained builtins such as `any`/`all`/`zip`), and blank lines between logical blo
 ## Banned calls outside `src/chatagent/adapters/`
 
 Enforced by `tests/unit/test_conventions.py`, which parses every file under `src/`, `tests/sim/`,
-`tests/scenarios/`, `tests/golden/`, and `builders.py`, `histories.py`, `strategies.py` and
-`outbox_harness.py` under `tests/` because other suites import them, with `ast`, resolving
-aliased, `from`-style, star and rebound imports
-(`tests/unit/` is not scanned):
+`tests/scenarios/` and `tests/golden/`, plus `builders.py`, `histories.py`, `strategies.py`,
+`outbox_harness.py` and `conftest.py` directly under `tests/`, with `ast`, resolving aliased,
+`from`-style, star and rebound imports (`tests/unit/` is deliberately not scanned):
 
 - `datetime.now`, `datetime.utcnow`, `datetime.today`, `date.today`
 - `time.time`, `time.time_ns`, `time.monotonic`, `time.monotonic_ns`, `time.perf_counter`,
@@ -176,18 +175,19 @@ inward. Only `app` and `cli` wire adapters. Seven `lint-imports` contracts in `p
 | only the actor appends events | `intake`, `workers`, `outbox` import no `ports.event_store` |
 | everything else depends inward | layers `app \| cli` > `actor` > `intake \| workers \| outbox` > `ports` > `domain`; no outward or sibling imports |
 
-Every `chatagent` subpackage must be named by at least one contract, and the "domain is pure
-(project)" contract must forbid `domain` from importing every other one; `test_conventions.py` reads `pyproject.toml` and fails when
-a new subpackage escapes both. `tests/conftest.py` fails any run in which `test_smoke_imports.py` or
+Every subpackage must be named by at least one contract, and "domain is pure (project)" must
+forbid `domain` importing every other; `test_conventions.py` reads `pyproject.toml` and fails when
+one escapes. A directory with no `__init__.py` is invisible to it and `test_smoke_imports.py`
+catches that, so neither guard is redundant. `tests/conftest.py` fails any run in which `test_smoke_imports.py` or
 `test_conventions.py` is renamed, ignored, skipped or fully deselected, unless the run is `-m live`
 or names its own paths.
 
 ## Sweep scope
 
 - **Fix what an honest mistake would cause.** Deliberate evasion is a known limit, not a defence:
-  `getattr` tricks with a computed attribute, `eval`, `exec` and reaching through `sys.modules` all
-  slip past an `ast` scanner, and the answer is to write the limit down, not to chase it.
-- **Keep tests proportional:** about 3 cases per rule, unless the rule has real branches.
+  `getattr` with a computed attribute, `eval`, `exec` and `sys.modules` all slip past an `ast`
+  scanner; write the limit down rather than chase it.
+- **Keep tests proportional:** ~3 cases per rule, unless it has real branches.
 
 ## Commits
 

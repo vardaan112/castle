@@ -1339,7 +1339,14 @@ def test_domain_purity_contract_forbids_every_other_subpackage() -> None:
 
 
 def test_every_subpackage_is_named_by_an_import_contract() -> None:
-    """Every subpackage must appear in some contract, so none is left unconstrained."""
+    """Every subpackage must appear in some contract, so none is left unconstrained.
+
+    A layered contract names its packages in ``layers`` rather than in ``source_modules`` or
+    ``forbidden_modules``, and reading only the latter two made this test stricter than the rule it
+    enforces: a subpackage whose only constraint is its layer was reported as constrained by
+    nothing. It failed closed, so nothing escaped, but the tempting repair was to add the name to a
+    ``forbidden_modules`` list where it did not belong.
+    """
     subpackage_names = collect_subpackage_names()
 
     contracts = load_import_contracts()
@@ -1356,6 +1363,14 @@ def test_every_subpackage_is_named_by_an_import_contract() -> None:
 
         for one_forbidden in forbidden_names:
             mentioned_names.add(one_forbidden)
+
+        layer_names = one_contract.get("layers", [])
+
+        for one_layer in layer_names:
+            for one_part in str(one_layer).split("|"):
+                stripped_part = one_part.strip()
+
+                mentioned_names.add("chatagent." + stripped_part)
 
     unconstrained_names: list[str] = []
 
@@ -1565,7 +1580,13 @@ def test_every_pydantic_model_in_the_package_is_frozen() -> None:
 
 SCANNED_TEST_DIRECTORY_NAMES = ["sim", "scenarios", "golden"]
 
-SCANNED_TEST_FILE_NAMES = ["builders.py", "histories.py", "strategies.py", "outbox_harness.py"]
+SCANNED_TEST_FILE_NAMES = [
+    "builders.py",
+    "histories.py",
+    "strategies.py",
+    "outbox_harness.py",
+    "conftest.py",
+]
 
 
 def find_scanned_test_roots() -> list[pathlib.Path]:
@@ -1686,8 +1707,23 @@ def test_bare_model_copy_is_allowed() -> None:
 
 
 def test_scanned_test_directories_have_no_violations() -> None:
-    """The simulation, scenario and golden test trees must be free of banned calls."""
+    """The simulation, scenario and golden test trees must be free of banned calls.
+
+    Each root is asserted to exist first, which its sibling for named files already did and this
+    one did not. ``rglob`` over a directory that is not there returns nothing without complaining,
+    so renaming or deleting ``tests/sim/`` would have left this test green while the scan it names
+    stopped happening — and the simulation is the tree whose determinism the scan exists to defend.
+    """
     scanned_roots = find_scanned_test_roots()
+
+    assert len(scanned_roots) == len(SCANNED_TEST_DIRECTORY_NAMES)
+
+    for one_root in scanned_roots:
+        missing_message = (
+            f"the scanned test tree {one_root} does not exist, so nothing in it was scanned"
+        )
+
+        assert one_root.is_dir(), missing_message
 
     found_violations: list[Violation] = []
 
@@ -1886,3 +1922,77 @@ def test_the_suite_treats_warnings_as_errors() -> None:
     )
 
     assert ignoring_filters == [], suppression_message
+
+
+def read_coverage_include_patterns() -> list[str]:
+    """Return every path pattern the Makefile's coverage gates include.
+
+    Returns:
+        One pattern per comma-separated entry, across all the gate's include lists.
+    """
+    this_file = pathlib.Path(__file__).resolve()
+
+    repo_root = this_file.parents[2]
+
+    makefile_path = repo_root / "Makefile"
+
+    makefile_text = makefile_path.read_text(encoding="utf-8")
+
+    patterns: list[str] = []
+
+    for one_line in makefile_text.splitlines():
+        marker = "--include='"
+
+        marker_at = one_line.find(marker)
+
+        if marker_at < 0:
+            continue
+
+        after_marker = one_line[marker_at + len(marker) :]
+
+        closing_quote = after_marker.find("'")
+
+        include_list = after_marker[:closing_quote]
+
+        for one_entry in include_list.split(","):
+            patterns.append(one_entry)
+
+    return patterns
+
+
+def test_every_coverage_gate_pattern_matches_a_file_that_exists() -> None:
+    """Hold the coverage gates' include lists to the files on disk, in both directions.
+
+    The adapters gate is a hand-written list of ten filenames, and a wrong name in it does not
+    fail: measured, ``--include='*/adapters/clock_fake.py,*/adapters/NOSUCHFILE.py'`` exits 0 and
+    reports 100% on the one file that matched, while a wholly bogus include exits 1. So a rename, a
+    deletion or a typo silently drops a file from the 100% bar and leaves the gate green — which is
+    exactly the "a bar a report merely asserts is a bar that silently slips" failure ``CLAUDE.md``
+    warns about, in the one gate that is a file list rather than a package glob.
+    """
+    patterns = read_coverage_include_patterns()
+
+    assert len(patterns) > 0, "the Makefile declares no coverage include patterns"
+
+    this_file = pathlib.Path(__file__).resolve()
+
+    repo_root = this_file.parents[2]
+
+    source_root = repo_root / "src"
+
+    unmatched: list[str] = []
+
+    for one_pattern in patterns:
+        suffix = one_pattern.removeprefix("*/")
+
+        matches = list(source_root.rglob(suffix))
+
+        if len(matches) == 0:
+            unmatched.append(one_pattern)
+
+    failure_message = (
+        f"these coverage gate patterns match no file under src/, so the files they were meant "
+        f"to hold at 100% are no longer in the gate: {unmatched}"
+    )
+
+    assert unmatched == [], failure_message

@@ -283,9 +283,16 @@ APOLOGY_WITHOUT_REASON = "Sorry, I couldn't finish this one. Ask again any time.
 """The apology for a FAILED request whose failure reason the state does not hold.
 
 No folded state reaches this: FAILED is entered only through a ``WorkerFailed``, and the fold
-records that event's reason, so a request in FAILED always has one. It is here because ``plan``
-must be total on any ``ChatState`` it is handed, including one built directly by a test, and
-because fabricating a reason would put a cause in the chat that nothing in the log supports.
+records that event's reason, so a request in FAILED always has one. It is here because ``plan`` is
+total on **every state a fold can produce** and a test may hand it one built directly, and because
+fabricating a reason would put a cause in the chat that nothing in the log supports.
+
+Totality is claimed for folded states, not for every object of the right shape: a hand-built state
+holding a deep, non-terminal request whose origin message is absent from ``messages`` raises a
+``KeyError`` from the status rule, and a naive ``now`` raises a ``TypeError``. Neither is reachable
+from a log — the fold refuses a request whose origin message it never received, and ``now`` comes
+from the injected clock — and both are recorded as limits rather than defended against, because a
+guard for either would be a branch no caller can reach under a 100% branch bar.
 """
 
 DEEP_COST_CLASS: CostClass = "deep"
