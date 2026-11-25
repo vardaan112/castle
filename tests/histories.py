@@ -44,6 +44,12 @@ originates twice; ``depends_on`` and ``replaces`` name only requests already cre
 chat; ``at`` rises strictly, because every event of a chat is stamped from one clock by its own
 step index; and no two posts share a ``post_key``.
 
+``include_posts=False`` on the chat walk gives the same walk with every step that would intend a
+post withheld, which is the shape the outbox harness drives: the outbox is the thing under test
+there, so every post in the run has to be one it decided rather than one the generator supplied.
+It changes nothing for a caller that leaves it alone, because it is a parameter of the strategy
+and never a draw inside it.
+
 Two honest limits. A ``ToolCalled`` drawn while a request is WAITING or QUEUED is rule-legal and
 physically impossible, since no worker has started: the chat walk inherits it from the request-level
 table above rather than keeping a second, quietly different copy of that table. And the
@@ -195,6 +201,15 @@ UNCHANGED_STEP_TOKENS = [
     UNTRACKED_WORKER_STEERED,
     AMEND_REJECTED,
 ]
+
+POST_INTENDING_TOKENS = [POST_PARTIAL, POST_FULL, POST_NEXT_CHUNK]
+"""Every step that builds a ``PostIntended``, which is what ``include_posts=False`` withholds.
+
+These three are the only places this module constructs that event, so the list is the whole answer
+to "which steps put a post in a history", and a test diffs it against the events the chat walk
+really builds rather than trusting this sentence. ``PostConfirmed`` needs no entry: its step is
+offered only while a post is pending, and nothing is pending once no post is ever intended.
+"""
 
 NO_WALK_WORKERS: tuple[WorkerId, ...] = ()
 
@@ -2586,10 +2601,56 @@ def tokens_without_a_blocked_unblock(
     return allowed_tokens
 
 
+def tokens_without_post_intentions(offered: list[str]) -> list[str]:
+    """Return the offered steps with every step that builds a ``PostIntended`` withheld.
+
+    This is not a legality rule and deliberately does not live in the rule table. Every step it
+    removes is perfectly legal where it was offered; a caller asking for a history with no posts in
+    it is choosing a *subset* of the legal walks, which is what the outbox harness needs: it wants
+    to decide every post itself, from the same state the real outbox would see, and a post the
+    generator put there would be a post nothing decided. Keeping it out of
+    ``chat_request_step_tokens`` is what lets a test keep diffing that table against the rules
+    ``ChatState`` enforces, in both directions, with no exception for this option.
+
+    What is left is never empty. ``legal_step_tokens`` opens with the telemetry and untracked-report
+    steps in every state, so withholding all three post steps still leaves at least five, and the
+    weighted draw below it always has something to sample.
+
+    Args:
+        offered: The steps that are legal here, in the order the legality table gave them.
+
+    Returns:
+        The same steps in the same order, less the ones that would intend a post.
+    """
+    allowed_tokens: list[str] = []
+
+    for one_token in offered:
+        token_intends_a_post = one_token in POST_INTENDING_TOKENS
+
+        if token_intends_a_post:
+            continue
+
+        allowed_tokens.append(one_token)
+
+    return allowed_tokens
+
+
 def draw_chat_advance_request(
-    draw: st.DrawFn, walk: ChatWalk, index: int
+    draw: st.DrawFn, walk: ChatWalk, index: int, include_posts: bool = True
 ) -> tuple[Event, ChatWalk]:
-    """Draw one legal request-level step for one of the chat's requests."""
+    """Draw one legal request-level step for one of the chat's requests.
+
+    Args:
+        draw: Hypothesis' draw function, taken from the enclosing composite strategy.
+        walk: Where the chat currently stands.
+        index: Which step of the chat walk this is, counted from one.
+        include_posts: Whether a step that intends a post may be drawn. False withholds the three,
+            and draws nothing extra to decide it, so a run with it left at True takes exactly the
+            same draws it always did.
+
+    Returns:
+        The event for that step, beside the walk it leaves behind.
+    """
     request_count = len(walk.requests)
 
     highest_index = request_count - 1
@@ -2602,7 +2663,12 @@ def draw_chat_advance_request(
 
     offered_tokens = chat_request_step_tokens(chosen.walk)
 
-    available_tokens = tokens_without_a_blocked_unblock(walk, chosen, offered_tokens)
+    unblocked_tokens = tokens_without_a_blocked_unblock(walk, chosen, offered_tokens)
+
+    available_tokens = unblocked_tokens
+
+    if not include_posts:
+        available_tokens = tokens_without_post_intentions(unblocked_tokens)
 
     weighted_choices = weighted_tokens(available_tokens, CHAT_REQUEST_STEP_WEIGHTS)
 
@@ -2783,7 +2849,7 @@ def draw_chat_expire_clarification(
 
 
 def draw_chat_token_step(
-    draw: st.DrawFn, walk: ChatWalk, index: int, token: str
+    draw: st.DrawFn, walk: ChatWalk, index: int, token: str, include_posts: bool = True
 ) -> tuple[Event, ChatWalk]:
     """Draw one named chat-level step, and say where the chat lands afterwards.
 
@@ -2792,6 +2858,10 @@ def draw_chat_token_step(
         walk: Where the chat currently stands.
         index: Which step of the chat walk this is, counted from one.
         token: Which chat-level step to build, as the tokens above name them.
+        include_posts: Whether an ``advance_request`` step may intend a post. It reaches only that
+            one branch, because the other nine chat-level steps build no post. A caller that names
+            ``confirm_post`` with it False is building a step its own token table would not have
+            offered, and gets the confirmation it asked for.
 
     Returns:
         The event for that step, beside the walk it leaves behind.
@@ -2822,7 +2892,7 @@ def draw_chat_token_step(
         return create_step
 
     if token == ADVANCE_REQUEST:
-        advance_step = draw_chat_advance_request(draw, walk, index)
+        advance_step = draw_chat_advance_request(draw, walk, index, include_posts)
 
         return advance_step
 
@@ -2846,8 +2916,26 @@ def draw_chat_token_step(
     return expire_step
 
 
-def draw_chat_step(draw: st.DrawFn, walk: ChatWalk, index: int) -> tuple[Event, ChatWalk]:
-    """Draw one legal chat-level step, weighted towards the ones that make progress."""
+def draw_chat_step(
+    draw: st.DrawFn, walk: ChatWalk, index: int, include_posts: bool = True
+) -> tuple[Event, ChatWalk]:
+    """Draw one legal chat-level step, weighted towards the ones that make progress.
+
+    The chat-level token table is used unfiltered even when posts are withheld, and that is not an
+    oversight. ``confirm_post`` is the only chat-level step that touches a post, and the table
+    offers it only while this chat has one pending; with the three post steps withheld nothing is
+    ever intended, so nothing is ever pending, so the step is never on offer. Filtering it here
+    would be a branch no walk could reach, which is worse than the sentence that says why.
+
+    Args:
+        draw: Hypothesis' draw function, taken from the enclosing composite strategy.
+        walk: Where the chat currently stands.
+        index: Which step of the chat walk this is, counted from one.
+        include_posts: Whether a step that intends a post may be drawn.
+
+    Returns:
+        The event for that step, beside the walk it leaves behind.
+    """
     available_tokens = chat_level_step_tokens(walk)
 
     weighted_choices = weighted_tokens(available_tokens, CHAT_STEP_WEIGHTS)
@@ -2856,7 +2944,7 @@ def draw_chat_step(draw: st.DrawFn, walk: ChatWalk, index: int) -> tuple[Event, 
 
     token = draw(token_choices)
 
-    step = draw_chat_token_step(draw, walk, index, token)
+    step = draw_chat_token_step(draw, walk, index, token, include_posts)
 
     return step
 
@@ -2918,11 +3006,24 @@ def build_chat_history(walk: ChatWalk, events: tuple[Event, ...]) -> ChatHistory
 
 
 @st.composite
-def draw_chat_history(draw: st.DrawFn) -> ChatHistory:
+def draw_chat_history(draw: st.DrawFn, include_posts: bool = True) -> ChatHistory:
     """Draw one chat's legal history: a bounded walk over the chat-level rule table.
+
+    ``include_posts`` is a parameter of the strategy rather than something drawn inside it, so a
+    run that leaves it at True makes exactly the draws this walk has always made and the
+    derandomized stream the gate runs is unchanged. The flag is checked in Python, never sampled.
 
     Args:
         draw: Hypothesis' draw function, supplied by the composite decorator.
+        include_posts: Whether a step that intends a post may be drawn. False gives a legal history
+            carrying no ``PostIntended`` and, as a consequence rather than as a second rule, no
+            ``PostConfirmed`` either: a request can still be created, queued, run, amended,
+            cancelled, failed and left holding an answer in READY, and nothing in it has decided to
+            post anything. That is what the outbox harness walks, because it is the outbox's job to
+            make every one of those decisions and a post the generator put there would be a post
+            nothing decided. A request therefore never reaches POSTED in such a history, so the two
+            steps that only POSTED allows — a later chunk and a rejected late amendment — do not
+            appear either.
 
     Returns:
         The history, carrying the facts the walk expects a fold over it to agree with.
@@ -2942,7 +3043,7 @@ def draw_chat_history(draw: st.DrawFn) -> ChatHistory:
     for index in range(step_count):
         step_index = index + 1
 
-        one_event, walk = draw_chat_step(draw, walk, step_index)
+        one_event, walk = draw_chat_step(draw, walk, step_index, include_posts)
 
         collected_events.append(one_event)
 
@@ -2954,6 +3055,16 @@ def draw_chat_history(draw: st.DrawFn) -> ChatHistory:
 
 
 CHAT_HISTORIES: SearchStrategy[ChatHistory] = draw_chat_history()
+
+POSTLESS_CHAT_HISTORIES: SearchStrategy[ChatHistory] = draw_chat_history(include_posts=False)
+"""The uniform chat walk with every post withheld, which is what the outbox harness drives.
+
+It is a separate strategy object rather than a flag on the one above because a strategy is chosen
+once per property and a history either has posts in it or does not. The forced spines
+(``BUSY_CHAT_HISTORIES`` and the two below) deliberately have no postless form: each one exists to
+*force* a particular posted shape, so withholding its posts would leave it forcing a spine it can
+no longer walk.
+"""
 
 
 @st.composite

@@ -1375,8 +1375,10 @@ def unblockable(state: ChatState) -> tuple[RequestId, ...]:
     on a dependency that has already finished, and it is unblocked only once every one of them
     has. Spec section 4 says "last dependency posted" and section 9's release rule holds an answer
     while a dependency is "not POSTED", so a dependent of a cancelled or failed request is
-    unblocked here and would still be held there; that contradiction belongs to the outbox part and
-    is recorded rather than decided here.
+    unblocked here and would be held for ever there. **Part 3.1 decided that contradiction the same
+    way this function does**: the release rule reads "not terminal", because a dependency that will
+    never post would otherwise leave a request that was unblocked here, worked on and answered with
+    its answer withheld for all time and nothing in the log saying why.
 
     The walk is over ``request_order``, which is kept in seq order, so the ids come back in seq
     order, and no two of them share a seq because the fold refuses a request at a position
