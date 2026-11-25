@@ -1,5 +1,10 @@
 """The fake market's two promises: the same bar every time, and never a bar from after as_of."""
 
+import asyncio
+import json
+import os
+import subprocess
+import sys
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
@@ -90,7 +95,11 @@ def test_the_fixture_covers_the_eight_named_symbols() -> None:
 
 
 async def test_two_instances_return_the_same_bars() -> None:
-    """Determinism across instances is what lets a replay be free: no instance holds a series."""
+    """Determinism across instances is what lets a replay be free: no instance holds a series.
+
+    This one cannot fail while ``FakeMarket`` carries no instance state, and it is kept as the
+    statement of that: the test that can fail is the cross-process one below.
+    """
     first_market = FakeMarket()
 
     second_market = FakeMarket()
@@ -105,7 +114,71 @@ async def test_two_instances_return_the_same_bars() -> None:
 
     assert from_first == from_second
 
-    assert len(from_first) > 0
+
+PRICE_PROBE_SOURCE = """
+import asyncio
+import json
+import sys
+from datetime import UTC, date, datetime
+
+from chatagent.adapters.market_fake import BAR_CLOSE_HOUR_UTC, FakeMarket
+
+
+async def main():
+    market = FakeMarket()
+
+    bars = await market.get_price_history(
+        "NVDA",
+        date(2024, 6, 3),
+        date(2024, 6, 14),
+        datetime(2024, 6, 14, BAR_CLOSE_HOUR_UTC, 0, tzinfo=UTC),
+    )
+
+    closes = []
+
+    for one_bar in bars:
+        closes.append(one_bar.close)
+
+    sys.stdout.write(json.dumps(closes))
+
+
+asyncio.run(main())
+"""
+
+
+def test_the_same_bars_come_back_from_a_fresh_process_under_another_hash_seed() -> None:
+    """A price must not depend on anything that varies between interpreters.
+
+    Two earlier parts recorded that their determinism claims were same-process only and named this
+    as the fix. A builtin ``hash`` anywhere under the price derivation would pass every in-process
+    test and fail here, because ``PYTHONHASHSEED`` changes it between runs.
+    """
+    market = FakeMarket()
+
+    bars = asyncio.run(market.get_price_history("NVDA", A_WINDOW_START, A_FRIDAY, A_FRIDAY_CLOSE))
+
+    closes_here: list[float] = []
+
+    for one_bar in bars:
+        closes_here.append(one_bar.close)
+
+    probe_environment = dict(os.environ)
+
+    probe_environment["PYTHONHASHSEED"] = "12345"
+
+    completed = subprocess.run(
+        [sys.executable, "-c", PRICE_PROBE_SOURCE],
+        capture_output=True,
+        text=True,
+        env=probe_environment,
+        check=True,
+    )
+
+    closes_there = json.loads(completed.stdout)
+
+    assert closes_there == closes_here
+
+    assert len(closes_here) > 0
 
 
 async def test_the_same_call_twice_returns_the_same_bars() -> None:

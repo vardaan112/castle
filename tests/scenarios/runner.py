@@ -16,9 +16,10 @@ no voice in the chat. All three are deterministic.
 
 ``UPDATE_GOLDEN=1`` rewrites the files instead of comparing them.
 
-**A run that ended healthily is held to the nine invariants of spec section 11 before it is handed
-back**, so a scenario cannot pass its golden while its own log breaks a rule. A run the actor died
-in is not: its log stops mid-flight, and the failure is the finding worth reporting.
+**A run that ended healthily is held to spec section 11's invariants and one house rule before
+it is handed back**, so a scenario cannot pass its golden while its own log breaks a rule. A run
+the actor died in is not: its log stops mid-flight, and the failure is the finding worth
+reporting.
 """
 
 import os
@@ -184,6 +185,13 @@ class ScenarioRun:
     rendered: str
 
     failure: BaseException | None
+
+    slots_held_at_the_end: int
+    """How many slots the chat still held the instant before it shut down.
+
+    Read before ``aclose``, because ``detach`` empties the held table for the chat: a test that
+    read it afterwards would compare nought to nought however badly the actor leaked.
+    """
 
     drain_rounds: int
 
@@ -494,11 +502,15 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
 
     actor.start()
 
+    held_at_the_end = 0
+
     try:
         await _play(scenario, clock, gateway, actor, labels)
 
         drain_rounds = await _drain(clock, actor)
     finally:
+        held_at_the_end = slots.held_count(SCENARIO_CHAT)
+
         await actor.aclose()
 
         await slots.aclose()
@@ -534,6 +546,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
         labels=labels,
         rendered=rendered,
         failure=actor.failure,
+        slots_held_at_the_end=held_at_the_end,
         drain_rounds=drain_rounds,
     )
 

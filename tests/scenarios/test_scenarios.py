@@ -1,4 +1,4 @@
-"""The ten scenarios of part 4.3: the first conversations this bot holds end to end.
+"""The eleven scenarios of part 4.3: the first conversations this bot holds end to end.
 
 Each one is a scripted timeline, a golden transcript, the invariants the runner holds its log to,
 and the handful of assertions its name promises. The golden is the part a person reads; the
@@ -392,7 +392,7 @@ async def test_cancel_mid_run() -> None:
 
     assert run.workers.cancelled == [run.workers.started[0].worker_id]
 
-    assert run.slots.held_count(SCENARIO_CHAT) == 0
+    assert run.slots_held_at_the_end == 0
 
 
 async def test_amend_mid_run_restart() -> None:
@@ -514,7 +514,7 @@ async def test_retry_then_success() -> None:
 
     assert run.state.requests[request_id].state == RequestState.POSTED
 
-    assert run.slots.held_count(SCENARIO_CHAT) == 0
+    assert run.slots_held_at_the_end == 0
 
 
 async def test_retries_exhausted_apology() -> None:
@@ -549,7 +549,7 @@ async def test_retries_exhausted_apology() -> None:
 
     assert intentions_for(run, request_id, "full") == []
 
-    assert run.slots.held_count(SCENARIO_CHAT) == 0
+    assert run.slots_held_at_the_end == 0
 
 
 async def test_dependency_waits() -> None:
@@ -1039,7 +1039,7 @@ async def test_five_overlap_one_waits() -> None:
 
         assert run.state.requests[one_request_id].state == RequestState.POSTED
 
-    assert run.slots.held_count(SCENARIO_CHAT) == 0
+    assert run.slots_held_at_the_end == 0
 
 
 async def test_a_reply_to_someone_elses_question_asks_a_new_one() -> None:

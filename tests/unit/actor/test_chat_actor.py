@@ -1089,6 +1089,59 @@ async def test_a_burst_closed_twice_while_it_is_classified_runs_one_classifier()
     await parts.slots.aclose()
 
 
+async def test_an_amendment_releases_the_old_slot_before_asking_for_the_new_one() -> None:
+    """The effects of one step run in the order the step returned them, not in any other.
+
+    An amendment to running work emits a cancellation and then a slot request. Run the other way
+    round, the chat asks for a slot while still holding the one it is about to give back, so a
+    chat at its cap would deadlock against itself. Nothing else in the suite notices the order:
+    reversing the effect loop leaves every other test green.
+    """
+    parts = build_parts()
+
+    trace: list[str] = []
+
+    slots = WatchedSlots(parts.slots, trace)
+
+    actor = build_actor(parts, slots=slots)
+
+    actor.start()
+
+    first_message = say(parts, actor, ALICE, LAST_YEAR)
+
+    await parts.clock.advance(0.5)
+
+    assert parts.slots.held_count(CHAT) == 1, "the first worker should still be running"
+
+    trace.clear()
+
+    amendment = parts.gateway.inject(
+        CHAT, make_user_id(ALICE), "make it five years instead", first_message
+    )
+
+    actor.submit(Incoming(message=amendment))
+
+    await parts.clock.advance(0.0)
+
+    await drain(parts, actor)
+
+    await actor.aclose()
+
+    await parts.slots.aclose()
+
+    assert "release" in trace, f"the amendment cancelled no worker: {trace}"
+
+    assert "slot" in trace, f"the amendment asked for no slot: {trace}"
+
+    release_index = trace.index("release")
+
+    slot_index = trace.index("slot")
+
+    assert release_index < slot_index, (
+        f"the slot was asked for before the old one came back: {trace}"
+    )
+
+
 async def test_cancelling_one_request_leaves_the_other_requests_worker_alone() -> None:
     """Only the named workers are cancelled, which is what keeps a chat's other answers coming."""
     parts = build_parts()

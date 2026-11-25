@@ -631,8 +631,18 @@ def chat_with_a_waiting_request(blocker_state: RequestState) -> Scenario:
             )
         )
 
+    built_state = state_from(events)
+
+    blocker_as_built = built_state.requests[RequestId(blocker_id)].state
+
+    assert blocker_as_built == blocker_state, (
+        f"this builder has no arm for a blocker in {blocker_state.name} and silently left it in "
+        f"{blocker_as_built.name}; a test asking for a state it does not build would pass "
+        f"vacuously"
+    )
+
     scenario = Scenario(
-        state=state_from(events),
+        state=built_state,
         message_ids=(MessageId("msg-0"), MessageId("msg-1")),
         request_id=RequestId(waiter_id),
         worker_id=None,

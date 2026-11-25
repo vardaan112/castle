@@ -2,6 +2,7 @@ from datetime import timedelta
 
 import pytest
 from hypothesis import given
+from hypothesis import strategies as st
 
 from chatagent.actor.decide import (
     DEFAULT_MAX_ATTEMPTS,
@@ -70,7 +71,10 @@ from tests.builders import (
     make_tool_call_record,
 )
 from tests.conftest import slow_property
-from tests.unit.actor.input_strategies import draw_state_and_input
+from tests.unit.actor.input_strategies import (
+    NOW_OFFSETS_IN_SECONDS,
+    draw_state_and_input,
+)
 from tests.unit.actor.scenarios import (
     ALICE,
     BOB,
@@ -1815,8 +1819,75 @@ def test_no_step_decides_one_post_key_twice(
         assert one_key not in state.pending_posts
 
 
+QUEUEING_COST_CLASSES = ("quick", "deep")
+
+
+@st.composite
+def draw_queueing_case(draw: st.DrawFn) -> tuple[ChatState, ActorInput, float]:
+    """Draw a state and an input that between them really do put a request into QUEUED.
+
+    The broad strategy almost never does. Measured over its own 40-example budget, every example
+    left the queue exactly as it found it, so the property that reads the move compared two empty
+    sets and could not fail. This strategy draws only the three routes into QUEUED that this part
+    can take, which is what gives that property something to judge.
+    """
+    route = draw(st.sampled_from(["created", "restarted", "retried", "unblocked"]))
+
+    cost_class = draw(st.sampled_from(QUEUEING_COST_CLASSES))
+
+    offset_s = draw(st.sampled_from(NOW_OFFSETS_IN_SECONDS))
+
+    if route == "created":
+        message_count = draw(st.integers(min_value=2, max_value=4))
+
+        sender = draw(st.sampled_from([ALICE, BOB]))
+
+        scenario = chat_with_messages(message_count, sender)
+
+        built = decision("new", cost_class=cost_class)
+
+        return (scenario.state, resolved(scenario, built), offset_s)
+
+    if route == "restarted":
+        running_state = draw(st.sampled_from([RequestState.RUNNING, RequestState.READY]))
+
+        scenario = chat_with_request_in(running_state)
+
+        assert scenario.request_id is not None
+
+        built = decision("amend", target_request_id=scenario.request_id, cost_class=cost_class)
+
+        return (scenario.state, resolved(scenario, built), offset_s)
+
+    if route == "unblocked":
+        finished_state = draw(st.sampled_from([RequestState.POSTED, RequestState.CANCELLED]))
+
+        scenario = chat_with_a_waiting_request(finished_state)
+
+        return (scenario.state, Tick(), offset_s)
+
+    scenario = chat_with_request_in(RequestState.RUNNING)
+
+    assert scenario.request_id is not None
+
+    assert scenario.worker_id is not None
+
+    retry_reason: FailureReason = draw(st.sampled_from(["timeout", "rate_limited", "server_error"]))
+
+    errored = WorkerErrored(
+        request_id=scenario.request_id,
+        revision=make_revision(1),
+        worker_id=scenario.worker_id,
+        attempt=1,
+        reason=retry_reason,
+        retry_after=None,
+    )
+
+    return (scenario.state, errored, offset_s)
+
+
 @slow_property
-@given(drawn=draw_state_and_input())
+@given(drawn=draw_queueing_case())
 def test_no_request_reaches_the_queue_without_a_slot_being_asked_for(
     drawn: tuple[ChatState, ActorInput, float],
 ) -> None:
@@ -1845,6 +1916,37 @@ def test_no_request_reaches_the_queue_without_a_slot_being_asked_for(
     slotted = slotted_request_ids(step)
 
     assert newly_queued <= slotted
+
+
+@slow_property
+@given(drawn=draw_queueing_case())
+def test_the_queueing_strategy_really_reaches_the_queue(
+    drawn: tuple[ChatState, ActorInput, float],
+) -> None:
+    """The property beside this one is worthless if nothing it draws ever queues a request.
+
+    This is the guard against that returning silently: it asserts the case itself, once per
+    example, so a strategy that stopped reaching QUEUED would fail here rather than leave the
+    property quietly comparing two empty sets.
+    """
+    state, actor_input, offset_s = drawn
+
+    now = START + timedelta(seconds=offset_s)
+
+    step = decide(state, actor_input, now, CONFIG, SeededIdGen(SEED), NO_DELIVERY_RUNNING)
+
+    queued_before = queued_request_ids(state)
+
+    after = state
+
+    for one_event in step.events:
+        after = after.apply(one_event)
+
+    queued_after = queued_request_ids(after)
+
+    newly_queued = queued_after - queued_before
+
+    assert len(newly_queued) > 0
 
 
 @slow_property

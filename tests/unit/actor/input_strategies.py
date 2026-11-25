@@ -6,7 +6,7 @@ draws passes while every rule above that line is broken. So an input that names 
 from the state most of the time, and an input that names messages draws them from the state's own
 messages.
 
-``FOREIGN_SHARE`` is the share kept deliberately wrong, because the rejection arms are rules too: a
+One id in seven is drawn deliberately wrong, because the rejection arms are rules too: a
 slot for a request that has since finished and a report from a worker that lost its race are both
 ordinary traffic, and a step that mishandled them would be a crash in production.
 """
@@ -65,9 +65,6 @@ the common case. The weight is a repeated token drawn with ``sampled_from``, whi
 ``tests/histories.py`` already uses, because ``st.floats`` is **not** uniform: it favours special
 values such as 0.0 heavily, and a measured ``roll < 0.15`` produced two thirds foreign ids.
 """
-
-FOREIGN_SHARE = FOREIGN_WEIGHT / (KNOWN_WEIGHT + FOREIGN_WEIGHT)
-"""The intended share of deliberately wrong ids, which a test asserts the draws stay near."""
 
 FOREIGN_REQUEST_ID = make_request_id("req-not-in-this-chat")
 

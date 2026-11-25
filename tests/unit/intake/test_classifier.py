@@ -528,10 +528,10 @@ def test_the_tool_spec_matches_its_golden_for_an_empty_ledger() -> None:
 def collect_schema_keywords(node: Any, path: str, found: list[str]) -> None:
     """Walk a schema and record every keyword it uses, checking each one's value shape.
 
-    This is the draft 2020-12 constraint for each keyword that appears, written out, rather than
-    the published meta-schema: ``jsonschema`` is not a dependency of this project and
-    ``pyproject.toml`` is not this part's file. What it does check is every rule the meta-schema
-    states for these eight keywords, plus the provider's narrower limits on top.
+    The published meta-schema is checked separately, by the test below that calls
+    ``Draft202012Validator``. This walk exists for what the meta-schema cannot judge: the
+    provider's narrower subset, which admits only these eight keywords and limits their values
+    further than the draft does.
     """
     assert isinstance(node, dict), f"{path} is not a schema object"
 
@@ -541,8 +541,9 @@ def collect_schema_keywords(node: Any, path: str, found: list[str]) -> None:
         found.append(one_keyword)
 
         assert one_keyword in SUPPORTED_SCHEMA_KEYWORDS, (
-            f"{path} uses the JSON Schema keyword {one_keyword!r}, which Anthropic's documented "
-            f"strict-tool-use subset does not list as supported"
+            f"{path} uses the JSON Schema keyword {one_keyword!r}, which this schema is not "
+            f"built to emit; every keyword it does emit was confirmed against the provider's "
+            f"documented subset"
         )
 
     if "type" in node_keys:
