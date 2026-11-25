@@ -35,6 +35,7 @@ from chatagent.actor.effects import (
     RequestSlot,
     RunIntakeModel,
     StartWorker,
+    SteerWorker,
     WakeAt,
 )
 from chatagent.actor.inputs import (
@@ -46,6 +47,7 @@ from chatagent.actor.inputs import (
     SlotGranted,
     WorkerErrored,
     WorkerReported,
+    WorkerSteeredInput,
 )
 from chatagent.domain.chat_state import ChatState, unblockable
 from chatagent.domain.decisions import IntakeDecision
@@ -69,6 +71,7 @@ from chatagent.domain.events import (
     ToolCalled,
     WorkerFailed,
     WorkerStarted,
+    WorkerSteered,
 )
 from chatagent.domain.ids import (
     FIRST_REVISION,
@@ -101,6 +104,7 @@ from chatagent.ports.ids import IdGen
 
 __all__ = [
     "DEFAULT_MAX_ATTEMPTS",
+    "DEFAULT_RESTART_THRESHOLD_S",
     "RETRYABLE_FAILURE_REASONS",
     "RETRY_BACKOFF_SECONDS",
     "ActorConfig",
@@ -109,6 +113,14 @@ __all__ = [
 ]
 
 DEFAULT_MAX_ATTEMPTS = 3
+
+DEFAULT_RESTART_THRESHOLD_S = 5.0
+"""How old a run has to be before an amendment is worth steering rather than restarting.
+
+Spec section 8's number. Below it the run has cost almost nothing, so throwing it away and asking
+the new question cleanly beats carrying a conversation that was built around the old one; the tool
+cache means the restart re-reads nothing.
+"""
 
 RETRYABLE_FAILURE_REASONS: frozenset[FailureReason] = frozenset(
     ["rate_limited", "server_error", "timeout"]
@@ -125,6 +137,8 @@ RETRY_BACKOFF_SECONDS = 0.0
 """The wait before a retry when the platform named none, which part 6.5 replaces with a backoff."""
 
 AMEND_IN_PLACE: AmendMode = "in_place"
+
+AMEND_STEER: AmendMode = "steer"
 
 AMEND_RESTART: AmendMode = "restart"
 
@@ -144,6 +158,8 @@ class ActorConfig:
     outbox: OutboxConfig
 
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
+
+    restart_threshold_s: float = DEFAULT_RESTART_THRESHOLD_S
 
 
 @dataclass(frozen=True)
@@ -227,11 +243,11 @@ def _sorted_worker_ids(request: Request) -> tuple[WorkerId, ...]:
     """Return a request's live worker ids in one fixed order.
 
     ``active_workers`` is a frozenset, so iterating it walks the ids in hash order, which differs
-    between processes. Sorting makes ``CancelWorkers`` the same value on every run, which is what
-    ``decide``'s determinism means.
+    between processes. Sorting makes ``CancelWorkers`` and ``SteerWorker`` the same value on every
+    run, which is what ``decide``'s determinism means.
 
     Args:
-        request: The request whose workers are being cancelled.
+        request: The request whose workers an effect is about to name.
 
     Returns:
         The live worker ids, ascending.
@@ -533,19 +549,97 @@ def _create_fresh_request(
     _create_request(run, decision, origin, request_id, None, now, ids)
 
 
+def _tickers_are_a_subset(new_spec: RequestSpec, old_spec: RequestSpec) -> bool:
+    """Report whether the amended question asks about no symbol the running one did not.
+
+    This is the whole safety argument for steering. A running worker has already fetched and
+    reasoned about the symbols the old spec named, so an amendment that names a subset of them is
+    one it holds the data for. An amendment that *adds* a symbol is one it holds nothing for, and
+    a steered worker would answer the new question while silently ignoring the new symbol.
+
+    An empty new set is a subset of every set, so a question that names no symbol at all can be
+    steered: there is nothing the worker would have to have fetched.
+
+    Args:
+        new_spec: What the amendment asks for.
+        old_spec: What the running worker was started on.
+
+    Returns:
+        True when every symbol the amendment names was already being worked on.
+    """
+    old_tickers: list[str] = []
+
+    for one_ticker in old_spec.tickers:
+        old_tickers.append(one_ticker)
+
+    for one_ticker in new_spec.tickers:
+        ticker_is_already_being_worked_on = one_ticker in old_tickers
+
+        if not ticker_is_already_being_worked_on:
+            return False
+
+    every_ticker_was_already_named = True
+
+    return every_ticker_was_already_named
+
+
+def _mode_for_a_running_request(
+    run: _Run, target: Request, new_spec: RequestSpec, now: datetime, threshold_s: float
+) -> AmendMode:
+    """Return whether an amendment to a running request is steered into it or starts it again.
+
+    Both halves must hold, and they cut opposite ways. The symbols must be a subset, because that
+    is the only thing that makes the work done so far usable at all. And the run must be at least
+    ``threshold_s`` old, because a run younger than that has cost almost nothing and a clean
+    restart on the new question beats a conversation steered away from the old one.
+
+    The age is measured from the latest ``WorkerStarted``, which a running request always has and
+    which a steer deliberately does not reset: a second steer measures the same run.
+
+    Args:
+        run: The step being decided, whose state holds when this run started.
+        target: The running request.
+        new_spec: What the amendment asks for.
+        now: The time the amendment is being decided at.
+        threshold_s: How old the run must be for a steer to be worth it.
+
+    Returns:
+        ``steer`` when the work can be carried over, ``restart`` otherwise.
+    """
+    tickers_fit = _tickers_are_a_subset(new_spec, target.spec)
+
+    if not tickers_fit:
+        return AMEND_RESTART
+
+    started_at = run.state.started_at[target.request_id]
+
+    run_age = now - started_at
+
+    keep_window = timedelta(seconds=threshold_s)
+
+    run_is_worth_keeping = run_age >= keep_window
+
+    if not run_is_worth_keeping:
+        return AMEND_RESTART
+
+    return AMEND_STEER
+
+
 def _amend_live_request(
     run: _Run,
     target: Request,
     decision: IntakeDecision,
     burst: tuple[ChatMessage, ...],
     now: datetime,
+    config: ActorConfig,
     ids: IdGen,
 ) -> None:
-    """Take an amendment to a request that has not been posted, in place or by starting again.
+    """Take an amendment to a request that has not been posted: in place, steered, or started again.
 
-    A request that has not started yet only needs its spec replaced. One that is running or
-    holding an answer has work that the new question invalidates, so the work is thrown away and
-    the request goes back in the queue. Steering a running worker instead arrives in part 6.3.
+    A request that has not started yet only needs its spec replaced. A running one is steered when
+    the work already done can be carried over and restarted when it cannot. One holding an answer
+    is always restarted: the answer was written against the old question, and there is no run left
+    to steer.
 
     Args:
         run: The step being decided.
@@ -553,6 +647,7 @@ def _amend_live_request(
         decision: What intake concluded, which carries the new question.
         burst: The messages the amendment arrived in.
         now: The time to stamp the event and freeze the market data at.
+        config: The tunables, which carry how old a run must be to be worth steering.
         ids: Where the event id comes from.
     """
     new_spec = RequestSpec(
@@ -569,7 +664,14 @@ def _amend_live_request(
     if work_must_be_thrown_away:
         mode = AMEND_RESTART
 
+    request_is_running = target.state == RequestState.RUNNING
+
+    if request_is_running:
+        mode = _mode_for_a_running_request(run, target, new_spec, now, config.restart_threshold_s)
+
     state_before = target.state
+
+    new_revision = next_revision(target.revision)
 
     amendment = RequestAmended(
         event_id=ids.new_event_id(),
@@ -577,7 +679,7 @@ def _amend_live_request(
         at=now,
         causation_id=run.caused_by(),
         request_id=target.request_id,
-        new_revision=next_revision(target.revision),
+        new_revision=new_revision,
         new_spec=new_spec,
         amend_message_id=burst[-1].message_id,
         mode=mode,
@@ -590,7 +692,17 @@ def _amend_live_request(
     worker_count = len(worker_ids)
 
     if worker_count > 0:
-        run.add_effect(CancelWorkers(request_id=target.request_id, worker_ids=worker_ids))
+        if mode == AMEND_STEER:
+            run.add_effect(
+                SteerWorker(
+                    request_id=target.request_id,
+                    worker_ids=worker_ids,
+                    spec=new_spec,
+                    revision=new_revision,
+                )
+            )
+        else:
+            run.add_effect(CancelWorkers(request_id=target.request_id, worker_ids=worker_ids))
 
     _requeue_slot(run, target.request_id, state_before, NO_DELAY)
 
@@ -652,6 +764,7 @@ def _apply_amendment(
     decision: IntakeDecision,
     burst: tuple[ChatMessage, ...],
     now: datetime,
+    config: ActorConfig,
     ids: IdGen,
 ) -> None:
     """Carry out an amendment, by where the request it names has got to.
@@ -666,6 +779,7 @@ def _apply_amendment(
         decision: What intake concluded.
         burst: The messages the amendment arrived in.
         now: The time to stamp the events at.
+        config: The tunables, which carry how old a run must be to be worth steering.
         ids: Where the event and request ids come from.
     """
     target_id = decision.target_request_id
@@ -694,7 +808,7 @@ def _apply_amendment(
 
         return
 
-    _amend_live_request(run, target, decision, burst, now, ids)
+    _amend_live_request(run, target, decision, burst, now, config, ids)
 
 
 def _apply_cancellation(
@@ -773,6 +887,7 @@ def _apply_decision(
     decision: IntakeDecision,
     burst: tuple[ChatMessage, ...],
     now: datetime,
+    config: ActorConfig,
     ids: IdGen,
 ) -> None:
     """Carry out whatever intake concluded about one burst.
@@ -786,6 +901,7 @@ def _apply_decision(
         decision: What intake concluded.
         burst: The messages it concluded that about.
         now: The time to stamp the events at.
+        config: The tunables, which carry how old a run must be to be worth steering.
         ids: Where the event and request ids come from.
     """
     kind = decision.kind
@@ -801,7 +917,7 @@ def _apply_decision(
         return
 
     if kind == "amend":
-        _apply_amendment(run, decision, burst, now, ids)
+        _apply_amendment(run, decision, burst, now, config, ids)
 
         return
 
@@ -907,10 +1023,12 @@ def _on_burst_closed(
 
     run.add_event(decided)
 
-    _apply_decision(run, outcome.decision, burst, now, ids)
+    _apply_decision(run, outcome.decision, burst, now, config, ids)
 
 
-def _on_intake_resolved(run: _Run, actor_input: IntakeResolved, now: datetime, ids: IdGen) -> None:
+def _on_intake_resolved(
+    run: _Run, actor_input: IntakeResolved, now: datetime, config: ActorConfig, ids: IdGen
+) -> None:
     """Record the classifier's decision about a burst and carry it out.
 
     **The source follows the call id rather than the input's name.** ``IntakeDecided`` requires the
@@ -923,6 +1041,7 @@ def _on_intake_resolved(run: _Run, actor_input: IntakeResolved, now: datetime, i
         run: The step being decided.
         actor_input: The decision, the burst it is about and the call that produced it.
         now: The time to stamp the events at.
+        config: The tunables, which carry how old a run must be to be worth steering.
         ids: Where the event and request ids come from.
     """
     burst = _burst_messages(run.state, actor_input.message_ids)
@@ -954,7 +1073,7 @@ def _on_intake_resolved(run: _Run, actor_input: IntakeResolved, now: datetime, i
 
     run.add_event(decided)
 
-    _apply_decision(run, actor_input.decision, burst, now, ids)
+    _apply_decision(run, actor_input.decision, burst, now, config, ids)
 
 
 def _on_slot_granted(run: _Run, actor_input: SlotGranted, now: datetime, ids: IdGen) -> None:
@@ -1098,6 +1217,51 @@ def _on_worker_reported(run: _Run, actor_input: WorkerReported, now: datetime, i
     _requeue_slot(run, actor_input.request_id, state_before, NO_DELAY)
 
 
+def _on_worker_steered(
+    run: _Run, actor_input: WorkerSteeredInput, now: datetime, ids: IdGen
+) -> None:
+    """Record that a running worker has taken an amendment on, or drop a stale acknowledgement.
+
+    The acknowledgement travels from the worker's tool boundary to this queue, and the chat can
+    move while it is in flight: the request may have been cancelled, amended again or answered by
+    a sibling worker by the time it arrives. Every one of those makes the acknowledgement out of
+    date rather than wrong, so it is dropped, which is also what keeps the event the state machine
+    would refuse from ever being appended.
+
+    Args:
+        run: The step being decided.
+        actor_input: The acknowledgement, naming the worker and the revision it is now answering.
+        now: The time to stamp the event at.
+        ids: Where the event id comes from.
+    """
+    target = run.state.requests.get(actor_input.request_id)
+
+    if target is None:
+        return
+
+    worker_is_still_live = actor_input.worker_id in target.active_workers
+
+    if not worker_is_still_live:
+        return
+
+    steer_is_current = actor_input.revision == target.revision
+
+    if not steer_is_current:
+        return
+
+    steered = WorkerSteered(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        request_id=actor_input.request_id,
+        revision=actor_input.revision,
+        worker_id=actor_input.worker_id,
+    )
+
+    run.add_event(steered)
+
+
 def _on_worker_errored(
     run: _Run, actor_input: WorkerErrored, now: datetime, config: ActorConfig, ids: IdGen
 ) -> None:
@@ -1107,6 +1271,11 @@ def _on_worker_errored(
     rather than the number the worker reports, because that ledger is what the next
     ``WorkerStarted`` is checked against; and the reason has to be one a second attempt could
     survive, since spending an attempt on a malformed request only delays the apology.
+
+    **A failure at an older revision overrides both.** Steering keeps the running worker, so that
+    worker may give up on a question the chat has already moved off, and ending the request there
+    would apologise for a revision nobody ever attempted. The answer path fences such a report as
+    stale; this is the same fence for the failure path.
 
     The slot is asked for only when the fold really did put the request back in the queue. A
     failure from one of two hedged workers leaves the other running, so there is nothing to
@@ -1131,6 +1300,11 @@ def _on_worker_errored(
     reason_is_retryable = actor_input.reason in RETRYABLE_FAILURE_REASONS
 
     will_retry = budget_remains and reason_is_retryable
+
+    failure_is_stale = actor_input.revision < target.revision
+
+    if failure_is_stale:
+        will_retry = True
 
     state_before = target.state
 
@@ -1393,7 +1567,7 @@ def decide(
         _on_burst_closed(run, actor_input, now, config, ids)
 
     elif isinstance(actor_input, IntakeResolved):
-        _on_intake_resolved(run, actor_input, now, ids)
+        _on_intake_resolved(run, actor_input, now, config, ids)
 
     elif isinstance(actor_input, SlotGranted):
         _on_slot_granted(run, actor_input, now, ids)
@@ -1403,6 +1577,9 @@ def decide(
 
     elif isinstance(actor_input, WorkerErrored):
         _on_worker_errored(run, actor_input, now, config, ids)
+
+    elif isinstance(actor_input, WorkerSteeredInput):
+        _on_worker_steered(run, actor_input, now, ids)
 
     elif isinstance(actor_input, DeliveryFinished):
         _on_delivery_finished(run, actor_input, now, ids)

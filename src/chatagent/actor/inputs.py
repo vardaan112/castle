@@ -1,9 +1,9 @@
-"""The eight things that can arrive in a chat actor's inbox, as one closed union.
+"""The nine things that can arrive in a chat actor's inbox, as one closed union.
 
 Each input names where its work came from rather than what should happen next: the gateway reports
 a message, the debounce timer reports a closed window, intake reports a decision, the scheduler
-reports a slot, a worker reports an answer or a failure, the timer ticks and a delivery finishes.
-What to do about any of them is ``decide``'s judgment, not the input's.
+reports a slot, a worker reports an answer, a failure or a steer it has taken on, the timer ticks
+and a delivery finishes. What to do about any of them is ``decide``'s judgment, not the input's.
 
 They are frozen dataclasses rather than Pydantic models because they never leave the process: one
 is built by the actor's own caller and read by ``decide`` in the same call, so there is nothing to
@@ -29,6 +29,7 @@ __all__ = [
     "Tick",
     "WorkerErrored",
     "WorkerReported",
+    "WorkerSteeredInput",
 ]
 
 
@@ -119,6 +120,23 @@ class WorkerErrored:
 
 
 @dataclass(frozen=True)
+class WorkerSteeredInput:
+    """A running worker read an amendment off its queue and is now answering the new revision.
+
+    It arrives when the steer is really applied, at a tool boundary, rather than when it was
+    handed over: a worker that answers the old question before it reads its queue sends nothing,
+    and its stale answer is discarded on the revision it reports. The name ends in ``Input``
+    because ``WorkerSteered`` is the event this becomes, and the two live side by side.
+    """
+
+    request_id: RequestId
+
+    revision: Revision
+
+    worker_id: WorkerId
+
+
+@dataclass(frozen=True)
 class Tick:
     """A timer the actor set has come due, so every deadline is worth looking at again.
 
@@ -141,10 +159,11 @@ type ActorInput = (
     | SlotGranted
     | WorkerReported
     | WorkerErrored
+    | WorkerSteeredInput
     | Tick
     | DeliveryFinished
 )
-"""One thing that arrived in the actor's inbox, in the eight shapes it can take.
+"""One thing that arrived in the actor's inbox, in the nine shapes it can take.
 
 The union carries no discriminator field, like the other in-process unions in this system: it is
 built by the actor and narrowed by ``decide`` with ``isinstance`` in the same call, so a tag would

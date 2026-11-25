@@ -1,4 +1,6 @@
+from dataclasses import dataclass
 from datetime import timedelta
+from typing import get_args
 
 import pytest
 from hypothesis import given
@@ -6,6 +8,7 @@ from hypothesis import strategies as st
 
 from chatagent.actor.decide import (
     DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RESTART_THRESHOLD_S,
     RETRYABLE_FAILURE_REASONS,
     ActorConfig,
     Step,
@@ -19,6 +22,7 @@ from chatagent.actor.effects import (
     RequestSlot,
     RunIntakeModel,
     StartWorker,
+    SteerWorker,
     WakeAt,
 )
 from chatagent.actor.inputs import (
@@ -31,13 +35,16 @@ from chatagent.actor.inputs import (
     Tick,
     WorkerErrored,
     WorkerReported,
+    WorkerSteeredInput,
 )
 from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.domain.chat_state import ChatState
 from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.events import (
+    FIRST_CHUNK_INDEX,
     AmendRejected,
     BurstCollected,
+    Event,
     FailureReason,
     IntakeDecided,
     PostConfirmed,
@@ -48,6 +55,7 @@ from chatagent.domain.events import (
     ResultDiscarded,
     WorkerFailed,
     WorkerStarted,
+    WorkerSteered,
 )
 from chatagent.domain.ids import (
     PostKey,
@@ -59,8 +67,9 @@ from chatagent.domain.ids import (
     make_user_id,
     make_worker_id,
 )
+from chatagent.domain.messages import OutgoingPost
 from chatagent.domain.policy import WAKEUP_RESOLUTION, OutboxConfig
-from chatagent.domain.requests import RequestState
+from chatagent.domain.requests import RequestSpec, RequestState
 from chatagent.intake.rules import IntakeConfig
 from chatagent.outbox.outbox import DeliveryOutcome, PermanentFailure, RetryAfter
 from chatagent.workers.tools import ToolCallRecord
@@ -71,7 +80,10 @@ from tests.builders import (
     make_tool_call_record,
 )
 from tests.conftest import slow_property
+from tests.fakes.worker_fake import answer_for
+from tests.scenarios.invariants import ANSWERING_PARTS
 from tests.unit.actor.input_strategies import (
+    INPUT_KINDS,
     NOW_OFFSETS_IN_SECONDS,
     draw_state_and_input,
 )
@@ -167,13 +179,14 @@ def decision(
     question: str = "and over the last 5 years?",
     cost_class: str = "quick",
     depends_on: frozenset[str] = frozenset(),
+    tickers: tuple[str, ...] = ("NVDA",),
 ) -> IntakeDecision:
     """Return one intake decision, with the fields a test does not care about fixed."""
     built = make_intake_decision(
         kind=kind,
         target_request_id=target_request_id,
         standalone_question=question,
-        tickers=("NVDA",),
+        tickers=tickers,
         depends_on=depends_on,
         cost_class=cost_class,
         confidence="high",
@@ -668,6 +681,569 @@ def test_a_restart_of_ready_work_cancels_nothing() -> None:
     )
 
     assert effects_of(step, CancelWorkers) == []
+
+
+OLD_ENOUGH_S = DEFAULT_RESTART_THRESHOLD_S + 1.0
+
+TICKER_CASES: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
+    (("NVDA",), ("NVDA",), "steer"),
+    (("NVDA", "AMD"), ("NVDA",), "steer"),
+    (("NVDA", "AMD"), ("NVDA", "AMD"), "steer"),
+    (("NVDA",), (), "steer"),
+    (("NVDA",), ("NVDA", "AMD"), "restart"),
+    (("NVDA",), ("AMD",), "restart"),
+    ((), ("NVDA",), "restart"),
+]
+
+THRESHOLD_CASES: list[tuple[float, str]] = [
+    (0.0, "restart"),
+    (1.0, "restart"),
+    (DEFAULT_RESTART_THRESHOLD_S - 0.001, "restart"),
+    (DEFAULT_RESTART_THRESHOLD_S, "steer"),
+    (DEFAULT_RESTART_THRESHOLD_S + 0.001, "steer"),
+    (600.0, "steer"),
+]
+
+
+def amend_a_running_request(
+    running_tickers: tuple[str, ...],
+    amended_tickers: tuple[str, ...],
+    offset_s: float,
+    config: ActorConfig = CONFIG,
+) -> tuple[Scenario, Step]:
+    """Amend one running request, and hand back the scenario and the step it came to."""
+    scenario = chat_with_request_in(RequestState.RUNNING, tickers=running_tickers)
+
+    assert scenario.request_id is not None
+
+    step = run(
+        scenario.state,
+        resolved(
+            scenario,
+            decision("amend", target_request_id=scenario.request_id, tickers=amended_tickers),
+        ),
+        offset_s=offset_s,
+        config=config,
+    )
+
+    return (scenario, step)
+
+
+def only_amendment(step: Step) -> RequestAmended:
+    """Return the one amendment a step decided, failing when it decided none or several."""
+    amendments: list[RequestAmended] = []
+
+    for one_event in step.events:
+        if isinstance(one_event, RequestAmended):
+            amendments.append(one_event)
+
+    assert len(amendments) == 1
+
+    return amendments[0]
+
+
+@pytest.mark.parametrize(("running_tickers", "amended_tickers", "expected_mode"), TICKER_CASES)
+def test_a_running_request_is_steered_only_when_the_tickers_are_a_subset(
+    running_tickers: tuple[str, ...], amended_tickers: tuple[str, ...], expected_mode: str
+) -> None:
+    """The safety argument for steering: the run already fetched exactly these symbols.
+
+    An added symbol is one the running worker holds nothing about, so a steered answer would be
+    written as if the new symbol had been looked at. The run is old enough in every case here, so
+    the symbols are the only thing deciding.
+    """
+    _scenario, step = amend_a_running_request(running_tickers, amended_tickers, OLD_ENOUGH_S)
+
+    amendment = only_amendment(step)
+
+    assert amendment.mode == expected_mode
+
+
+@pytest.mark.parametrize(("offset_s", "expected_mode"), THRESHOLD_CASES)
+def test_a_running_request_is_steered_only_once_its_run_is_old_enough(
+    offset_s: float, expected_mode: str
+) -> None:
+    """A run younger than the threshold is cheap to throw away, so it is thrown away.
+
+    The symbols are identical in every case here, so the age is the only thing deciding, and the
+    threshold itself steers: the rule is "at least", not "more than".
+    """
+    _scenario, step = amend_a_running_request(("NVDA",), ("NVDA",), offset_s)
+
+    amendment = only_amendment(step)
+
+    assert amendment.mode == expected_mode
+
+
+def test_the_default_threshold_is_the_number_the_spec_fixes() -> None:
+    """Every other threshold test is relative to the constant, so only this holds the number itself.
+
+    Spec section 8 names five seconds, and a deployment that configures nothing gets the default,
+    so an edit to either would change what the bot does with nothing else failing.
+    """
+    spec_threshold_s = 5.0
+
+    assert spec_threshold_s == DEFAULT_RESTART_THRESHOLD_S
+
+    assert spec_threshold_s == CONFIG.restart_threshold_s
+
+    default_config = ActorConfig(intake=IntakeConfig(), outbox=OutboxConfig())
+
+    assert spec_threshold_s == default_config.restart_threshold_s
+
+
+def test_a_steered_run_is_steered_again_rather_than_restarted() -> None:
+    """A steer does not restart the clock, so a second amendment measures the same run.
+
+    It is the one path where the age and the revision have both already moved, and the run the
+    second steer has to reach is the one the first left in flight.
+    """
+    scenario, steered = steered_chat()
+
+    assert scenario.request_id is not None
+
+    ack_step = run(steered, steered_input(scenario), offset_s=OLD_ENOUGH_S)
+
+    acknowledged = folds_cleanly(steered, ack_step)
+
+    step = run(
+        acknowledged,
+        resolved(scenario, decision("amend", target_request_id=scenario.request_id)),
+        offset_s=OLD_ENOUGH_S + 1.0,
+    )
+
+    assert only_amendment(step).mode == "steer"
+
+    steers = effects_of(step, SteerWorker)
+
+    assert len(steers) == 1
+
+    assert steers[0].revision == 3
+
+    assert steers[0].worker_ids == (make_worker_id("wrk-one"),)
+
+    assert effects_of(step, CancelWorkers) == []
+
+    assert effects_of(step, RequestSlot) == []
+
+    folded = folds_cleanly(acknowledged, step)
+
+    assert folded.requests[scenario.request_id].state == RequestState.RUNNING
+
+    assert folded.requests[scenario.request_id].revision == 3
+
+
+def test_the_threshold_is_the_configured_one_and_not_a_number_in_the_code() -> None:
+    """A deployment that raises the threshold must really get the longer wait it asked for."""
+    patient = ActorConfig(
+        intake=IntakeConfig(),
+        outbox=OutboxConfig(ack_wait_s=ACK_WAIT_S, status_after_s=5.0),
+        max_attempts=DEFAULT_MAX_ATTEMPTS,
+        restart_threshold_s=60.0,
+    )
+
+    _scenario, step = amend_a_running_request(("NVDA",), ("NVDA",), 30.0, patient)
+
+    assert only_amendment(step).mode == "restart"
+
+    _later_scenario, later_step = amend_a_running_request(("NVDA",), ("NVDA",), 90.0, patient)
+
+    assert only_amendment(later_step).mode == "steer"
+
+
+def test_a_steer_hands_the_new_spec_to_the_running_worker_and_cancels_nothing() -> None:
+    """The run keeps going, so nothing is cancelled and no second slot is asked for."""
+    scenario, step = amend_a_running_request(("NVDA",), ("NVDA",), OLD_ENOUGH_S)
+
+    assert scenario.request_id is not None
+
+    steers = effects_of(step, SteerWorker)
+
+    assert len(steers) == 1
+
+    only_steer = steers[0]
+
+    assert only_steer.request_id == scenario.request_id
+
+    assert only_steer.worker_ids == (make_worker_id("wrk-one"),)
+
+    assert only_steer.revision == 2
+
+    assert only_steer.spec.question == "and over the last 5 years?"
+
+    assert only_steer.spec.tickers == ("NVDA",)
+
+    assert effects_of(step, CancelWorkers) == []
+
+    assert effects_of(step, RequestSlot) == []
+
+
+def test_a_steered_request_keeps_running_at_the_new_revision() -> None:
+    """A steer is the one amendment that leaves the work in flight, so the fold must agree."""
+    scenario, step = amend_a_running_request(("NVDA",), ("NVDA",), OLD_ENOUGH_S)
+
+    assert scenario.request_id is not None
+
+    folded = folds_cleanly(scenario.state, step)
+
+    steered = folded.requests[scenario.request_id]
+
+    assert steered.state == RequestState.RUNNING
+
+    assert steered.revision == 2
+
+    assert steered.active_workers == frozenset([make_worker_id("wrk-one")])
+
+
+def test_a_restart_of_a_running_request_still_cancels_and_requeues() -> None:
+    """The other half of the choice, pinned on the ticker reason rather than on the age."""
+    scenario, step = amend_a_running_request(("NVDA",), ("NVDA", "AMD"), OLD_ENOUGH_S)
+
+    assert scenario.request_id is not None
+
+    assert effects_of(step, SteerWorker) == []
+
+    cancellations = effects_of(step, CancelWorkers)
+
+    assert len(cancellations) == 1
+
+    assert cancellations[0].worker_ids == (make_worker_id("wrk-one"),)
+
+    slots = effects_of(step, RequestSlot)
+
+    assert len(slots) == 1
+
+    folded = folds_cleanly(scenario.state, step)
+
+    assert folded.requests[scenario.request_id].state == RequestState.QUEUED
+
+
+def test_a_steer_reaches_every_hedged_worker_in_sorted_order() -> None:
+    """Both halves of a hedged pair are on the old question, so both have to be told.
+
+    The order is pinned for the same reason ``CancelWorkers`` pins it: ``active_workers`` is a
+    frozenset, and an effect is a value a replay has to reproduce exactly.
+    """
+    scenario = chat_with_request_in(RequestState.RUNNING)
+
+    assert scenario.request_id is not None
+
+    hedged = scenario.state
+
+    for one_worker in ["wrk-aaa-hedge", "wrk-bbb-hedge"]:
+        hedge_step = run(
+            hedged,
+            SlotGranted(
+                request_id=scenario.request_id,
+                worker_id=make_worker_id(one_worker),
+                hedge=True,
+            ),
+        )
+
+        hedged = folds_cleanly(hedged, hedge_step)
+
+    step = run(
+        hedged,
+        resolved(scenario, decision("amend", target_request_id=scenario.request_id)),
+        offset_s=OLD_ENOUGH_S,
+    )
+
+    steers = effects_of(step, SteerWorker)
+
+    assert len(steers) == 1
+
+    assert steers[0].worker_ids == (
+        make_worker_id("wrk-aaa-hedge"),
+        make_worker_id("wrk-bbb-hedge"),
+        make_worker_id("wrk-one"),
+    )
+
+
+def test_a_hedge_that_starts_later_is_what_the_age_is_measured_from() -> None:
+    """``started_at`` is the latest start, so the pair is one run and the newer start rules.
+
+    The first worker started at the scenario's own start and the hedge thirty seconds later, so an
+    amendment at thirty-two seconds is two seconds into the run the chat is actually waiting on.
+    """
+    scenario = chat_with_request_in(RequestState.RUNNING)
+
+    assert scenario.request_id is not None
+
+    hedge_step = run(
+        scenario.state,
+        SlotGranted(
+            request_id=scenario.request_id,
+            worker_id=make_worker_id("wrk-hedge"),
+            hedge=True,
+        ),
+        offset_s=30.0,
+    )
+
+    hedged = folds_cleanly(scenario.state, hedge_step)
+
+    step = run(
+        hedged,
+        resolved(scenario, decision("amend", target_request_id=scenario.request_id)),
+        offset_s=32.0,
+    )
+
+    assert only_amendment(step).mode == "restart"
+
+
+@pytest.mark.parametrize("offset_s", [0.0, OLD_ENOUGH_S, 600.0])
+def test_an_amendment_to_ready_work_restarts_however_old_the_run_was(offset_s: float) -> None:
+    """A ready request holds an answer and no worker: there is no run left for a steer to reach."""
+    scenario = chat_with_request_in(RequestState.READY)
+
+    assert scenario.request_id is not None
+
+    step = run(
+        scenario.state,
+        resolved(scenario, decision("amend", target_request_id=scenario.request_id)),
+        offset_s=offset_s,
+    )
+
+    assert only_amendment(step).mode == "restart"
+
+    assert effects_of(step, SteerWorker) == []
+
+
+@pytest.mark.parametrize("target_state", [RequestState.WAITING, RequestState.QUEUED])
+def test_an_amendment_before_a_worker_starts_never_steers(target_state: RequestState) -> None:
+    """There is no run to steer before one starts, whatever the symbols and the clock say."""
+    if target_state == RequestState.WAITING:
+        scenario = chat_with_a_waiting_request(RequestState.QUEUED)
+    else:
+        scenario = chat_with_request_in(RequestState.QUEUED)
+
+    assert scenario.request_id is not None
+
+    step = run(
+        scenario.state,
+        resolved(scenario, decision("amend", target_request_id=scenario.request_id)),
+        offset_s=600.0,
+    )
+
+    assert only_amendment(step).mode == "in_place"
+
+    assert effects_of(step, SteerWorker) == []
+
+
+def steered_input(
+    scenario: Scenario, revision: int = 2, worker: str = "wrk-one"
+) -> WorkerSteeredInput:
+    """Return one worker's acknowledgement that it has applied a steer."""
+    assert scenario.request_id is not None
+
+    built = WorkerSteeredInput(
+        request_id=scenario.request_id,
+        revision=make_revision(revision),
+        worker_id=make_worker_id(worker),
+    )
+
+    return built
+
+
+def steered_chat() -> tuple[Scenario, ChatState]:
+    """Return a chat whose one request has been steered to revision 2 and is still running."""
+    scenario, step = amend_a_running_request(("NVDA",), ("NVDA",), OLD_ENOUGH_S)
+
+    steered = folds_cleanly(scenario.state, step)
+
+    return (scenario, steered)
+
+
+def test_a_worker_that_applied_a_steer_is_recorded_against_the_revision_it_took() -> None:
+    """The acknowledgement is what tells a steer that landed from one the worker never read."""
+    scenario, steered = steered_chat()
+
+    assert scenario.request_id is not None
+
+    step = run(steered, steered_input(scenario), offset_s=OLD_ENOUGH_S + 1.0)
+
+    assert event_types(step) == ["WorkerSteered"]
+
+    recorded = step.events[0]
+
+    assert isinstance(recorded, WorkerSteered)
+
+    assert recorded.request_id == scenario.request_id
+
+    assert recorded.revision == 2
+
+    assert recorded.worker_id == make_worker_id("wrk-one")
+
+    folded = folds_cleanly(steered, step)
+
+    assert folded.requests[scenario.request_id].state == RequestState.RUNNING
+
+    assert folded.requests[scenario.request_id].revision == 2
+
+
+FINAL_FAILURE_REASONS: list[FailureReason] = [
+    "bad_request",
+    "internal",
+    "budget_turns",
+    "budget_tokens",
+    "budget_wall",
+]
+
+
+@pytest.mark.parametrize("reason", FINAL_FAILURE_REASONS)
+def test_a_steered_run_that_gives_up_on_the_old_revision_does_not_end_the_request(
+    reason: FailureReason,
+) -> None:
+    """A steer keeps the run, so the run can give up on a question the chat has moved off.
+
+    Ending the request there would apologise for a revision nobody ever attempted. The reason is
+    one no retry could survive, which is exactly the case the budget alone would send to FAILED.
+    """
+    scenario, steered = steered_chat()
+
+    assert scenario.request_id is not None
+
+    errored = WorkerErrored(
+        request_id=scenario.request_id,
+        revision=make_revision(1),
+        worker_id=make_worker_id("wrk-one"),
+        attempt=1,
+        reason=reason,
+        retry_after=None,
+    )
+
+    step = run(steered, errored, offset_s=OLD_ENOUGH_S + 1.0)
+
+    assert event_types(step) == ["WorkerFailed"], "the chat said something about a dead revision"
+
+    failure = step.events[0]
+
+    assert isinstance(failure, WorkerFailed)
+
+    assert failure.will_retry is True
+
+    folded = folds_cleanly(steered, step)
+
+    assert folded.requests[scenario.request_id].state == RequestState.QUEUED
+
+    assert folded.requests[scenario.request_id].revision == 2
+
+    slots = effects_of(step, RequestSlot)
+
+    assert len(slots) == 1
+
+
+def test_a_running_run_that_gives_up_on_the_current_revision_still_ends_the_request() -> None:
+    """The fence is on the revision alone, so a final failure of the live question still fails."""
+    scenario = chat_with_request_in(RequestState.RUNNING)
+
+    assert scenario.request_id is not None
+
+    errored = WorkerErrored(
+        request_id=scenario.request_id,
+        revision=make_revision(1),
+        worker_id=make_worker_id("wrk-one"),
+        attempt=1,
+        reason="bad_request",
+        retry_after=None,
+    )
+
+    step = run(scenario.state, errored)
+
+    failure = step.events[0]
+
+    assert isinstance(failure, WorkerFailed)
+
+    assert failure.will_retry is False
+
+    folded = folds_cleanly(scenario.state, step)
+
+    assert folded.requests[scenario.request_id].state == RequestState.FAILED
+
+
+def test_a_steered_run_that_gives_up_past_the_budget_is_still_run_again() -> None:
+    """The amended question has never been attempted, so the old run's spent budget cannot end it.
+
+    A request whose attempts are all gone would otherwise be apologised for at a revision no
+    worker ever saw, which is the same hole from the budget's side rather than the reason's.
+    """
+    scenario, steered = steered_chat()
+
+    assert scenario.request_id is not None
+
+    spent = ActorConfig(
+        intake=IntakeConfig(),
+        outbox=OutboxConfig(ack_wait_s=ACK_WAIT_S, status_after_s=5.0),
+        max_attempts=1,
+    )
+
+    errored = WorkerErrored(
+        request_id=scenario.request_id,
+        revision=make_revision(1),
+        worker_id=make_worker_id("wrk-one"),
+        attempt=1,
+        reason="timeout",
+        retry_after=None,
+    )
+
+    step = run(steered, errored, offset_s=OLD_ENOUGH_S + 1.0, config=spent)
+
+    folded = folds_cleanly(steered, step)
+
+    assert folded.requests[scenario.request_id].state == RequestState.QUEUED
+
+
+def test_an_acknowledgement_for_a_request_this_chat_never_created_does_nothing() -> None:
+    """A steer acknowledged for a request the chat does not hold is dropped, not appended."""
+    _scenario, steered = steered_chat()
+
+    unknown = WorkerSteeredInput(
+        request_id=make_request_id("req-not-here"),
+        revision=make_revision(2),
+        worker_id=make_worker_id("wrk-one"),
+    )
+
+    step = run(steered, unknown, offset_s=OLD_ENOUGH_S + 1.0)
+
+    assert event_types(step) == []
+
+
+def test_an_acknowledgement_from_a_worker_that_is_no_longer_live_does_nothing() -> None:
+    """A run cancelled while its acknowledgement was in flight has nothing left to record."""
+    scenario, steered = steered_chat()
+
+    assert scenario.request_id is not None
+
+    cancel_step = run(
+        steered,
+        resolved(scenario, decision("cancel", target_request_id=scenario.request_id, question="")),
+        offset_s=OLD_ENOUGH_S,
+    )
+
+    cancelled = folds_cleanly(steered, cancel_step)
+
+    step = run(cancelled, steered_input(scenario), offset_s=OLD_ENOUGH_S + 1.0)
+
+    assert event_types(step) == []
+
+
+def test_an_acknowledgement_naming_a_worker_this_request_never_had_does_nothing() -> None:
+    """A worker id the request is not tracking is a report the state machine would ignore anyway."""
+    scenario, steered = steered_chat()
+
+    step = run(
+        steered, steered_input(scenario, worker="wrk-never-started"), offset_s=OLD_ENOUGH_S + 1.0
+    )
+
+    assert event_types(step) == []
+
+
+def test_an_acknowledgement_at_a_revision_the_chat_has_moved_off_does_nothing() -> None:
+    """A second amendment landed first, so the worker is acknowledging a question already gone."""
+    scenario, steered = steered_chat()
+
+    step = run(steered, steered_input(scenario, revision=1), offset_s=OLD_ENOUGH_S + 1.0)
+
+    assert event_types(step) == []
 
 
 def test_an_amendment_after_the_answer_is_rejected_and_becomes_a_follow_up() -> None:
@@ -1758,6 +2334,19 @@ def post_keys_of(step: Step) -> list[PostKey]:
     return keys
 
 
+def test_the_input_strategy_draws_every_shape_the_union_holds() -> None:
+    """A tenth input nobody taught the strategy would leave every property below drawing nine.
+
+    The union is the source of truth, and the strategy is held to its *size*: a kind whose name
+    the draw does not answer raises there, so the count is the whole of what can drift.
+    """
+    union_members = list(get_args(ActorInput.__value__))
+
+    assert len(INPUT_KINDS) == len(union_members)
+
+    assert len(INPUT_KINDS) == len(set(INPUT_KINDS))
+
+
 @slow_property
 @given(drawn=draw_state_and_input())
 def test_every_event_a_step_decides_folds_onto_the_state_it_was_decided_against(
@@ -1821,6 +2410,18 @@ def test_no_step_decides_one_post_key_twice(
 
 QUEUEING_COST_CLASSES = ("quick", "deep")
 
+STEERABLE_TICKERS = ("NVDA",)
+"""An amendment naming exactly what the running request already named, so symbols never stop it."""
+
+RESTARTING_TICKERS = ("NVDA", "AMD")
+"""An amendment naming a symbol the running request did not, which no run can be steered onto."""
+
+RESTART_REASONS = ("new_ticker", "young_run")
+"""The two independent reasons a running request is restarted rather than steered."""
+
+YOUNG_RUN_OFFSETS_IN_SECONDS = [0.0, 0.5, 1.0, 3.0]
+"""Times at which a run started at the scenario's own start is younger than the threshold."""
+
 
 @st.composite
 def draw_queueing_case(draw: st.DrawFn) -> tuple[ChatState, ActorInput, float]:
@@ -1856,7 +2457,22 @@ def draw_queueing_case(draw: st.DrawFn) -> tuple[ChatState, ActorInput, float]:
 
         assert scenario.request_id is not None
 
-        built = decision("amend", target_request_id=scenario.request_id, cost_class=cost_class)
+        amended_tickers = RESTARTING_TICKERS
+
+        if running_state == RequestState.RUNNING:
+            restart_reason = draw(st.sampled_from(RESTART_REASONS))
+
+            if restart_reason == "young_run":
+                amended_tickers = STEERABLE_TICKERS
+
+                offset_s = draw(st.sampled_from(YOUNG_RUN_OFFSETS_IN_SECONDS))
+
+        built = decision(
+            "amend",
+            target_request_id=scenario.request_id,
+            cost_class=cost_class,
+            tickers=amended_tickers,
+        )
 
         return (scenario.state, resolved(scenario, built), offset_s)
 
@@ -2214,3 +2830,327 @@ def test_a_finished_delivery_with_posts_left_asks_to_carry_on() -> None:
     )
 
     assert "Deliver" in effect_types(step)
+
+
+MAX_DRIVER_INPUTS = 40
+
+DRIVER_STEP_SECONDS = 1.0
+
+RUNNING_TICKER_SETS = [("NVDA",), ("NVDA", "AMD")]
+
+AMENDED_TICKER_SETS = [("NVDA",), ("NVDA", "AMD"), ("NVDA", "TSM"), ()]
+
+AMEND_OFFSETS_IN_SECONDS = [0.0, 1.0, 3.0, 5.0, 30.0, 600.0]
+
+
+@dataclass(frozen=True)
+class DrivenRun:
+    """One played-out amendment: the state it started from and every step it came to.
+
+    ``stale_endings`` is what the fences caught: an answer thrown away, or a failure the chat
+    refused to end the request on. Both are a run finishing at a revision the chat has left.
+    """
+
+    start: ChatState
+
+    steps: tuple[Step, ...]
+
+    stale_endings: tuple[Event, ...]
+
+    answers: tuple[PostIntended, ...]
+
+
+def _driven_worker_reported(effect: StartWorker) -> WorkerReported:
+    """Return the report the worker one ``StartWorker`` names would hand back.
+
+    The answer names the question and the revision it was written against, so a post carrying one
+    run's words under another run's stamp is legible rather than invisible.
+
+    Args:
+        effect: The start the step decided.
+
+    Returns:
+        A report at the revision that worker was started on, which is what a worker that was
+        never steered says.
+    """
+    written_answer = answer_for(effect.spec.question, effect.revision)
+
+    built = WorkerReported(
+        request_id=effect.request_id,
+        revision=effect.revision,
+        worker_id=effect.worker_id,
+        attempt=effect.attempt,
+        answer=written_answer,
+        model_call_id=None,
+        tool_calls=(),
+    )
+
+    return built
+
+
+def _stale_worker_reported(scenario: Scenario, spec: RequestSpec) -> WorkerReported:
+    """Return the revision 1 answer the run that was already going goes on to give.
+
+    Args:
+        scenario: The chat the run belongs to.
+        spec: The spec that run was started on, whose question its words quote.
+
+    Returns:
+        A report at revision 1 from the worker the scenario started.
+    """
+    assert scenario.request_id is not None
+
+    written_answer = answer_for(spec.question, make_revision(1))
+
+    built = WorkerReported(
+        request_id=scenario.request_id,
+        revision=make_revision(1),
+        worker_id=make_worker_id("wrk-one"),
+        attempt=1,
+        answer=written_answer,
+        model_call_id=None,
+        tool_calls=(),
+    )
+
+    return built
+
+
+def drive(state: ChatState, seeds: tuple[ActorInput, ...], offset_s: float) -> DrivenRun:
+    """Play some inputs and everything they lead to, until the chat asks for nothing more.
+
+    It is the actor's effect loop with the asynchrony taken out: a slot asked for is granted, a
+    worker started reports at the revision it was started on, and each step is a second later than
+    the one before so a release deadline can come due. No worker here ever reads a steer, which is
+    what makes every run's answer stale once an amendment has landed.
+
+    Args:
+        state: The chat to start from.
+        seeds: The inputs to play first, in order.
+        offset_s: How far past the scenario's start the first step is decided.
+
+    Returns:
+        The run, with every step and the discards and answers it produced.
+    """
+    pending: list[ActorInput] = []
+
+    for one_seed in seeds:
+        pending.append(one_seed)
+
+    step_request_id = state.request_order[0]
+
+    collected: list[Step] = []
+
+    stale_endings: list[Event] = []
+
+    answers: list[PostIntended] = []
+
+    current = state
+
+    worker_number = 0
+
+    played = 0
+
+    while len(pending) > 0 and played < MAX_DRIVER_INPUTS:
+        one_input = pending.pop(0)
+
+        elapsed_s = played * DRIVER_STEP_SECONDS
+
+        step_offset_s = offset_s + elapsed_s
+
+        step = run(current, one_input, offset_s=step_offset_s)
+
+        played = played + 1
+
+        collected.append(step)
+
+        standing_revision = current.requests[step_request_id].revision
+
+        for one_event in step.events:
+            if isinstance(one_event, ResultDiscarded) and one_event.revision < standing_revision:
+                stale_endings.append(one_event)
+
+            failure_was_fenced = (
+                isinstance(one_event, WorkerFailed)
+                and one_event.revision < standing_revision
+                and one_event.will_retry
+            )
+
+            if failure_was_fenced:
+                stale_endings.append(one_event)
+
+            if isinstance(one_event, PostIntended) and one_event.part in ANSWERING_PARTS:
+                answers.append(one_event)
+
+        current = folds_cleanly(current, step)
+
+        for one_effect in step.effects:
+            if isinstance(one_effect, RequestSlot):
+                worker_number = worker_number + 1
+
+                pending.append(
+                    SlotGranted(
+                        request_id=one_effect.request_id,
+                        worker_id=make_worker_id(f"wrk-driven-{worker_number}"),
+                        hedge=False,
+                    )
+                )
+
+            if isinstance(one_effect, StartWorker):
+                pending.append(_driven_worker_reported(one_effect))
+
+    driven = DrivenRun(
+        start=state,
+        steps=tuple(collected),
+        stale_endings=tuple(stale_endings),
+        answers=tuple(answers),
+    )
+
+    return driven
+
+
+@st.composite
+def draw_stale_result_case(draw: st.DrawFn) -> tuple[ChatState, tuple[ActorInput, ...], float]:
+    """Draw an amendment to a running worker that is bound to leave a stale answer behind.
+
+    It lands on both sides of both halves of the rule — the symbols are sometimes a subset and
+    sometimes not, the run sometimes older than the threshold and sometimes younger — so some
+    examples steer and some restart. The run that was already going then ends at revision 1 either
+    way, because it is given no chance to read a steer: sometimes with an answer, sometimes by
+    giving up for a reason no retry could survive.
+    """
+    running_tickers = draw(st.sampled_from(RUNNING_TICKER_SETS))
+
+    amended_tickers = draw(st.sampled_from(AMENDED_TICKER_SETS))
+
+    cost_class = draw(st.sampled_from(QUEUEING_COST_CLASSES))
+
+    offset_s = draw(st.sampled_from(AMEND_OFFSETS_IN_SECONDS))
+
+    scenario = chat_with_request_in(
+        RequestState.RUNNING, cost_class=cost_class, tickers=running_tickers
+    )
+
+    assert scenario.request_id is not None
+
+    built = decision(
+        "amend",
+        target_request_id=scenario.request_id,
+        cost_class=cost_class,
+        tickers=amended_tickers,
+    )
+
+    running_spec = scenario.state.requests[scenario.request_id].spec
+
+    old_run_ends: ActorInput = _stale_worker_reported(scenario, running_spec)
+
+    old_run_gives_up = draw(st.booleans())
+
+    if old_run_gives_up:
+        old_run_ends = WorkerErrored(
+            request_id=scenario.request_id,
+            revision=make_revision(1),
+            worker_id=make_worker_id("wrk-one"),
+            attempt=1,
+            reason=draw(st.sampled_from(FINAL_FAILURE_REASONS)),
+            retry_after=None,
+        )
+
+    seeds: tuple[ActorInput, ...] = (resolved(scenario, built), old_run_ends)
+
+    return (scenario.state, seeds, offset_s)
+
+
+@slow_property
+@given(drawn=draw_stale_result_case())
+def test_no_answer_at_an_old_revision_ever_posts(
+    drawn: tuple[ChatState, tuple[ActorInput, ...], float],
+) -> None:
+    """The guarantee this part exists for: the chat never states an answer it has moved off.
+
+    The stamp and the words are checked separately. A post's revision must be the one its request
+    stood at when the post was decided, which is spec section 11's invariant 2; and the words must
+    be the ones a worker wrote for *that* question at *that* revision, because a current stamp on
+    an old run's text is what a stamp check alone cannot see. Every driven answer names its own
+    question and revision, which is what makes the second check able to fail.
+    """
+    state, seeds, offset_s = drawn
+
+    driven = drive(state, seeds, offset_s)
+
+    current = state
+
+    for one_step in driven.steps:
+        for one_event in one_step.events:
+            post_says_something_about_a_request = (
+                isinstance(one_event, PostIntended) and one_event.part in ANSWERING_PARTS
+            )
+
+            if post_says_something_about_a_request:
+                assert isinstance(one_event, PostIntended)
+
+                request_id = one_event.request_id
+
+                assert request_id is not None
+
+                standing_revision = current.requests[request_id].revision
+
+                assert one_event.revision == standing_revision, (
+                    f"a {one_event.part} post for {request_id} was decided at revision "
+                    f"{one_event.revision} while the request stood at {standing_revision}"
+                )
+
+                post_carries_an_answer = (
+                    one_event.part == "full" and one_event.chunk_index == FIRST_CHUNK_INDEX
+                )
+
+                if post_carries_an_answer:
+                    standing_question = current.requests[request_id].spec.question
+
+                    posted_revision = one_event.revision
+
+                    assert posted_revision is not None
+
+                    expected_words = answer_for(standing_question, posted_revision)
+
+                    posted = one_event.payload
+
+                    assert isinstance(posted, OutgoingPost)
+
+                    assert expected_words in posted.text, (
+                        f"the answer posted for {request_id} at revision {one_event.revision} "
+                        f"carries the words of another question or another revision: "
+                        f"{posted.text!r}"
+                    )
+
+            current = current.apply(one_event)
+
+
+@slow_property
+@given(drawn=draw_stale_result_case())
+def test_the_stale_result_strategy_really_leaves_a_stale_answer_behind(
+    drawn: tuple[ChatState, tuple[ActorInput, ...], float],
+) -> None:
+    """The property beside this one is worthless if nothing it draws is ever stale.
+
+    Every example must fence exactly one revision 1 ending — a discarded answer, or a failure the
+    chat refused to end the request on — and must still answer exactly once at revision 2. A
+    strategy that stopped reaching the case fails here rather than leaving the property checking
+    posts that were never in danger.
+    """
+    state, seeds, offset_s = drawn
+
+    driven = drive(state, seeds, offset_s)
+
+    assert len(driven.stale_endings) == 1, (
+        f"this example fenced nothing, so nothing was ever stale: {driven.stale_endings}"
+    )
+
+    full_answers: list[PostIntended] = []
+
+    for one_answer in driven.answers:
+        if one_answer.part == "full":
+            full_answers.append(one_answer)
+
+    assert len(full_answers) == 1, "the chat did not end up answering exactly once"
+
+    assert full_answers[0].revision == 2

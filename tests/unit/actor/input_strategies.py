@@ -1,4 +1,4 @@
-"""A strategy over the eight actor inputs, drawn to be plausible for the state they arrive at.
+"""A strategy over the nine actor inputs, drawn to be plausible for the state they arrive at.
 
 An input drawn independently of the state tests almost nothing. A ``SlotGranted`` naming a request
 the chat never created only ever exercises the one line that drops it, and a property built on such
@@ -25,6 +25,7 @@ from chatagent.actor.inputs import (
     SlotGranted,
     Tick,
     WorkerReported,
+    WorkerSteeredInput,
 )
 from chatagent.actor.inputs import WorkerErrored as WorkerErroredInput
 from chatagent.domain.chat_state import ChatState, fold
@@ -92,6 +93,23 @@ COST_CLASSES: list[CostClass] = ["quick", "medium", "deep"]
 MAX_TOOL_CALLS = 2
 
 MAX_BURST_MESSAGES = 3
+
+INPUT_KINDS = [
+    "incoming",
+    "burst",
+    "intake",
+    "slot",
+    "reported",
+    "errored",
+    "steered",
+    "tick",
+    "delivery",
+]
+"""The kinds ``draw_actor_input_for`` chooses between, one per member of the input union.
+
+Named here rather than written inside the draw so a test can diff it against the union: a tenth
+input added without a kind would leave every property below drawing only nine.
+"""
 
 
 def state_of(history: ChatHistory) -> ChatState:
@@ -418,6 +436,45 @@ def draw_worker_errored_for(draw: st.DrawFn, state: ChatState) -> WorkerErroredI
 
 
 @st.composite
+def draw_worker_steered_for(draw: st.DrawFn, state: ChatState) -> WorkerSteeredInput:
+    """Draw a worker's acknowledgement that it has applied a steer.
+
+    The revision is drawn up to the one the request has reached, so the arm that drops an
+    acknowledgement the chat has moved off is reached as often as the one that records it.
+
+    Args:
+        draw: Hypothesis' draw function.
+        state: The chat the acknowledgement is drawn against.
+
+    Returns:
+        An acknowledgement the actor could receive.
+    """
+    request_id = draw(draw_request_id_for(state))
+
+    live_worker = live_worker_of(state, request_id)
+
+    worker_id = FOREIGN_WORKER_ID
+
+    if live_worker is not None:
+        id_source = draw(st.sampled_from(ID_SOURCE_TOKENS))
+
+        if id_source == "known":
+            worker_id = live_worker
+
+    ceiling = current_revision_of(state, request_id)
+
+    revision = draw(st.integers(min_value=1, max_value=ceiling))
+
+    acknowledgement = WorkerSteeredInput(
+        request_id=request_id,
+        revision=make_revision(revision),
+        worker_id=worker_id,
+    )
+
+    return acknowledgement
+
+
+@st.composite
 def draw_delivery_finished_for(draw: st.DrawFn, state: ChatState) -> DeliveryFinished:
     """Draw a delivery outcome shaped the way ``deliver`` really returns them.
 
@@ -539,7 +596,7 @@ def draw_incoming_for(draw: st.DrawFn, state: ChatState) -> Incoming:
 
 @st.composite
 def draw_actor_input_for(draw: st.DrawFn, state: ChatState) -> ActorInput:
-    """Draw one of the eight inputs, each shaped to be plausible for this state.
+    """Draw one of the nine inputs, each shaped to be plausible for this state.
 
     Args:
         draw: Hypothesis' draw function.
@@ -548,20 +605,7 @@ def draw_actor_input_for(draw: st.DrawFn, state: ChatState) -> ActorInput:
     Returns:
         One actor input.
     """
-    kind = draw(
-        st.sampled_from(
-            [
-                "incoming",
-                "burst",
-                "intake",
-                "slot",
-                "reported",
-                "errored",
-                "tick",
-                "delivery",
-            ]
-        )
-    )
+    kind = draw(st.sampled_from(INPUT_KINDS))
 
     if kind == "incoming":
         return draw(draw_incoming_for(state))
@@ -609,6 +653,9 @@ def draw_actor_input_for(draw: st.DrawFn, state: ChatState) -> ActorInput:
 
     if kind == "errored":
         return draw(draw_worker_errored_for(state))
+
+    if kind == "steered":
+        return draw(draw_worker_steered_for(state))
 
     if kind == "tick":
         return Tick()

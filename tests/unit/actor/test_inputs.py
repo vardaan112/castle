@@ -14,6 +14,7 @@ from chatagent.actor.inputs import (
     Tick,
     WorkerErrored,
     WorkerReported,
+    WorkerSteeredInput,
 )
 from chatagent.domain.ids import (
     make_message_id,
@@ -34,6 +35,7 @@ INPUT_CLASSES = [
     SlotGranted,
     WorkerReported,
     WorkerErrored,
+    WorkerSteeredInput,
     Tick,
     DeliveryFinished,
 ]
@@ -59,6 +61,7 @@ EXPECTED_FIELDS: list[tuple[type[Any], list[str]]] = [
         WorkerErrored,
         ["request_id", "revision", "worker_id", "attempt", "reason", "retry_after"],
     ),
+    (WorkerSteeredInput, ["request_id", "revision", "worker_id"]),
     (Tick, []),
     (DeliveryFinished, ["outcome"]),
 ]
@@ -113,6 +116,11 @@ def one_of_each() -> list[ActorInput]:
             reason="timeout",
             retry_after=None,
         ),
+        WorkerSteeredInput(
+            request_id=make_request_id("req-1"),
+            revision=make_revision(2),
+            worker_id=make_worker_id("wrk-1"),
+        ),
         Tick(),
         DeliveryFinished(outcome=DeliveryOutcome(confirmations=(), halted_by=None)),
     ]
@@ -136,7 +144,7 @@ def test_every_input_is_frozen(input_class: type[Any]) -> None:
 def test_every_input_declares_exactly_the_fields_the_spec_gives_it(
     input_class: type[Any], field_names: list[str]
 ) -> None:
-    """The eight inputs' shapes are the part's interface, so each is pinned field by field."""
+    """The nine inputs' shapes are the part's interface, so each is pinned field by field."""
     declared_names: list[str] = []
 
     for one_field in dataclasses.fields(input_class):
@@ -154,7 +162,7 @@ def test_assigning_to_an_input_raises() -> None:
 
 
 def test_the_union_names_every_input_class_and_nothing_else() -> None:
-    """A ninth input that nobody added to the union would be an input ``decide`` never sees."""
+    """A tenth input that nobody added to the union would be an input ``decide`` never sees."""
     union_members = list(get_args(ActorInput.__value__))
 
     assert sorted(one.__name__ for one in union_members) == sorted(

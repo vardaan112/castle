@@ -22,10 +22,11 @@ from chatagent.actor.chat_actor import (
     IntakeRunner,
     PassThroughDebouncer,
     SlotManager,
+    SteerSink,
     WorkerRunner,
 )
 from chatagent.actor.decide import ActorConfig
-from chatagent.actor.effects import StartWorker
+from chatagent.actor.effects import StartWorker, SteerWorker
 from chatagent.actor.inputs import (
     ActorInput,
     BurstClosed,
@@ -42,7 +43,13 @@ from chatagent.adapters.gateway_memory import MemoryGateway
 from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.adapters.store_memory import MemoryEventStore
 from chatagent.domain.chat_state import ChatState
-from chatagent.domain.events import Event, WorkerFailed
+from chatagent.domain.events import (
+    Event,
+    RequestAmended,
+    ResultReady,
+    WorkerFailed,
+    WorkerSteered,
+)
 from chatagent.domain.ids import (
     ChatId,
     MessageId,
@@ -51,6 +58,7 @@ from chatagent.domain.ids import (
     WorkerId,
     make_chat_id,
     make_request_id,
+    make_revision,
     make_user_id,
     make_worker_id,
 )
@@ -381,6 +389,15 @@ class CrashingWorkers:
             raise self._failure
 
         return await self._inner.run(start, context)
+
+    def steer(self, steer: SteerWorker, applied: SteerSink) -> None:
+        """Pass a steer on to the runner underneath, which is what the protocol asks for.
+
+        Args:
+            steer: The request, the runs to reach, and what they should now answer.
+            applied: Where a run says it has applied the steer.
+        """
+        self._inner.steer(steer, applied)
 
 
 @dataclass(frozen=True)
@@ -1700,6 +1717,8 @@ class SlowToDieWorkers:
 
         self.cancelled = 0
 
+        self.steers_ignored = 0
+
     async def run(self, start: StartWorker, context: ChatContext) -> WorkerReported | WorkerErrored:
         """Wait to be cancelled, then take a while about it.
 
@@ -1723,6 +1742,15 @@ class SlowToDieWorkers:
             raise
 
         raise AssertionError("this worker is only ever cancelled")
+
+    def steer(self, steer: SteerWorker, applied: SteerSink) -> None:
+        """Ignore a steer: this worker is only ever cancelled, so it reads nothing.
+
+        Args:
+            steer: The steer nobody here reads.
+            applied: The sink nobody here calls.
+        """
+        self.steers_ignored = self.steers_ignored + 1
 
 
 async def test_aclose_passes_on_a_cancellation_aimed_at_its_own_caller() -> None:
@@ -2056,3 +2084,216 @@ async def test_a_step_in_flight_finishes_and_nothing_behind_it_is_acted_on() -> 
     await actor.aclose()
 
     await parts.slots.aclose()
+
+
+NARROW_NVDA = "make that the NVDA close please"
+
+SWITCH_TO_AMD = "actually make it the price of AMD"
+
+STEERABLE_RUN_SECONDS = 30.0
+
+PAST_THE_THRESHOLD_SECONDS = 6.0
+
+
+def say_in_reply(
+    parts: Parts, actor: ChatActor, user: str, text: str, reply_to: MessageId
+) -> MessageId:
+    """Deliver one message that quotes an earlier one and hand it to the actor.
+
+    Args:
+        parts: The fakes the chat runs on.
+        actor: The actor that owns the chat.
+        user: Who is speaking.
+        text: What they said.
+        reply_to: The message they replied to, which is how the fake intake finds the target.
+
+    Returns:
+        The platform id of the delivered message.
+    """
+    message = parts.gateway.inject(CHAT, make_user_id(user), text, reply_to)
+
+    actor.submit(Incoming(message=message))
+
+    return message.message_id
+
+
+async def amend_a_long_run(text: str) -> tuple[Parts, list[Event]]:
+    """Start a thirty-second run, amend it six seconds in, and return the whole log.
+
+    Args:
+        text: What the amendment says, which decides whether it can be steered.
+
+    Returns:
+        The fakes and the chat's log.
+    """
+    parts = build_parts(durations={NVDA_PRICE: STEERABLE_RUN_SECONDS})
+
+    actor = build_actor(parts)
+
+    actor.start()
+
+    try:
+        asked = say(parts, actor, ALICE, NVDA_PRICE)
+
+        await parts.clock.advance(PAST_THE_THRESHOLD_SECONDS)
+
+        say_in_reply(parts, actor, ALICE, text, asked)
+
+        await drain(parts, actor)
+    finally:
+        await actor.aclose()
+
+        await parts.slots.aclose()
+
+    log = await stored_events(parts)
+
+    return (parts, log)
+
+
+async def test_a_steer_reaches_the_running_worker_and_comes_back_as_an_event() -> None:
+    """The whole loop: ``decide`` hands the steer over, the run takes it, the chat records it.
+
+    One worker does the work from start to finish, which is what the steer buys, and the answer
+    carries the amended question rather than the one the run was started on.
+    """
+    parts, log = await amend_a_long_run(NARROW_NVDA)
+
+    amendments: list[Event] = []
+
+    steered: list[WorkerSteered] = []
+
+    for one_event in log:
+        if isinstance(one_event, RequestAmended):
+            amendments.append(one_event)
+
+        if isinstance(one_event, WorkerSteered):
+            steered.append(one_event)
+
+    assert len(amendments) == 1
+
+    assert len(steered) == 1, "the steer never came back as an event"
+
+    assert steered[0].revision == 2
+
+    assert len(parts.workers.started) == 1, "the steered request started a second worker"
+
+    assert parts.workers.started[0].worker_id == steered[0].worker_id
+
+    assert parts.workers.cancelled == []
+
+    assert parts.workers.steers_refused == []
+
+    results: list[ResultReady] = []
+
+    for one_event in log:
+        if isinstance(one_event, ResultReady):
+            results.append(one_event)
+
+    assert len(results) == 1
+
+    assert results[0].revision == 2
+
+    assert NARROW_NVDA in results[0].answer
+
+
+async def test_a_steered_run_keeps_the_slot_it_is_still_spending() -> None:
+    """A steer leaves the run going, so the slot it holds is still spent.
+
+    Giving it back would hand the chat a permit the scheduler never granted, and the run goes on to
+    report and release the same slot, so nothing later would notice the extra one.
+    """
+    parts = build_parts(durations={NVDA_PRICE: STEERABLE_RUN_SECONDS})
+
+    trace: list[str] = []
+
+    slots = WatchedSlots(parts.slots, trace)
+
+    actor = build_actor(parts, slots=slots)
+
+    actor.start()
+
+    try:
+        asked = say(parts, actor, ALICE, NVDA_PRICE)
+
+        await parts.clock.advance(PAST_THE_THRESHOLD_SECONDS)
+
+        say_in_reply(parts, actor, ALICE, NARROW_NVDA, asked)
+
+        await parts.clock.advance(0.0)
+
+        log = await stored_events(parts)
+
+        steered: list[WorkerSteered] = []
+
+        for one_event in log:
+            if isinstance(one_event, WorkerSteered):
+                steered.append(one_event)
+
+        assert len(steered) == 1, "the steer had not landed yet, so this test proves nothing"
+
+        assert slots.released == [], "a steered run gave back the slot it is still spending"
+
+        assert parts.slots.held_count(CHAT) == 1
+    finally:
+        await actor.aclose()
+
+        await parts.slots.aclose()
+
+
+async def test_a_restart_cancels_the_run_instead_of_steering_it() -> None:
+    """The other half of the effect: a ticker change hands nothing over and cancels the run."""
+    parts, log = await amend_a_long_run(SWITCH_TO_AMD)
+
+    for one_event in log:
+        assert not isinstance(one_event, WorkerSteered), "a restarted run was steered as well"
+
+    assert len(parts.workers.started) == 2
+
+    assert parts.workers.cancelled == [parts.workers.started[0].worker_id]
+
+
+async def test_a_steer_for_a_run_that_has_already_ended_is_refused_and_records_nothing() -> None:
+    """A steer handed to a run that finished changes nothing, which is the race's other end."""
+    parts = build_parts()
+
+    actor = build_actor(parts)
+
+    actor.start()
+
+    try:
+        say(parts, actor, ALICE, NVDA_PRICE)
+
+        await drain(parts, actor)
+
+        request_id = actor.state.request_order[0]
+
+        parts.workers.steer(
+            SteerWorker(
+                request_id=request_id,
+                worker_ids=(make_worker_id("wrk-gone"),),
+                spec=actor.state.requests[request_id].spec,
+                revision=make_revision(2),
+            ),
+            _never_applied,
+        )
+    finally:
+        await actor.aclose()
+
+        await parts.slots.aclose()
+
+    assert parts.workers.steers_refused == [make_worker_id("wrk-gone")]
+
+    log = await stored_events(parts)
+
+    for one_event in log:
+        assert not isinstance(one_event, WorkerSteered)
+
+
+def _never_applied(worker_id: WorkerId, revision: Revision) -> None:
+    """Fail if a steer nobody could have read is reported as applied.
+
+    Args:
+        worker_id: The run that claimed to apply it.
+        revision: The revision it claimed to move to.
+    """
+    raise AssertionError(f"worker {worker_id} applied a steer to revision {revision}")

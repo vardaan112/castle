@@ -13,6 +13,7 @@ from chatagent.actor.effects import (
     RequestSlot,
     RunIntakeModel,
     StartWorker,
+    SteerWorker,
     WakeAt,
 )
 from chatagent.domain.ids import (
@@ -31,6 +32,7 @@ EFFECT_CLASSES = [
     RequestSlot,
     StartWorker,
     CancelWorkers,
+    SteerWorker,
     Deliver,
     WakeAt,
 ]
@@ -41,6 +43,7 @@ EXPECTED_FIELDS: list[tuple[type[Any], list[str]]] = [
     (RequestSlot, ["request_id", "cost_class", "delay_s"]),
     (StartWorker, ["request_id", "worker_id", "revision", "attempt", "spec"]),
     (CancelWorkers, ["request_id", "worker_ids"]),
+    (SteerWorker, ["request_id", "worker_ids", "spec", "revision"]),
     (Deliver, []),
     (WakeAt, ["when"]),
 ]
@@ -77,6 +80,12 @@ def one_of_each() -> list[Effect]:
             spec=spec,
         ),
         CancelWorkers(request_id=make_request_id("req-1"), worker_ids=(make_worker_id("wrk-1"),)),
+        SteerWorker(
+            request_id=make_request_id("req-1"),
+            worker_ids=(make_worker_id("wrk-1"),),
+            spec=spec,
+            revision=make_revision(2),
+        ),
         Deliver(),
         WakeAt(when=NOW),
     ]
@@ -96,7 +105,7 @@ def test_every_effect_is_frozen(effect_class: type[Any]) -> None:
 def test_every_effect_declares_exactly_the_fields_the_spec_gives_it(
     effect_class: type[Any], field_names: list[str]
 ) -> None:
-    """The seven effects' shapes are the other half of this part's interface."""
+    """The eight effects' shapes are the other half of this part's interface."""
     declared_names: list[str] = []
 
     for one_field in dataclasses.fields(effect_class):
@@ -123,7 +132,7 @@ def test_a_slot_defaults_to_no_delay() -> None:
 
 
 def test_the_union_names_every_effect_class_and_nothing_else() -> None:
-    """An eighth effect nobody added to the union would be one the actor never runs."""
+    """A ninth effect nobody added to the union would be one the actor never runs."""
     union_members = list(get_args(Effect.__value__))
 
     assert sorted(one.__name__ for one in union_members) == sorted(

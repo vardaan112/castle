@@ -125,6 +125,7 @@ def request_created_at(
     cost_class: str,
     depends_on: frozenset[str],
     replaces: str | None,
+    tickers: tuple[str, ...] = ("NVDA",),
 ) -> Event:
     """Return the event that creates one request from the message at the given position.
 
@@ -136,6 +137,7 @@ def request_created_at(
         cost_class: How expensive the question is.
         depends_on: The requests it waits for.
         replaces: The request it carries an amendment for, or None.
+        tickers: The symbols its question is about, which the steer rule compares against.
 
     Returns:
         The RequestCreated event.
@@ -149,7 +151,7 @@ def request_created_at(
 
     spec = make_request_spec(
         question=QUESTION_TEXT,
-        tickers=("NVDA",),
+        tickers=tickers,
         as_of=START,
         cost_class=cost_class,
     )
@@ -468,7 +470,10 @@ def chat_with_messages(count: int, sender: str) -> Scenario:
 
 
 def chat_with_request_in(
-    target_state: RequestState, cost_class: str = "quick", acked: bool = True
+    target_state: RequestState,
+    cost_class: str = "quick",
+    acked: bool = True,
+    tickers: tuple[str, ...] = ("NVDA",),
 ) -> Scenario:
     """Return a chat holding exactly one request, walked to the state asked for.
 
@@ -479,6 +484,7 @@ def chat_with_request_in(
         target_state: Where the request should have got to.
         cost_class: How expensive its question is.
         acked: Whether its ack has already gone out, which the release policy reads.
+        tickers: The symbols its question is about, which the steer rule compares against.
 
     Returns:
         The scenario, naming the request and the worker that ran it where one did.
@@ -495,7 +501,7 @@ def chat_with_request_in(
     worker_id = "wrk-one"
 
     events.append(
-        request_created_at(event_ids, request_id, 0, ALICE, cost_class, frozenset(), None)
+        request_created_at(event_ids, request_id, 0, ALICE, cost_class, frozenset(), None, tickers)
     )
 
     if acked:

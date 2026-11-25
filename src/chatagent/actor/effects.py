@@ -1,4 +1,4 @@
-"""The seven side effects ``decide`` can ask for, as one closed union.
+"""The eight side effects ``decide`` can ask for, as one closed union.
 
 An effect is a decision already taken, written as a value so that the deciding stays pure and the
 doing stays in one place. The actor runs them *after* the events they accompany are durably
@@ -27,6 +27,7 @@ __all__ = [
     "RequestSlot",
     "RunIntakeModel",
     "StartWorker",
+    "SteerWorker",
     "WakeAt",
 ]
 
@@ -99,6 +100,28 @@ class CancelWorkers:
 
 
 @dataclass(frozen=True)
+class SteerWorker:
+    """Hand an amendment to the workers already running this request, for their next tool boundary.
+
+    It carries the whole new spec rather than the amendment's words, because the worker is told
+    what it is now answering and has no access to the log. The ids are sorted for the same reason
+    ``CancelWorkers`` sorts them: a request's live workers live in a frozenset.
+
+    Nothing here records that the steer landed. A worker may answer the old question before it
+    reads its queue, so the acknowledgement is an input the worker sends back when it really
+    applies the steer, and until then the log says only that the amendment was handed over.
+    """
+
+    request_id: RequestId
+
+    worker_ids: tuple[WorkerId, ...]
+
+    spec: RequestSpec
+
+    revision: Revision
+
+
+@dataclass(frozen=True)
 class Deliver:
     """Send the posts the log now says are pending, one at a time, until they are gone.
 
@@ -115,7 +138,14 @@ class WakeAt:
 
 
 type Effect = (
-    Debounce | RunIntakeModel | RequestSlot | StartWorker | CancelWorkers | Deliver | WakeAt
+    Debounce
+    | RunIntakeModel
+    | RequestSlot
+    | StartWorker
+    | CancelWorkers
+    | SteerWorker
+    | Deliver
+    | WakeAt
 )
 """One thing the actor should do after this step's events are appended.
 
