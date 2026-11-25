@@ -286,7 +286,7 @@ MIN_MARKED_CHUNK_COUNT = 2
 
 STATUS_WORKING_PREFIX = "On it: "
 
-STATUS_UPDATED_PREFIX = "Updated: "
+STATUS_UPDATED_PREFIX = "Updated"
 
 AMENDED_ANSWER_NOTE = "updated: "
 
@@ -905,9 +905,9 @@ def _status_line_for(
 
     Both lines key at ``{request}:{revision}:status``, so a revision can carry only one of them,
     and this is where the choice is made rather than left to whichever rule is checked first. An
-    amended request says "Updated", because the edit is the news and the user is waiting to know
-    it was taken; an unamended deep one says "On it" once it has been waiting long enough to be
-    worth reassuring about.
+    amended request says "Updated #<n>", naming the revision the spec asks for, because the edit is
+    the news and the user is waiting to know it was taken; an unamended deep one says "On it" once
+    it has been waiting long enough to be worth reassuring about.
 
     Args:
         state: The chat state to read.
@@ -921,7 +921,9 @@ def _status_line_for(
     request_was_amended = request.revision > FIRST_REVISION
 
     if request_was_amended:
-        amended_line = f"{STATUS_UPDATED_PREFIX}{request.spec.question}"
+        revision_number = request.revision
+
+        amended_line = f"{STATUS_UPDATED_PREFIX} #{revision_number}: {request.spec.question}"
 
         return amended_line
 

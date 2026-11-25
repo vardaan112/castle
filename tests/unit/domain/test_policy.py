@@ -1777,7 +1777,7 @@ def test_an_amended_request_says_so_without_waiting() -> None:
 
     assert len(planned_statuses) == 1
 
-    assert planned_statuses[0].text == f"{STATUS_UPDATED_PREFIX}only last 5 years"
+    assert planned_statuses[0].text == f"{STATUS_UPDATED_PREFIX} #2: only last 5 years"
 
     assert planned_statuses[0].revision == 2
 
@@ -1797,7 +1797,7 @@ def test_an_amended_deep_request_says_updated_rather_than_on_it() -> None:
 
     assert len(planned_statuses) == 1
 
-    assert planned_statuses[0].text == f"{STATUS_UPDATED_PREFIX}{A_QUESTION}"
+    assert planned_statuses[0].text == f"{STATUS_UPDATED_PREFIX} #3: {A_QUESTION}"
 
 
 def test_a_status_line_is_not_planned_while_its_key_is_pending() -> None:
