@@ -303,6 +303,27 @@ class SlotManager(Protocol):
         """
         ...
 
+    def hedge_later(self, chat_id: ChatId, worker_ids: tuple[WorkerId, ...]) -> None:
+        """Push back the moment these runs become worth hedging, because they just did work.
+
+        A hedge is for a run that may be **stuck**. A run that has taken an amendment at a tool
+        boundary has demonstrably just done something, so the clock on "how long has this been
+        going nowhere" starts again rather than running on from the original grant.
+
+        Without it, hedging a steered run threw the steer away. Traced: the original takes the
+        steer at revision 2, a hedge starts at revision 2 on the amended spec, the hedge finishes
+        first because the new question is a quick one, and the worker that took the steer is the
+        one cancelled. The answer was still right and the request cost two runs for nothing.
+
+        A worker this manager is not holding is ignored: a steer can name a run that has already
+        reported, and a slot that is gone has no timer to move.
+
+        Args:
+            chat_id: The chat the runs belong to.
+            worker_ids: The runs that took the amendment.
+        """
+        ...
+
 
 class PassThroughDebouncer:
     """Closes every message into a burst of its own, at once, with no window and no timer.
@@ -1234,6 +1255,8 @@ class ChatActor:
             effect: The request, the runs to reach, and what they should now be answering.
         """
         acknowledge = partial(self._worker_steered, effect.request_id)
+
+        self._slots.hedge_later(self._chat_id, effect.worker_ids)
 
         self._workers.steer(effect, acknowledge)
 

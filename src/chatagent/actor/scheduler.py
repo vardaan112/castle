@@ -267,6 +267,17 @@ class PriorityScheduler:
 
         return dropped
 
+    def hedge_later(self, chat_id: ChatId, worker_ids: tuple[WorkerId, ...]) -> None:
+        """Do nothing: this scheduler offers no hedges, so it has none to move.
+
+        It is here for the protocol. Part 7.2's hedge lives in ``SimpleSlotManager``, which is what
+        the process runs on; this scheduler is part 7.1's priority queue and is wired nowhere yet.
+
+        Args:
+            chat_id: Ignored.
+            worker_ids: Ignored.
+        """
+
     def release(self, chat_id: ChatId, worker_id: WorkerId) -> None:
         """Give one slot back and see what the freed capacity can now grant.
 

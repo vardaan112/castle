@@ -462,7 +462,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
 
     workers = FakeWorkerRunner(clock, ids, scenario.worker_durations, scenario.worker_failures)
 
-    slots = SimpleSlotManager(clock, ids)
+    slots = SimpleSlotManager(clock, ids, hedge_after_s=scenario.hedge_after_s)
 
     debouncer = PassThroughDebouncer()
 

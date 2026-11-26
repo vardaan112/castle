@@ -37,7 +37,7 @@ from chatagent.actor.inputs import (
     WorkerErrored,
     WorkerReported,
 )
-from chatagent.actor.slots import SimpleSlotManager
+from chatagent.actor.slots import DEFAULT_HEDGE_AFTER_S, SimpleSlotManager
 from chatagent.adapters.clock_fake import FakeClock
 from chatagent.adapters.gateway_memory import MemoryGateway
 from chatagent.adapters.ids_fake import SeededIdGen
@@ -48,6 +48,7 @@ from chatagent.domain.events import (
     RequestAmended,
     ResultReady,
     WorkerFailed,
+    WorkerStarted,
     WorkerSteered,
 )
 from chatagent.domain.ids import (
@@ -226,6 +227,18 @@ class WatchedSlots:
         self.released: list[WorkerId] = []
 
         self.detached: list[ChatId] = []
+
+    def hedge_later(self, chat_id: ChatId, worker_ids: tuple[WorkerId, ...]) -> None:
+        """Pass the push-back straight through, without writing to the trace.
+
+        The trace is what the tests using this wrapper assert on, so adding a line to it would
+        change what they see about requests and releases, which is their actual subject.
+
+        Args:
+            chat_id: The chat the runs belong to.
+            worker_ids: The runs that took the amendment.
+        """
+        self.inner.hedge_later(chat_id, worker_ids)
 
     def attach(self, chat_id: ChatId, sink: InputSink) -> None:
         """Pass the sink straight through.
@@ -437,12 +450,17 @@ class Parts:
 
 def build_parts(
     durations: Mapping[str, float] | None = None,
+    hedge_after_s: float = DEFAULT_HEDGE_AFTER_S,
     failures: Mapping[str, tuple[ScriptedFailure, ...]] | None = None,
 ) -> Parts:
     """Return the standard set of fakes, all on one clock and one id generator.
 
     Args:
         durations: Per-question worker durations.
+        hedge_after_s: How long a quick run may go before a second worker is offered. A test that
+            deliberately makes a quick question take much longer than its class allows has to say
+            whether it is exercising hedging or something else, because otherwise it exercises
+            both and its own subject gets lost in the race.
         failures: Per-question worker failure scripts.
 
     Returns:
@@ -459,7 +477,7 @@ def build_parts(
         ids=ids,
         intake=OracleIntake(ids),
         workers=FakeWorkerRunner(clock, ids, durations, failures),
-        slots=SimpleSlotManager(clock, ids),
+        slots=SimpleSlotManager(clock, ids, hedge_after_s=hedge_after_s),
         debouncer=PassThroughDebouncer(),
     )
 
@@ -1546,6 +1564,14 @@ class QuietProbeSlots:
 
         self.answers: list[bool] = []
 
+    def hedge_later(self, chat_id: ChatId, worker_ids: tuple[WorkerId, ...]) -> None:
+        """Do nothing: this probe hands out no slots, so it holds no hedge to move.
+
+        Args:
+            chat_id: Ignored.
+            worker_ids: Ignored.
+        """
+
     def attach(self, chat_id: ChatId, sink: InputSink) -> None:
         """Pass the sink straight through.
 
@@ -2133,6 +2159,18 @@ SWITCH_TO_AMD = "actually make it the price of AMD"
 
 STEERABLE_RUN_SECONDS = 30.0
 
+NO_HEDGING_HERE = 600.0
+"""A hedge threshold these steering tests will never reach, which is the point.
+
+They make a quick question take thirty seconds, which is exactly what part 7.2's hedge is for, so
+with the real threshold a hedge starts at ten, runs the amended spec, finishes before the steered
+original and gets its answer cancelled. That is the hedge working. It is also a different test
+from the one these are, so they say so here rather than losing their own subject to the race.
+"""
+
+FINISHES_BEFORE_THE_PUSHED_HEDGE = 14.0
+"""Long enough to be hedged at ten, short enough to be done before a hedge pushed to sixteen."""
+
 PAST_THE_THRESHOLD_SECONDS = 6.0
 
 
@@ -2167,7 +2205,9 @@ async def amend_a_long_run(text: str) -> tuple[Parts, list[Event]]:
     Returns:
         The fakes and the chat's log.
     """
-    parts = build_parts(durations={NVDA_PRICE: STEERABLE_RUN_SECONDS})
+    parts = build_parts(
+        durations={NVDA_PRICE: STEERABLE_RUN_SECONDS}, hedge_after_s=NO_HEDGING_HERE
+    )
 
     actor = build_actor(parts)
 
@@ -2243,7 +2283,9 @@ async def test_a_steered_run_keeps_the_slot_it_is_still_spending() -> None:
     Giving it back would hand the chat a permit the scheduler never granted, and the run goes on to
     report and release the same slot, so nothing later would notice the extra one.
     """
-    parts = build_parts(durations={NVDA_PRICE: STEERABLE_RUN_SECONDS})
+    parts = build_parts(
+        durations={NVDA_PRICE: STEERABLE_RUN_SECONDS}, hedge_after_s=NO_HEDGING_HERE
+    )
 
     trace: list[str] = []
 
@@ -2518,3 +2560,55 @@ async def test_closing_waits_for_an_ack_still_in_flight() -> None:
     await actor.aclose()
 
     await parts.slots.aclose()
+
+
+async def test_steering_a_run_pushes_its_hedge_back_so_the_run_is_left_to_finish() -> None:
+    """The actor has to tell the scheduler about a steer, and this is what notices if it stops.
+
+    The arithmetic is the whole test. The threshold is ten seconds and the run takes fourteen, so
+    without the push-back a hedge starts at ten and the golden-visible cost is a second worker for
+    a question that was already being answered. The steer lands at six, so with the push-back the
+    hedge is not due until sixteen, by which time the run has reported and releasing its slot has
+    cancelled the timer. No hedge is the pass.
+
+    Removing ``hedge_later`` from the actor's steer handler was an inert plant before this test
+    existed: every other hedge test drives the slot manager directly, so nothing held the actor to
+    making the call.
+    """
+    parts = build_parts(
+        durations={NVDA_PRICE: FINISHES_BEFORE_THE_PUSHED_HEDGE}, hedge_after_s=10.0
+    )
+
+    actor = build_actor(parts)
+
+    actor.start()
+
+    try:
+        asked = say(parts, actor, ALICE, NVDA_PRICE)
+
+        await parts.clock.advance(PAST_THE_THRESHOLD_SECONDS)
+
+        say_in_reply(parts, actor, ALICE, NARROW_NVDA, asked)
+
+        await drain(parts, actor)
+    finally:
+        await actor.aclose()
+
+        await parts.slots.aclose()
+
+    log = await stored_events(parts)
+
+    steered: list[WorkerSteered] = []
+
+    hedged: list[WorkerStarted] = []
+
+    for one_event in log:
+        if isinstance(one_event, WorkerSteered):
+            steered.append(one_event)
+
+        if isinstance(one_event, WorkerStarted) and one_event.hedge:
+            hedged.append(one_event)
+
+    assert len(steered) == 1, "the steer never landed, so this test proves nothing"
+
+    assert hedged == [], "the steer did not push the hedge back"

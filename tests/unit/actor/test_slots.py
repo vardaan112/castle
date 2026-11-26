@@ -15,6 +15,7 @@ from hypothesis import strategies as st
 from chatagent.actor.chat_actor import SlotManager
 from chatagent.actor.inputs import ActorInput, SlotGranted
 from chatagent.actor.slots import (
+    DEFAULT_HEDGE_AFTER_S,
     DEFAULT_MAX_WORKERS_GLOBAL,
     DEFAULT_MAX_WORKERS_PER_CHAT,
     FairSlotManager,
@@ -73,6 +74,22 @@ class RecordingSink:
         return collected
 
 
+def worker_number(index: int) -> WorkerId:
+    """Return a readable worker id for one position in a test.
+
+    Args:
+        index: Which worker this is.
+
+    Returns:
+        A worker id of the right shape.
+    """
+    id_text = f"wrk_test_{index:04d}"
+
+    worker_id = make_worker_id(id_text)
+
+    return worker_id
+
+
 def request_number(index: int) -> RequestId:
     """Return a readable request id for one position in a test.
 
@@ -90,13 +107,16 @@ def request_number(index: int) -> RequestId:
 
 
 def build_manager(
-    per_chat: int = DEFAULT_MAX_WORKERS_PER_CHAT, globally: int = DEFAULT_MAX_WORKERS_GLOBAL
+    per_chat: int = DEFAULT_MAX_WORKERS_PER_CHAT,
+    globally: int = DEFAULT_MAX_WORKERS_GLOBAL,
+    hedge_after_s: float = DEFAULT_HEDGE_AFTER_S,
 ) -> tuple[SimpleSlotManager, FakeClock]:
     """Return a manager and the clock it measures delays on.
 
     Args:
         per_chat: The per-chat cap.
         globally: The global cap.
+        hedge_after_s: How long a quick run may go before a second worker is offered.
 
     Returns:
         The manager and its clock.
@@ -105,7 +125,7 @@ def build_manager(
 
     ids = SeededIdGen(7)
 
-    manager = SimpleSlotManager(clock, ids, per_chat, globally)
+    manager = SimpleSlotManager(clock, ids, per_chat, globally, hedge_after_s)
 
     return manager, clock
 
@@ -1814,3 +1834,285 @@ async def test_fair_detaching_one_chat_leaves_another_chats_delay_armed() -> Non
     await clock.advance(5.0)
 
     assert len(sink_b.grants()) == 1
+
+
+async def test_a_quick_run_past_the_threshold_is_offered_a_hedge() -> None:
+    """The case hedging is for: a quick question still going long after its class allows."""
+    manager, clock = build_manager(hedge_after_s=10.0)
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, request_number(1), QUICK, 0.0)
+
+    first_grants = sink.grants()
+
+    assert len(first_grants) == 1
+
+    assert first_grants[0].hedge is False
+
+    await clock.advance(10.0)
+
+    every_grant = sink.grants()
+
+    assert len(every_grant) == 2, "no hedge was offered"
+
+    assert every_grant[1].hedge is True
+
+    assert every_grant[1].request_id == first_grants[0].request_id
+
+    assert every_grant[1].worker_id != first_grants[0].worker_id
+
+    await manager.aclose()
+
+
+async def test_a_deep_run_is_never_offered_a_hedge() -> None:
+    """A deep run takes minutes by design, so a second one doubles the dearest thing here."""
+    manager, clock = build_manager(hedge_after_s=10.0)
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, request_number(1), "deep", 0.0)
+
+    await clock.advance(60.0)
+
+    assert len(sink.grants()) == 1
+
+    assert clock.pending_count() == 0, "a deep run armed a hedge timer it will never use"
+
+    await manager.aclose()
+
+
+async def test_a_released_run_is_not_offered_a_hedge() -> None:
+    """Whatever it was running answered or failed, so a second worker would run for nobody."""
+    manager, clock = build_manager(hedge_after_s=10.0)
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, request_number(1), QUICK, 0.0)
+
+    granted = sink.grants()[0]
+
+    manager.release(CHAT_A, granted.worker_id)
+
+    await clock.advance(30.0)
+
+    assert len(sink.grants()) == 1
+
+    await manager.aclose()
+
+
+async def test_another_chat_waiting_is_preferred_over_a_hedge() -> None:
+    """A free slot goes to a question with no worker before a second worker for one that has one.
+
+    Arranging this takes care, and the care is the point. For the hedge's **own** chat the
+    per-chat cap always catches it first: a request only waits because its chat is full, so a
+    chat with something queued is a chat with no room for a hedge anyway. The check earns its
+    place for a **different** chat's queued request, which is what this builds: chat B is at its
+    own cap with one waiting, while chat A and the process both still have room.
+
+    A delayed request is not waiting, which is what the first version of this test got wrong: it
+    queued the second request with a thirty-second delay and then asserted at ten, when the entry
+    was still in the delay table and competing for nothing.
+    """
+    manager, clock = build_manager(per_chat=2, globally=4, hedge_after_s=10.0)
+
+    sink_a = RecordingSink()
+
+    sink_b = RecordingSink()
+
+    manager.attach(CHAT_A, sink_a)
+
+    manager.attach(CHAT_B, sink_b)
+
+    manager.request(CHAT_A, request_number(1), QUICK, 0.0)
+
+    manager.request(CHAT_B, request_number(2), QUICK, 0.0)
+
+    manager.request(CHAT_B, request_number(3), QUICK, 0.0)
+
+    manager.request(CHAT_B, request_number(4), QUICK, 0.0)
+
+    assert manager.waiting_count() == 1, "chat B should have one request queued"
+
+    assert manager.held_count(CHAT_A) == 1, "chat A should have room for a hedge"
+
+    await clock.advance(10.0)
+
+    hedges: list[SlotGranted] = []
+
+    for one_grant in sink_a.grants():
+        if one_grant.hedge:
+            hedges.append(one_grant)
+
+    assert hedges == [], "a hedge took a slot another chat's queued question was waiting for"
+
+    await manager.aclose()
+
+
+async def test_a_chat_at_its_cap_is_not_offered_a_hedge() -> None:
+    """A hedge is an ordinary extra worker as far as the caps are concerned."""
+    manager, clock = build_manager(per_chat=1, hedge_after_s=10.0)
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, request_number(1), QUICK, 0.0)
+
+    await clock.advance(30.0)
+
+    assert len(sink.grants()) == 1
+
+    await manager.aclose()
+
+
+async def test_a_full_process_is_not_offered_a_hedge() -> None:
+    """The global cap holds for a hedge too."""
+    manager, clock = build_manager(per_chat=4, globally=1, hedge_after_s=10.0)
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, request_number(1), QUICK, 0.0)
+
+    await clock.advance(30.0)
+
+    assert len(sink.grants()) == 1
+
+    await manager.aclose()
+
+
+async def test_a_steer_pushes_the_hedge_back() -> None:
+    """A run that just took an amendment is not stuck, so its clock starts again.
+
+    Without this, hedging a steered run threw the steer away: the hedge ran the amended spec,
+    finished first, and the worker that took the steer was the one cancelled.
+    """
+    manager, clock = build_manager(hedge_after_s=10.0)
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, request_number(1), QUICK, 0.0)
+
+    granted = sink.grants()[0]
+
+    await clock.advance(9.0)
+
+    manager.hedge_later(CHAT_A, (granted.worker_id,))
+
+    await clock.advance(5.0)
+
+    assert len(sink.grants()) == 1, "the hedge fired on the old clock"
+
+    await clock.advance(6.0)
+
+    assert len(sink.grants()) == 2, "the hedge never fired on the new clock"
+
+    await manager.aclose()
+
+
+async def test_pushing_back_a_hedge_for_a_worker_this_manager_never_held_does_nothing() -> None:
+    """A steer can name a run that has already reported, and a gone slot has no timer."""
+    manager, clock = build_manager(hedge_after_s=10.0)
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.hedge_later(CHAT_B, (worker_number(9),))
+
+    manager.request(CHAT_A, request_number(1), QUICK, 0.0)
+
+    manager.hedge_later(CHAT_A, (worker_number(9),))
+
+    await clock.advance(10.0)
+
+    assert len(sink.grants()) == 2
+
+    await manager.aclose()
+
+
+async def test_detaching_a_chat_cancels_its_hedge_timer() -> None:
+    """A timer left behind fires at a chat with no sink and no slots."""
+    manager, clock = build_manager(hedge_after_s=10.0)
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, request_number(1), QUICK, 0.0)
+
+    assert clock.pending_count() == 1
+
+    manager.detach(CHAT_A)
+
+    assert clock.pending_count() == 0
+
+    await manager.aclose()
+
+
+async def test_pushing_back_a_hedge_a_deep_run_never_armed_does_nothing() -> None:
+    """A deep slot is held but has no hedge timer, so there is nothing to move.
+
+    This is the public path into the "no such timer" branch: a deep run can be steered like any
+    other, and when it is, ``hedge_later`` finds the slot and no timer behind it.
+    """
+    manager, clock = build_manager(hedge_after_s=10.0)
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, request_number(1), "deep", 0.0)
+
+    granted = sink.grants()[0]
+
+    manager.hedge_later(CHAT_A, (granted.worker_id,))
+
+    assert clock.pending_count() == 0, "a deep run came away with a hedge timer"
+
+    await clock.advance(30.0)
+
+    assert len(sink.grants()) == 1
+
+    await manager.aclose()
+
+
+async def test_detaching_one_chat_leaves_another_chats_hedge_timer_alone() -> None:
+    """The hedge sweep is by chat, so it has to pass over the keys that are not its own."""
+    manager, clock = build_manager(hedge_after_s=10.0)
+
+    sink_a = RecordingSink()
+
+    sink_b = RecordingSink()
+
+    manager.attach(CHAT_A, sink_a)
+
+    manager.attach(CHAT_B, sink_b)
+
+    manager.request(CHAT_A, request_number(1), QUICK, 0.0)
+
+    manager.request(CHAT_B, request_number(2), QUICK, 0.0)
+
+    assert clock.pending_count() == 2
+
+    manager.detach(CHAT_A)
+
+    assert clock.pending_count() == 1, "chat B lost its hedge timer to chat A's detach"
+
+    await clock.advance(10.0)
+
+    assert len(sink_a.grants()) == 1
+
+    assert len(sink_b.grants()) == 2, "chat B's own hedge never arrived"
+
+    await manager.aclose()

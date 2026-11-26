@@ -22,7 +22,7 @@ from datetime import timedelta
 from chatagent.actor.chat_actor import ChatActor, PassThroughDebouncer
 from chatagent.actor.decide import ActorConfig
 from chatagent.actor.inputs import Incoming
-from chatagent.actor.slots import SimpleSlotManager
+from chatagent.actor.slots import DEFAULT_HEDGE_AFTER_S, SimpleSlotManager
 from chatagent.adapters.clock_fake import FakeClock
 from chatagent.adapters.gateway_memory import MemoryGateway, TranscriptEntry
 from chatagent.adapters.ids_fake import SeededIdGen
@@ -313,6 +313,15 @@ class WorkerScenario:
 
     turn: ModelTurn = scripted_turn
 
+    hedge_after_s: float = DEFAULT_HEDGE_AFTER_S
+    """How long a quick run may go before a second worker is offered.
+
+    The default is the real threshold, so a scenario shows hedging wherever hedging would really
+    happen. A scenario about something else that deliberately makes a quick question take far
+    longer than its class allows raises this, because otherwise its golden records two features
+    racing and the one it is named for gets lost.
+    """
+
 
 @dataclass(frozen=True)
 class WorkerScenarioRun:
@@ -572,7 +581,7 @@ async def run_worker_scenario(scenario: WorkerScenario) -> WorkerScenarioRun:
 
     runner = ModelWorkerRunner(worker)
 
-    slots = SimpleSlotManager(clock, ids)
+    slots = SimpleSlotManager(clock, ids, hedge_after_s=scenario.hedge_after_s)
 
     debouncer = PassThroughDebouncer()
 

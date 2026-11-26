@@ -1,0 +1,25 @@
+scenario: hedge_slow_worker
+
+-- chat --
+[09:00:00] msg_000001 alice: what's the price of NVDA?
+[09:00:00] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
+[09:00:16] msg_000002 bot [req_0001_00000000:1:full] (reply to msg_000001 "what's the price of NVDA?"): Read NVDA with get_quote as of 2026-01-01.
+
+-- requests --
+req_0001_00000000 alice seq=0 rev=1 POSTED quick "what's the price of NVDA?"
+
+-- log --
+[09:00:00] IntakeDecided msg_000001 source=model kind=new
+[09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
+[09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
+[09:00:10] WorkerStarted req_0001_00000000 rev=1 attempt=2 worker=wrk_0001_00000001
+[09:00:16] ResultReady req_0001_00000000 rev=1 attempt=1
+[09:00:16] ResultReady req_0001_00000000 rev=1 attempt=2
+[09:00:16] ResultDiscarded req_0001_00000000 rev=1 reason=hedge_loser
+
+-- tools --
+req_0001_00000000 get_quote cache_hit=False bucket=29454300
+req_0001_00000000 get_quote cache_hit=True bucket=29454300
+
+-- fetches --
+market reads: 1

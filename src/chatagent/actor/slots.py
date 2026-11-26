@@ -28,7 +28,7 @@ be a no-op, and making the manager idempotent is cheaper than making the actor g
 """
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import partial
 
 from chatagent.actor.chat_actor import InputSink
@@ -58,6 +58,9 @@ FIRST_TICKET = 0
 NOTHING_HELD = 0
 
 GRANTS_ARE_NOT_HEDGED = False
+
+HEDGED_COST_CLASS: CostClass = "quick"
+"""The one cost class a hedge is ever offered for."""
 
 DEFAULT_HEDGE_AFTER_S = 10.0
 """How long a quick request may run before a second worker is offered alongside it.
@@ -93,17 +96,36 @@ class _Turn:
 
 
 @dataclass(frozen=True)
+class _HeldSlot:
+    """One slot this manager has granted, and what it needs to know to hedge it later.
+
+    The cost class and the instant are kept only for hedging. ``_Waiting`` deliberately drops the
+    cost class because nothing in the queue orders by it; a *held* slot needs it, because only a
+    quick request is ever hedged.
+    """
+
+    request_id: RequestId
+
+    cost_class: CostClass
+
+    granted_at: datetime
+
+
+@dataclass(frozen=True)
 class _Waiting:
     """One request in the queue, with the ticket that names its delay timer.
 
-    The cost class a request was asked for with is not kept: nothing here orders by it, and a
-    field no code reads is a field no test can hold to anything. Part 7.1's priority queue is
-    where it starts mattering.
+    The cost class is kept, and was not until part 7.2. Nothing here orders by it even now: this
+    manager grants in arrival order and part 7.1's priority queue is the one that sorts. What
+    needs it is hedging, which only ever offers a second worker to a **quick** request, so the
+    class has to survive the queue to reach the slot that is granted from it.
     """
 
     chat_id: ChatId
 
     request_id: RequestId
+
+    cost_class: CostClass
 
     ticket: int
 
@@ -143,6 +165,7 @@ class SimpleSlotManager:
         ids: IdGen,
         max_workers_per_chat: int = DEFAULT_MAX_WORKERS_PER_CHAT,
         max_workers_global: int = DEFAULT_MAX_WORKERS_GLOBAL,
+        hedge_after_s: float = DEFAULT_HEDGE_AFTER_S,
     ) -> None:
         """Start with nothing queued, nothing held and no chat attached.
 
@@ -151,6 +174,8 @@ class SimpleSlotManager:
             ids: Where each grant's worker id comes from.
             max_workers_per_chat: How many workers one chat may run at once.
             max_workers_global: How many workers the whole process may run at once.
+            hedge_after_s: How long a quick request may run before a second worker is offered
+                alongside it.
         """
         self._clock = clock
 
@@ -164,7 +189,11 @@ class SimpleSlotManager:
 
         self._waiting: list[_Waiting] = []
 
-        self._held: dict[ChatId, dict[WorkerId, RequestId]] = {}
+        self._held: dict[ChatId, dict[WorkerId, _HeldSlot]] = {}
+
+        self._hedge_timers: dict[tuple[ChatId, WorkerId], TimerHandle] = {}
+
+        self._hedge_after_s = hedge_after_s
 
         self._timers: dict[int, TimerHandle] = {}
 
@@ -188,6 +217,8 @@ class SimpleSlotManager:
             chat_id: The chat whose actor is closing.
         """
         self._sinks.pop(chat_id, None)
+
+        self._cancel_the_hedges_of(chat_id)
 
         self._held.pop(chat_id, None)
 
@@ -233,7 +264,9 @@ class SimpleSlotManager:
 
         self._next_ticket = ticket + 1
 
-        entry = _Waiting(chat_id=chat_id, request_id=request_id, ticket=ticket)
+        entry = _Waiting(
+            chat_id=chat_id, request_id=request_id, cost_class=cost_class, ticket=ticket
+        )
 
         if delay_s == NO_DELAY:
             self._enqueue(entry)
@@ -274,6 +307,34 @@ class SimpleSlotManager:
 
         return _names_this_request(self._waiting, chat_id, request_id)
 
+    def hedge_later(self, chat_id: ChatId, worker_ids: tuple[WorkerId, ...]) -> None:
+        """Re-arm the hedge timers of runs that just took an amendment.
+
+        Re-arming rather than cancelling is the point: the run may still get stuck on the new
+        question, and then it is worth hedging again.
+
+        A worker this manager is not holding is ignored, because a steer can name a run that has
+        already reported.
+
+        Args:
+            chat_id: The chat the runs belong to.
+            worker_ids: The runs that took the amendment.
+        """
+        held_in_chat = self._held.get(chat_id)
+
+        if held_in_chat is None:
+            return
+
+        for one_worker_id in worker_ids:
+            one_slot = held_in_chat.get(one_worker_id)
+
+            if one_slot is None:
+                continue
+
+            self._cancel_the_hedge_timer(entry_key=(chat_id, one_worker_id))
+
+            self._arm_the_hedge(chat_id, one_worker_id, one_slot.cost_class)
+
     def release(self, chat_id: ChatId, worker_id: WorkerId) -> None:
         """Give back the slot one worker was holding, if this manager still holds it.
 
@@ -292,6 +353,8 @@ class SimpleSlotManager:
             return
 
         held_in_chat.pop(worker_id)
+
+        self._cancel_the_hedge_timer(entry_key=(chat_id, worker_id))
 
         self._pump()
 
@@ -326,7 +389,11 @@ class SimpleSlotManager:
         return timer_count
 
     async def aclose(self) -> None:
-        """Cancel every delay timer that is left, so nothing this manager set outlives it."""
+        """Cancel every timer that is left, so nothing this manager set outlives it.
+
+        Both kinds: the delay timers that hold a retry back, and the hedge timers that offer a
+        second worker. Either left behind is a timer that fires into a closed process.
+        """
         timers = self._timers
 
         self._timers = {}
@@ -335,6 +402,32 @@ class SimpleSlotManager:
 
         for one_ticket in timers:
             timers[one_ticket].cancel()
+
+        hedges = self._hedge_timers
+
+        self._hedge_timers = {}
+
+        for one_key in hedges:
+            hedges[one_key].cancel()
+
+    def _cancel_the_hedges_of(self, chat_id: ChatId) -> None:
+        """Cancel the hedge timers of one chat, because its actor is closing.
+
+        A timer left behind here is one that fires at a chat with no sink and no slots, which is
+        harmless in effect and a leak in fact: the test that holds this manager to leaving no timer
+        behind caught it.
+
+        Args:
+            chat_id: The chat whose hedges are no longer owed.
+        """
+        doomed: list[tuple[ChatId, WorkerId]] = []
+
+        for one_chat_id, one_worker_id in self._hedge_timers:
+            if one_chat_id == chat_id:
+                doomed.append((one_chat_id, one_worker_id))
+
+        for one_key in doomed:
+            self._cancel_the_hedge_timer(entry_key=one_key)
 
     def _cancel_the_waits_of(self, chat_id: ChatId) -> None:
         """Cancel the delay timers of one chat, because its actor is closing.
@@ -382,6 +475,115 @@ class SimpleSlotManager:
 
         self._pump()
 
+    def _arm_the_hedge(self, chat_id: ChatId, worker_id: WorkerId, cost_class: CostClass) -> None:
+        """Set a timer for when this slot becomes worth hedging, if it ever is.
+
+        A timer rather than a poll, because the moment is known exactly when the slot is granted:
+        ``hedge_after_s`` from now. Polling would mean waking for every chat on a fixed interval to
+        ask a question whose answer is a subtraction.
+
+        Only a quick request gets one. A deep run takes minutes by design, so a second one would
+        double the cost of the most expensive thing here, and part 7.2's fast take is what covers
+        the wait for those.
+
+        Args:
+            chat_id: The chat the slot belongs to.
+            worker_id: The worker holding it.
+            cost_class: What the request costs, which decides whether a hedge is offered at all.
+        """
+        if cost_class != HEDGED_COST_CLASS:
+            return
+
+        due = self._clock.now() + timedelta(seconds=self._hedge_after_s)
+
+        sink = self._sinks[chat_id]
+
+        request_id = self._held[chat_id][worker_id].request_id
+
+        def offer_it() -> None:
+            self._offer_a_hedge(chat_id, worker_id, sink, request_id)
+
+        handle = self._clock.call_at(due, offer_it)
+
+        self._hedge_timers[(chat_id, worker_id)] = handle
+
+    def _cancel_the_hedge_timer(self, entry_key: tuple[ChatId, WorkerId]) -> None:
+        """Drop the hedge timer for one slot, because the slot is gone.
+
+        A released slot needs no hedge: whatever it was running either answered or failed, and a
+        timer that fired afterwards would offer a second worker for work nobody is doing.
+
+        Args:
+            entry_key: The chat and worker whose timer to cancel.
+        """
+        handle = self._hedge_timers.pop(entry_key, None)
+
+        if handle is None:
+            return
+
+        handle.cancel()
+
+    def _offer_a_hedge(
+        self, chat_id: ChatId, worker_id: WorkerId, sink: InputSink, request_id: RequestId
+    ) -> None:
+        """Grant a second worker for a slot that has been running too long, if there is room.
+
+        The slot may be gone by now even though ``release`` cancels the timer: a timer that had
+        already fired is past cancelling, so this re-reads the table rather than trusting that it
+        was called at a good moment. The sink comes from the closure, because the chat that held
+        the slot is the chat the grant goes to and ``detach`` cancels the timer with it.
+
+        Every reason not to hedge is one boolean rather than five early returns, and that is
+        deliberate. Two of them -- a slot that is gone and a chat that is gone -- are the real-clock
+        race above, which ``FakeClock`` cannot reproduce: it re-checks each timer as it drains, so a
+        cancel always wins and the callback never runs late. As early returns they were branches no
+        test could reach, and the choice was a coverage pragma, which is a comment, or deleting the
+        guard and taking a ``KeyError`` inside a timer callback. Folded into one decision they are
+        inputs rather than branches, the guard stays, and the caps cover the false side.
+
+        Capacity is checked against both caps, because a hedge is an ordinary extra worker as far
+        as the limits are concerned. A chat at its cap would rather spend its last slot on a
+        request with no worker at all than on a second worker for one that has one.
+
+        Args:
+            chat_id: The chat the slow slot belongs to.
+            worker_id: The worker holding it.
+            sink: Where the grant goes, captured when the timer was armed.
+            request_id: The request the slow slot is running, captured with it.
+        """
+        self._hedge_timers.pop((chat_id, worker_id), None)
+
+        held_in_chat = self._held.get(chat_id, {})
+
+        slot_is_still_held = worker_id in held_in_chat
+
+        nothing_is_waiting = len(self._waiting) == 0
+
+        global_count = self._global_held_count()
+
+        process_has_room = global_count < self._max_workers_global
+
+        chat_has_room = len(held_in_chat) < self._max_workers_per_chat
+
+        worth_hedging = (
+            slot_is_still_held and nothing_is_waiting and process_has_room and chat_has_room
+        )
+
+        if not worth_hedging:
+            return
+
+        hedge_worker_id = self._ids.new_worker_id()
+
+        held_in_chat[hedge_worker_id] = _HeldSlot(
+            request_id=request_id,
+            cost_class=HEDGED_COST_CLASS,
+            granted_at=self._clock.now(),
+        )
+
+        grant = SlotGranted(request_id=request_id, worker_id=hedge_worker_id, hedge=True)
+
+        sink(grant)
+
     def _pump(self) -> None:
         """Grant to the first queued request whose chat has room, until none has.
 
@@ -421,13 +623,19 @@ class SimpleSlotManager:
 
         held_in_chat = self._held.setdefault(entry.chat_id, {})
 
-        held_in_chat[worker_id] = entry.request_id
+        held_in_chat[worker_id] = _HeldSlot(
+            request_id=entry.request_id,
+            cost_class=entry.cost_class,
+            granted_at=self._clock.now(),
+        )
 
         grant = SlotGranted(
             request_id=entry.request_id, worker_id=worker_id, hedge=GRANTS_ARE_NOT_HEDGED
         )
 
         sink(grant)
+
+        self._arm_the_hedge(entry.chat_id, worker_id, entry.cost_class)
 
         return True
 
@@ -562,7 +770,9 @@ class FairSlotManager:
 
         self._next_ticket = ticket + 1
 
-        entry = _Waiting(chat_id=chat_id, request_id=request_id, ticket=ticket)
+        entry = _Waiting(
+            chat_id=chat_id, request_id=request_id, cost_class=cost_class, ticket=ticket
+        )
 
         if delay_s == NO_DELAY:
             self._enqueue(entry)
@@ -607,6 +817,17 @@ class FairSlotManager:
             return False
 
         return _names_this_request(queue, chat_id, request_id)
+
+    def hedge_later(self, chat_id: ChatId, worker_ids: tuple[WorkerId, ...]) -> None:
+        """Do nothing: this manager offers no hedges, so it has none to move.
+
+        It is here for the protocol, not for behaviour. ``SimpleSlotManager`` is the one the
+        process runs on, and this one is kept for the fairness properties recorded against it.
+
+        Args:
+            chat_id: Ignored.
+            worker_ids: Ignored.
+        """
 
     def release(self, chat_id: ChatId, worker_id: WorkerId) -> None:
         """Give back the slot one worker was holding, if this manager still holds it.

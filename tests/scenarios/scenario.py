@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from chatagent.actor.slots import DEFAULT_HEDGE_AFTER_S
 from chatagent.sim.worker_fake import ScriptedFailure
 
 __all__ = [
@@ -102,6 +103,15 @@ class Scenario:
     send_failures: tuple[ArmSendFailure, ...] = ()
 
     require_mention: bool = False
+
+    hedge_after_s: float = DEFAULT_HEDGE_AFTER_S
+    """How long a quick run may go before a second worker is offered.
+
+    The default is the real threshold, so a scenario shows hedging wherever hedging would really
+    happen. A scenario about something else that deliberately makes a quick question take far
+    longer than its class allows raises this, because otherwise its golden records two features
+    racing and the one it is named for gets lost.
+    """
 
 
 @dataclass(frozen=True)

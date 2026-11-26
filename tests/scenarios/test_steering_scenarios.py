@@ -46,6 +46,16 @@ PATIENT_MODEL_SECONDS = 2.0
 RACING_MODEL_SECONDS = 6.0
 """Long enough that an amendment twelve seconds in arrives inside the answering call."""
 
+
+STEERING_NOT_HEDGING = 600.0
+"""A hedge threshold these three scenarios will never reach, which is the point.
+
+Each makes a quick question take far longer than its class allows so that an amendment can land
+mid-run, which is also exactly what part 7.2's hedge is for. With the real threshold their goldens
+record a hedge starting beside the steer, and the feature each is named for gets lost in the race.
+`hedge_slow_worker` is the scenario whose golden shows hedging.
+"""
+
 AMEND_STEER = WorkerScenario(
     name="amend_steer",
     steps=(
@@ -54,6 +64,7 @@ AMEND_STEER = WorkerScenario(
     ),
     fetch_latency_seconds=STEERABLE_FETCH_SECONDS,
     model_latency_seconds=PATIENT_MODEL_SECONDS,
+    hedge_after_s=STEERING_NOT_HEDGING,
 )
 
 AMEND_RESTART = WorkerScenario(
@@ -64,6 +75,7 @@ AMEND_RESTART = WorkerScenario(
     ),
     fetch_latency_seconds=STEERABLE_FETCH_SECONDS,
     model_latency_seconds=PATIENT_MODEL_SECONDS,
+    hedge_after_s=STEERING_NOT_HEDGING,
 )
 
 AMEND_STEER_RACE = WorkerScenario(
@@ -74,6 +86,7 @@ AMEND_STEER_RACE = WorkerScenario(
     ),
     fetch_latency_seconds=RACING_FETCH_SECONDS,
     model_latency_seconds=RACING_MODEL_SECONDS,
+    hedge_after_s=STEERING_NOT_HEDGING,
 )
 
 AMEND_DEEPENS_RESTARTS = WorkerScenario(

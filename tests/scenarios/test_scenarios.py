@@ -63,6 +63,9 @@ from tests.scenarios.test_budget_scenarios import (
     EVERY_SCENARIO as EVERY_BUDGET_SCENARIO,
 )
 from tests.scenarios.test_crash_golden import CRASH_GOLDEN_NAME
+from tests.scenarios.test_hedge_scenarios import (
+    EVERY_SCENARIO as EVERY_HEDGE_SCENARIO,
+)
 from tests.scenarios.test_model_intake_scenarios import (
     EVERY_SCENARIO as EVERY_MODEL_SCENARIO,
 )
@@ -708,6 +711,9 @@ def test_every_golden_on_disk_belongs_to_a_scenario() -> None:
 
     for one_budget_scenario in EVERY_BUDGET_SCENARIO:
         named.append(one_budget_scenario.name)
+
+    for one_hedge_scenario in EVERY_HEDGE_SCENARIO:
+        named.append(one_hedge_scenario.name)
 
     named.append(CRASH_GOLDEN_NAME)
 
