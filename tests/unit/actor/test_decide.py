@@ -84,6 +84,7 @@ from chatagent.domain.requests import RequestSpec, RequestState
 from chatagent.intake.classifier import Clarify
 from chatagent.intake.rules import IntakeConfig
 from chatagent.outbox.outbox import DeliveryOutcome, PermanentFailure, RetryAfter
+from chatagent.sim.worker_fake import answer_for
 from chatagent.workers.tools import ToolCallRecord
 from tests.builders import (
     make_clarification_asked,
@@ -93,7 +94,6 @@ from tests.builders import (
     make_tool_call_record,
 )
 from tests.conftest import slow_property
-from tests.fakes.worker_fake import answer_for
 from tests.scenarios.invariants import ANSWERING_PARTS
 from tests.unit.actor.input_strategies import (
     INPUT_KINDS,

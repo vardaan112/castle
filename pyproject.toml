@@ -106,6 +106,7 @@ forbidden_modules = [
     "chatagent.workers",
     "chatagent.actor",
     "chatagent.outbox",
+    "chatagent.sim",
     "chatagent.app",
     "chatagent.cli",
 ]
@@ -134,6 +135,7 @@ forbidden_modules = [
     "chatagent.workers",
     "chatagent.actor",
     "chatagent.outbox",
+    "chatagent.sim",
     "chatagent.app",
     "chatagent.cli",
 ]
@@ -162,6 +164,7 @@ forbidden_modules = [
     "chatagent.workers",
     "chatagent.actor",
     "chatagent.outbox",
+    "chatagent.sim",
     "chatagent.app",
     "chatagent.cli",
 ]
@@ -171,6 +174,7 @@ name = "everything else depends inward"
 type = "layers"
 layers = [
     "chatagent.app | chatagent.cli",
+    "chatagent.sim",
     "chatagent.actor",
     "chatagent.intake | chatagent.workers | chatagent.outbox",
     "chatagent.ports",

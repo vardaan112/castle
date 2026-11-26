@@ -1,6 +1,6 @@
 """Plays a scenario with the real classifier call in it, answered by a scripted model.
 
-``runner.py`` plays one chat against ``FakeIntake``, whose three rules stand in for a classifier.
+``runner.py`` plays one chat against ``OracleIntake``, whose three rules stand in for a classifier.
 This module plays the same shape with part 5.1's real prompt, real tool and real validation in the
 path, and only the provider replaced: a scripted classifier reads the burst out of the request it
 was actually sent and answers with seven values the scenario wrote down. What a scenario pins is
@@ -45,7 +45,7 @@ from chatagent.ports.model import (
     TextBlock,
     ToolUseBlock,
 )
-from tests.fakes.worker_fake import FakeWorkerRunner, ScriptedFailure
+from chatagent.sim.worker_fake import FakeWorkerRunner, ScriptedFailure
 from tests.scenarios.invariants import check_invariants
 from tests.scenarios.runner import (
     DRAIN_STEP_SECONDS,

@@ -55,9 +55,14 @@ FIRST_ATTEMPT = 1
 NO_TOOL_CALLS = ()
 
 
-@dataclass
+@dataclass(frozen=True)
 class LiveRun:
-    """One run of this fake that has not finished yet, and the revision it is now answering."""
+    """One run of this fake that has not finished yet, and the revision it is now answering.
+
+    Frozen, like every dataclass under ``src/``: a steer replaces the entry in the table rather
+    than rewriting the one that is there, so nothing holding a reference to it can see the spec
+    change under them mid-turn.
+    """
 
     spec: RequestSpec
 
@@ -223,9 +228,7 @@ class FakeWorkerRunner:
 
                 continue
 
-            live_run.spec = steer.spec
-
-            live_run.revision = steer.revision
+            self._live_runs[one_worker_id] = LiveRun(spec=steer.spec, revision=steer.revision)
 
             applied(one_worker_id, steer.revision)
 

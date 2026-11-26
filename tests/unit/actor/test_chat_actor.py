@@ -69,9 +69,9 @@ from chatagent.intake.rules import IntakeConfig
 from chatagent.outbox.outbox import DeliveryOutcome
 from chatagent.ports.event_store import ConcurrencyError, EventStore, StoredEvent
 from chatagent.ports.gateway import GatewayError, TransientSendError
+from chatagent.sim.oracle_intake import OracleIntake
+from chatagent.sim.worker_fake import FakeWorkerRunner, ScriptedFailure
 from tests.builders import make_chat_message, make_post_confirmed
-from tests.fakes.intake_fake import FakeIntake
-from tests.fakes.worker_fake import FakeWorkerRunner, ScriptedFailure
 
 START = datetime(2026, 1, 1, 9, 0, 0, tzinfo=UTC)
 
@@ -415,7 +415,7 @@ class Parts:
 
     ids: SeededIdGen
 
-    intake: FakeIntake
+    intake: OracleIntake
 
     workers: FakeWorkerRunner
 
@@ -446,7 +446,7 @@ def build_parts(
         gateway=MemoryGateway(clock),
         store=MemoryEventStore(),
         ids=ids,
-        intake=FakeIntake(ids),
+        intake=OracleIntake(ids),
         workers=FakeWorkerRunner(clock, ids, durations, failures),
         slots=SimpleSlotManager(clock, ids),
         debouncer=PassThroughDebouncer(),
@@ -1489,7 +1489,7 @@ class SlowIntake:
         """
         self._clock = clock
 
-        self._inner = FakeIntake(ids)
+        self._inner = OracleIntake(ids)
 
         self._seconds = seconds
 

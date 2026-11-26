@@ -28,13 +28,13 @@ from chatagent.domain.ids import MessageId, RequestId
 from chatagent.domain.messages import OutgoingPost
 from chatagent.domain.policy import APOLOGY_REASON_WORDS, APOLOGY_WITH_REASON, post_key_for
 from chatagent.domain.requests import RequestState
+from chatagent.sim.worker_fake import ScriptedFailure
 from tests.builders import (
     make_outgoing_post,
     make_post_confirmed,
     make_post_intended,
     make_reaction,
 )
-from tests.fakes.worker_fake import ScriptedFailure
 from tests.scenarios import runner
 from tests.scenarios.invariants import (
     ANSWERING_PARTS,

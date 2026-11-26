@@ -72,8 +72,8 @@ from chatagent.domain.policy import OutboxConfig, post_key_for
 from chatagent.domain.requests import Request
 from chatagent.intake.rules import IntakeConfig
 from chatagent.ports.gateway import RejectedSendError, TransientSendError
-from tests.fakes.intake_fake import FakeIntake
-from tests.fakes.worker_fake import FakeWorkerRunner
+from chatagent.sim.oracle_intake import OracleIntake
+from chatagent.sim.worker_fake import FakeWorkerRunner
 from tests.scenarios.invariants import check_invariants
 from tests.scenarios.scenario import (
     ACK_REFERENCE_PREFIX,
@@ -186,7 +186,7 @@ class ScenarioRun:
 
     store: MemoryEventStore
 
-    intake: FakeIntake
+    intake: OracleIntake
 
     workers: FakeWorkerRunner
 
@@ -458,7 +458,7 @@ async def run_scenario(scenario: Scenario) -> ScenarioRun:
 
     ids = SeededIdGen(SCENARIO_SEED)
 
-    intake = FakeIntake(ids)
+    intake = OracleIntake(ids)
 
     workers = FakeWorkerRunner(clock, ids, scenario.worker_durations, scenario.worker_failures)
 

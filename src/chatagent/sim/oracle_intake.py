@@ -1,4 +1,4 @@
-"""FakeIntake: a classifier made of three readable rules, so a scenario is predictable by eye.
+"""OracleIntake: a classifier made of three readable rules, so a scenario is predictable by eye.
 
 It stands where part 5.1's model stands and answers the same question: what is this burst
 about. The rules are the ones part 4.3's brief names — a reply amends what it replies to, "and ..."
@@ -13,6 +13,8 @@ widening of the part brief's wording. ``decide`` is still what rules on the targ
 a follow-up request and cancelled or failed becomes a new question.
 """
 
+from tests.builders import make_intake_decision
+
 from chatagent.actor.inputs import IntakeResolved
 from chatagent.domain.chat_state import ChatState, request_for_platform_message
 from chatagent.domain.decisions import IntakeDecision
@@ -20,7 +22,6 @@ from chatagent.domain.ids import MessageId, RequestId, Seq, UserId
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import MAX_TICKERS, CostClass, Ticker
 from chatagent.ports.ids import IdGen
-from tests.builders import make_intake_decision
 
 __all__ = [
     "AND_PREFIX",
@@ -28,7 +29,7 @@ __all__ = [
     "DEEP_PHRASES",
     "KNOWN_TICKERS",
     "QUICK_PHRASES",
-    "FakeIntake",
+    "OracleIntake",
 ]
 
 KNOWN_TICKERS: tuple[Ticker, ...] = ("NVDA", "AMD", "AAPL", "MSFT", "QQQ", "SPY", "TSM", "INTC")
@@ -309,7 +310,7 @@ def _burst_of(state: ChatState, message_ids: tuple[MessageId, ...]) -> tuple[Cha
     return burst
 
 
-class FakeIntake:
+class OracleIntake:
     """Classifies a burst by three rules, so a scenario's outcome is predictable by reading it."""
 
     def __init__(self, ids: IdGen) -> None:

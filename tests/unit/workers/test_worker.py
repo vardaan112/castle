@@ -38,6 +38,7 @@ from chatagent.ports.model import (
     TextBlock,
     ToolResultBlock,
 )
+from chatagent.sim.worker_runner import ModelWorkerRunner
 from chatagent.workers.cache import ToolCache
 from chatagent.workers.tools import (
     QUOTE_BUCKET_SECONDS,
@@ -90,7 +91,6 @@ from tests.builders import (
     make_tool_use_block,
 )
 from tests.fakes.market_counting import NO_LATENCY, CountingMarket
-from tests.fakes.worker_runner import ModelWorkerRunner
 
 AS_OF = datetime(2026, 1, 2, 15, 0, tzinfo=UTC)
 

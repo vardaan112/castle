@@ -17,9 +17,8 @@ from chatagent.adapters.clock_fake import FakeClock
 from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.domain.ids import ChatId, Revision, make_chat_id, make_request_id, make_worker_id
 from chatagent.domain.requests import MAX_TICKERS, CostClass
-from tests.builders import make_request_spec
-from tests.fakes.intake_fake import cost_class_for, tickers_in
-from tests.fakes.worker_fake import (
+from chatagent.sim.oracle_intake import cost_class_for, tickers_in
+from chatagent.sim.worker_fake import (
     DEEP_SECONDS,
     MEDIUM_SECONDS,
     QUICK_SECONDS,
@@ -27,6 +26,7 @@ from tests.fakes.worker_fake import (
     ScriptedFailure,
     answer_for,
 )
+from tests.builders import make_request_spec
 
 START = datetime(2026, 1, 1, 9, 0, 0, tzinfo=UTC)
 

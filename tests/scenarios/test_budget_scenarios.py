@@ -23,9 +23,9 @@ from chatagent.domain.messages import OutgoingPost
 from chatagent.domain.policy import APOLOGY_REASON_WORDS
 from chatagent.domain.requests import RequestState
 from chatagent.ports.model import ModelRequest, ModelResponse
+from chatagent.sim.worker_fake import ScriptedFailure
 from chatagent.workers.worker import DEFAULT_BUDGETS
 from tests.builders import make_model_response, make_tool_use_block
-from tests.fakes.worker_fake import ScriptedFailure
 from tests.scenarios import runner, worker_loop
 from tests.scenarios.runner import ScenarioRun, check_golden, golden_path, run_scenario
 from tests.scenarios.scenario import At, Scenario

@@ -63,9 +63,9 @@ from chatagent.domain.policy import OutboxConfig
 from chatagent.intake.debounce import ClockDebouncer
 from chatagent.intake.rules import DEFAULT_BURST_WINDOW_MS, IntakeConfig
 from chatagent.ports.event_store import NEW_CHAT_VERSION, StoredEvent
+from chatagent.sim.oracle_intake import OracleIntake
+from chatagent.sim.worker_fake import FakeWorkerRunner
 from tests.builders import make_chat_message, make_inbound_message
-from tests.fakes.intake_fake import FakeIntake
-from tests.fakes.worker_fake import FakeWorkerRunner
 
 START = datetime(2026, 1, 1, 9, 0, 0, tzinfo=UTC)
 
@@ -150,9 +150,9 @@ class ExplodingIntakeError(Exception):
 
 
 class ExplodingIntake:
-    """A classifier that answers like ``FakeIntake`` until it sees the question that kills it."""
+    """A classifier that answers like ``OracleIntake`` until it sees the question that kills it."""
 
-    def __init__(self, inner: FakeIntake) -> None:
+    def __init__(self, inner: OracleIntake) -> None:
         """Wrap a real fake classifier.
 
         Args:
@@ -588,7 +588,7 @@ class Harness:
 
         self.ids = SeededIdGen(seed)
 
-        self.fake_intake = FakeIntake(self.ids)
+        self.fake_intake = OracleIntake(self.ids)
 
         chosen_intake: IntakeRunner = self.fake_intake
 
@@ -882,7 +882,7 @@ async def test_a_new_actor_folds_the_chat_s_existing_log() -> None:
 
     harness.ids = SeededIdGen(SECOND_SEED)
 
-    harness.fake_intake = FakeIntake(harness.ids)
+    harness.fake_intake = OracleIntake(harness.ids)
 
     harness.workers = FakeWorkerRunner(harness.clock, harness.ids)
 

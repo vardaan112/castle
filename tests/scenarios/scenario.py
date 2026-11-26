@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from tests.fakes.worker_fake import ScriptedFailure
+from chatagent.sim.worker_fake import ScriptedFailure
 
 __all__ = [
     "ACK_REFERENCE_PREFIX",
