@@ -263,6 +263,14 @@ class ClosingProbeGateway:
 
         self.stream_was_closed = False
 
+    async def ack(self, message_id: MessageId) -> None:
+        """Forget one delivered message, by passing the ack to the gateway underneath.
+
+        Args:
+            message_id: The message that is now durably recorded.
+        """
+        await self._inner.ack(message_id)
+
     def incoming(self) -> AsyncIterator[InboundMessage]:
         """Return a stream that sets a flag when it is closed."""
         watched = self._watch(self._inner.incoming())
@@ -323,6 +331,14 @@ class RaisingStreamGateway:
         """
         self._inner = inner
 
+    async def ack(self, message_id: MessageId) -> None:
+        """Forget one delivered message, by passing the ack to the gateway underneath.
+
+        Args:
+            message_id: The message that is now durably recorded.
+        """
+        await self._inner.ack(message_id)
+
     def incoming(self) -> AsyncIterator[InboundMessage]:
         """Return a stream that raises as soon as it is read."""
         refusing = self._refuse()
@@ -380,6 +396,14 @@ class RefusingCloseGateway:
         self._inner = inner
 
         self.close_was_attempted = False
+
+    async def ack(self, message_id: MessageId) -> None:
+        """Forget one delivered message, by passing the ack to the gateway underneath.
+
+        Args:
+            message_id: The message that is now durably recorded.
+        """
+        await self._inner.ack(message_id)
 
     def incoming(self) -> AsyncIterator[InboundMessage]:
         """Return a stream that refuses to be closed."""
@@ -446,6 +470,14 @@ class BrokenReactionGateway:
         self._only_for = only_for
 
         self.refusals = 0
+
+    async def ack(self, message_id: MessageId) -> None:
+        """Forget one delivered message, by passing the ack to the gateway underneath.
+
+        Args:
+            message_id: The message that is now durably recorded.
+        """
+        await self._inner.ack(message_id)
 
     def incoming(self) -> AsyncIterator[InboundMessage]:
         """Return the wrapped gateway's stream."""

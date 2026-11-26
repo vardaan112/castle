@@ -1169,3 +1169,67 @@ def test_render_transcript_of_an_empty_transcript_is_an_empty_string() -> None:
     rendered = render_transcript(entries)
 
     assert rendered == ""
+
+
+@pytest.mark.anyio
+async def test_a_delivered_message_is_unacked_until_it_is_acked() -> None:
+    """The count the crash driver reads to know what a restart would hand back.
+
+    Delivery is at least once, so what matters is not how many messages exist but how many the
+    actor has not yet promised to remember. A message only becomes unacked when it is **taken**
+    from the stream, not when it is injected: a message still sitting in the queue has not been
+    delivered to anyone, so a restart does not need to hand it back.
+    """
+    clock = FakeClock(BASE_TIME)
+
+    gateway = MemoryGateway(clock)
+
+    assert gateway.unacked_count() == 0
+
+    first = gateway.inject(
+        chat_id=CHAT_ID, sender=ALICE, text="what's the price of NVDA?", reply_to=None
+    )
+
+    assert gateway.unacked_count() == 0, "an injected message nobody has read is not yet delivered"
+
+    stream = gateway.incoming()
+
+    await anext(stream)
+
+    assert gateway.unacked_count() == 1
+
+    await gateway.ack(first.message_id)
+
+    assert gateway.unacked_count() == 0
+
+    await cast(AsyncGenerator[InboundMessage, None], stream).aclose()
+
+
+@pytest.mark.anyio
+async def test_a_restart_hands_back_only_what_was_not_acked() -> None:
+    """How many come back, counted, so the number is held rather than inferred."""
+    clock = FakeClock(BASE_TIME)
+
+    gateway = MemoryGateway(clock)
+
+    first = gateway.inject(chat_id=CHAT_ID, sender=ALICE, text="price of NVDA?", reply_to=None)
+
+    gateway.inject(chat_id=CHAT_ID, sender=ALICE, text="and AMD?", reply_to=None)
+
+    stream = gateway.incoming()
+
+    await anext(stream)
+
+    await anext(stream)
+
+    await cast(AsyncGenerator[InboundMessage, None], stream).aclose()
+
+    assert gateway.unacked_count() == 2
+
+    await gateway.ack(first.message_id)
+
+    handed_back = gateway.redeliver()
+
+    assert handed_back == 1
+
+    assert gateway.unacked_count() == 1

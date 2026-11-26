@@ -363,6 +363,8 @@ class MemoryGateway:
 
         self._inbound_messages: asyncio.Queue[InboundMessage] = asyncio.Queue()
 
+        self._unacked: dict[MessageId, InboundMessage] = {}
+
         self._entries: list[TranscriptEntry] = []
 
         self._seen_message_ids: set[MessageId] = set()
@@ -466,6 +468,49 @@ class MemoryGateway:
 
         return message_id
 
+    async def ack(self, message_id: MessageId) -> None:
+        """Forget one delivered message, so a restart will not hand it over again.
+
+        Acking twice, or acking something never delivered, does nothing. A platform that errors on
+        an unknown id is reporting its own forgetting rather than a caller's mistake, and a
+        gateway that raised here would turn a harmless duplicate ack into a crash.
+
+        Args:
+            message_id: The message that is now durably recorded.
+        """
+        self._unacked.pop(message_id, None)
+
+    def redeliver(self) -> int:
+        """Hand every unacked message back to the stream, as a restart would.
+
+        This stands in for a process restart, which an in-memory gateway cannot have. The crash
+        driver calls it at the point a real platform would start redelivering, so recovery is
+        tested against the at-least-once promise the port makes rather than against a tidier one
+        this fake could have offered.
+
+        Messages go back in the order they were first delivered, because a chat's arrival order is
+        the one thing a redelivery must not invent.
+
+        Returns:
+            How many messages were handed back.
+        """
+        waiting = list(self._unacked.values())
+
+        for one_message in waiting:
+            self._inbound_messages.put_nowait(one_message)
+
+        handed_back = len(waiting)
+
+        return handed_back
+
+    def unacked_count(self) -> int:
+        """Return how many delivered messages have not been acked.
+
+        Returns:
+            The count.
+        """
+        return len(self._unacked)
+
     async def react(self, reaction: Reaction) -> None:
         """Attach one emoji to a message, at most once per ``post_key``.
 
@@ -546,6 +591,8 @@ class MemoryGateway:
         """
         while True:
             message = await self._inbound_messages.get()
+
+            self._unacked[message.message_id] = message
 
             yield message
 

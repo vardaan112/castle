@@ -212,11 +212,21 @@ class HarnessGateway:
         Args:
             clock: The clock the inner ``MemoryGateway`` stamps its transcript from.
         """
+        self.acked: list[MessageId] = []
+
         self._inner = MemoryGateway(clock)
 
         self._platform_ids: dict[MessageId, MessageId] = {}
 
         self._chat_ids: dict[MessageId, MessageId] = {}
+
+    async def ack(self, message_id: MessageId) -> None:
+        """Record the ack and do nothing else: this double delivers nothing to redeliver.
+
+        Args:
+            message_id: The message that is now durably recorded.
+        """
+        self.acked.append(message_id)
 
     def register(self, message: ChatMessage) -> MessageId:
         """Deliver one ingested message to the platform and remember the id it was given.

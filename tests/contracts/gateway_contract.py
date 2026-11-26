@@ -159,6 +159,16 @@ class GatewayHarness(Protocol):
         """
         ...
 
+    async def restart(self) -> None:
+        """Do whatever a restart is for this platform, after which unacked messages come back.
+
+        The port promises at-least-once delivery: a message the actor has not acked is redelivered
+        after a restart. There is no operation on ``ChatGateway`` that causes one, so it lives
+        here, which is what this suite's harness shape is for. For the in-memory gateway a restart
+        is a method call; for a WebSocket gateway it will be a reconnection.
+        """
+        ...
+
     def arm_accept_then_fail(self, count: int) -> None:
         """Make the next ``count`` sends raise *after* the platform has accepted them.
 
@@ -209,6 +219,10 @@ class MemoryGatewayHarness:
         )
 
         return delivered
+
+    async def restart(self) -> None:
+        """Hand every unacked message back, which is this gateway's whole restart."""
+        self._gateway.redeliver()
 
     def records(self) -> tuple[GatewayRecord, ...]:
         """Return the transcript, one entry at a time, in this suite's shape.
@@ -1310,3 +1324,139 @@ async def test_the_record_is_in_call_completion_order_with_rising_ids(
             this_id = assigned_ids[one_index]
 
             assert this_id > previous_id
+
+
+REDELIVERY_WAIT_SECONDS = 2.0
+
+
+async def next_within(stream: AsyncIterator[InboundMessage]) -> InboundMessage | None:
+    """Return the next message on a stream, or None if none arrives promptly.
+
+    A redelivery test that simply awaited the stream would **hang** when redelivery is broken
+    rather than fail, because nothing ever arrives. Measured against a gateway whose `redeliver`
+    was planted as a no-op, the suite stopped at the 120-second `pytest-timeout` with a traceback
+    into the selector. A bounded wait turns that into a named assertion in two seconds.
+
+    Args:
+        stream: The stream to read.
+
+    Returns:
+        The message, or None on timeout.
+    """
+    try:
+        taken = await asyncio.wait_for(anext(stream), REDELIVERY_WAIT_SECONDS)
+    except TimeoutError:
+        return None
+
+    return taken
+
+
+async def test_acking_a_delivered_message_is_accepted(harness: GatewayHarness) -> None:
+    """The actor acks every message it records, so the ordinary case must not raise."""
+    delivered = await harness.deliver(
+        chat_id=CHAT_ID, sender=ALICE, text="what's the price of NVDA?", reply_to=None
+    )
+
+    stream = harness.gateway.incoming()
+
+    taken = await anext(stream)
+
+    await close_incoming(stream)
+
+    assert taken.message_id == delivered.message_id
+
+    await harness.gateway.ack(delivered.message_id)
+
+
+async def test_acking_twice_does_nothing(harness: GatewayHarness) -> None:
+    """At-least-once delivery means a duplicate ack is ordinary, not an error.
+
+    A gateway that raised here would turn the harmless case into a crash: after a redelivery the
+    actor acks a message it has already acked, because its own log is what it trusts.
+    """
+    delivered = await harness.deliver(
+        chat_id=CHAT_ID, sender=ALICE, text="what's the price of NVDA?", reply_to=None
+    )
+
+    stream = harness.gateway.incoming()
+
+    await anext(stream)
+
+    await close_incoming(stream)
+
+    await harness.gateway.ack(delivered.message_id)
+
+    await harness.gateway.ack(delivered.message_id)
+
+
+async def test_acking_a_message_the_gateway_never_delivered_does_nothing(
+    harness: GatewayHarness,
+) -> None:
+    """A platform that errors on an unknown id is reporting its own forgetting."""
+    await harness.gateway.ack(make_message_id("never-delivered"))
+
+
+async def test_an_unacked_message_comes_back_after_a_restart(harness: GatewayHarness) -> None:
+    """The at-least-once promise: a crash between delivery and the log must not lose a question."""
+    delivered = await harness.deliver(
+        chat_id=CHAT_ID, sender=ALICE, text="what's the price of NVDA?", reply_to=None
+    )
+
+    stream = harness.gateway.incoming()
+
+    first = await anext(stream)
+
+    await close_incoming(stream)
+
+    assert first.message_id == delivered.message_id
+
+    await harness.restart()
+
+    again = harness.gateway.incoming()
+
+    second = await next_within(again)
+
+    await close_incoming(again)
+
+    assert second is not None, "nothing was redelivered, so an unacked message would be lost"
+
+    assert second.message_id == delivered.message_id
+
+
+async def test_an_acked_message_does_not_come_back(harness: GatewayHarness) -> None:
+    """The other half of the promise: acking is what stops a message arriving for ever.
+
+    Without this, a gateway could pass the redelivery test by redelivering everything always, and
+    the actor would re-read its whole history on every restart.
+    """
+    first_message = await harness.deliver(
+        chat_id=CHAT_ID, sender=ALICE, text="what's the price of NVDA?", reply_to=None
+    )
+
+    second_message = await harness.deliver(
+        chat_id=CHAT_ID, sender=ALICE, text="and AMD?", reply_to=None
+    )
+
+    stream = harness.gateway.incoming()
+
+    await anext(stream)
+
+    await anext(stream)
+
+    await close_incoming(stream)
+
+    await harness.gateway.ack(first_message.message_id)
+
+    await harness.restart()
+
+    again = harness.gateway.incoming()
+
+    came_back = await next_within(again)
+
+    await close_incoming(again)
+
+    assert came_back is not None, "the unacked message was not redelivered"
+
+    assert came_back.message_id == second_message.message_id, (
+        "the acked message was redelivered, so acking does not stop redelivery"
+    )

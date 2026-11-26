@@ -134,6 +134,28 @@ class ChatGateway(Protocol):
         """
         ...
 
+    async def ack(self, message_id: MessageId) -> None:
+        """Tell the platform one inbound message has been durably recorded.
+
+        Delivery is **at least once**. A message the actor has not acked is redelivered after a
+        restart, because the alternative is losing a question somebody asked: a gateway that
+        dropped an unacked message would make a crash between delivery and ``MessageReceived``
+        silently lose work, and nothing downstream could tell.
+
+        At-least-once is only safe because ingest is idempotent. The actor appends
+        ``MessageReceived`` first and acks after, so a crash in that gap redelivers a message the
+        log already holds, and the actor drops it by id. Acking first would turn the same gap into
+        a loss.
+
+        Acking a message twice, or one this gateway never delivered, does nothing. A platform that
+        answers an ack with an error about an unknown id is reporting its own forgetting, not a
+        caller's mistake.
+
+        Args:
+            message_id: The message that is now safe to forget.
+        """
+        ...
+
     async def react(self, reaction: Reaction) -> None:
         """Attach one emoji to a message, at most once per ``post_key``.
 
