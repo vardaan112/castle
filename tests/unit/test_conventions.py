@@ -2527,65 +2527,138 @@ def test_the_adapter_coverage_check_matches_a_whole_package_glob() -> None:
     assert omitted_names == []
 
 
-def read_active_decision_literals() -> list[tuple[int, str]]:
-    """Return every double-quoted literal an Active decision row claims the code posts.
+LEDGER_LITERALS_NOT_IN_THE_TREE: dict[str, str] = {
+    "Updated #<n>: \u2026": (
+        "a paraphrase of the shape a member sees, not a string the code holds: the code keeps "
+        "STATUS_UPDATED_PREFIX and interpolates the revision and the question around it"
+    ),
+}
+"""Literals a live ledger row quotes that the tree is not expected to hold verbatim.
 
-    Only rows whose status is Active are read: a Superseded row is a record of what used to be
-    true and is meant to disagree with the tree.
+A row may describe the *shape* a member sees rather than quote a constant. Those are exempt only
+from here, with a reason, so that an exemption is a decision somebody wrote down rather than an
+accident of how a row was punctuated. The test below also fails on an entry nothing quotes, so a
+stale exemption cannot sit here unnoticed.
+"""
+
+
+LEDGER_LITERAL_FLOOR = 4
+"""The fewest literals the two ledgers are expected to quote between them.
+
+A bare ``> 0`` sentinel let a compaction archive four of the five rows carrying user-facing strings
+while the guard stayed green on the one that was left. The floor turns that silent loss of cover
+into a failure.
+"""
+
+
+ELLIPSIS_FORMS = ("\u2026", "...")
+"""The ways a row writes "and the rest of it", which make the quoted text a prefix."""
+
+
+def read_live_ledger_literals() -> list[tuple[str, int, str]]:
+    """Return every double-quoted literal a live ledger row claims the code uses.
+
+    Both ledgers are read. In ``DECISIONS.md`` only Active rows count, because a Superseded row is
+    a record of what used to be true and is meant to disagree with the tree. ``KNOWN_LIMITS.md``
+    has no status column, so every row in it is live.
 
     Returns:
-        One ``(line number, literal)`` pair per quoted literal found in an Active row.
+        One ``(ledger file name, line number, literal)`` triple per quoted literal found.
     """
     this_file = pathlib.Path(__file__).resolve()
 
     repo_root = this_file.parents[2]
 
-    decisions_path = repo_root / "DECISIONS.md"
+    found: list[tuple[str, int, str]] = []
 
-    decisions_text = decisions_path.read_text(encoding="utf-8")
+    for one_name in ["DECISIONS.md", "KNOWN_LIMITS.md"]:
+        ledger_text = (repo_root / one_name).read_text(encoding="utf-8")
 
-    found: list[tuple[int, str]] = []
+        only_active_rows_count = one_name == "DECISIONS.md"
 
-    line_number = 0
+        line_number = 0
 
-    for one_line in decisions_text.splitlines():
-        line_number = line_number + 1
+        for one_line in ledger_text.splitlines():
+            line_number = line_number + 1
 
-        if not one_line.startswith("|"):
-            continue
+            if not one_line.startswith("|"):
+                continue
 
-        if not one_line.rstrip().endswith("| Active |"):
-            continue
+            if one_line.startswith("| ---"):
+                continue
 
-        for one_match in re.finditer(r'`"([^"`]{12,})"`', one_line):
-            found.append((line_number, one_match.group(1)))
+            if one_line.startswith("| area ") or one_line.startswith("| date "):
+                continue
+
+            if only_active_rows_count and not one_line.rstrip().endswith("| Active |"):
+                continue
+
+            for one_match in re.finditer(r'`"([^"`]{12,})"`', one_line):
+                found.append((one_name, line_number, one_match.group(1)))
 
     return found
 
 
-def test_every_literal_an_active_decision_quotes_is_in_the_tree() -> None:
-    """Hold the decision log's quoted user-facing strings to the strings the code actually uses.
+def literal_is_in_the_tree(literal: str, searched_text: str) -> bool:
+    """Say whether one quoted literal is borne out by the code.
+
+    Three ways count. The literal appears whole. Or it ends in an ellipsis, which makes it a
+    prefix, and what comes before the ellipsis appears. Or it quotes a template, in which case it
+    is split on its placeholders and every substantial segment has to appear.
+
+    Args:
+        literal: The quoted text a row claims the code uses.
+        searched_text: Every Python file under ``src/`` and ``tests/``, concatenated.
+
+    Returns:
+        True when the tree bears the literal out.
+    """
+    if literal in searched_text:
+        return True
+
+    trimmed = literal
+
+    for one_form in ELLIPSIS_FORMS:
+        if trimmed.endswith(one_form):
+            trimmed = trimmed[: -len(one_form)]
+
+            break
+
+    if trimmed != literal and trimmed != "" and trimmed in searched_text:
+        return True
+
+    segments = re.split(r"\{[^}]*\}", trimmed)
+
+    every_segment_is_present = True
+
+    for one_segment in segments:
+        if len(one_segment) < MIN_LITERAL_FRAGMENT:
+            continue
+
+        if one_segment not in searched_text:
+            every_segment_is_present = False
+
+    return every_segment_is_present
+
+
+def test_every_literal_a_live_ledger_row_quotes_is_in_the_tree() -> None:
+    """Hold both ledgers' quoted user-facing strings to the strings the code actually uses.
 
     This is the cheapest guard against the failure this project finds most often: a fix lands in
     the code while the prose describing the old behaviour is left standing somewhere else. The
-    Stage B exit audit found exactly one such row — an Active row still quoting the apology text
-    that part 3.1's sweep had replaced — and swept this class exhaustively to show it was bounded
-    rather than the tip of an iceberg.
+    guard used to read ``DECISIONS.md`` alone, so the second ledger's 139 rows were held to
+    nothing; the Stage C audit recorded that as a limit and this is it closed.
 
-    A literal is only checked when its row is **Active**: a Superseded row exists precisely to
-    record what used to be true, so disagreeing with the tree is its job. Literals shorter than a
-    dozen characters are skipped, because a short quoted fragment is usually a field name or a
-    status word rather than something a user reads.
-
-    A row may quote a **template** — `"On it: {question}"` — where the code holds the prefix and
-    interpolates the rest, so a literal that does not appear whole is split on its placeholders and
-    each substantial segment is looked for instead. That is what makes the check report drift in
-    what the user reads rather than drift in how a row chose to write it down.
+    A literal that ends in an ellipsis is read as a prefix, because a row writing "and the rest"
+    is quoting the part the code fixes. A literal quoting a template is split on its placeholders.
+    A row that paraphrases rather than quotes is exempt only through
+    ``LEDGER_LITERALS_NOT_IN_THE_TREE``, with a reason, and an exemption nothing quotes fails too.
     """
-    quoted_literals = read_active_decision_literals()
+    quoted_literals = read_live_ledger_literals()
 
-    assert len(quoted_literals) > 0, (
-        "no Active decision row quotes a literal; has the format changed?"
+    assert len(quoted_literals) >= LEDGER_LITERAL_FLOOR, (
+        f"the ledgers quote only {len(quoted_literals)} literals, fewer than the "
+        f"{LEDGER_LITERAL_FLOOR} expected; has a compaction archived the rows that carry them?"
     )
 
     this_file = pathlib.Path(__file__).resolve()
@@ -2600,53 +2673,41 @@ def test_every_literal_an_active_decision_quotes_is_in_the_tree() -> None:
 
     missing: list[str] = []
 
-    for one_line_number, one_literal in quoted_literals:
-        if one_literal in searched_text:
+    exemptions_used: set[str] = set()
+
+    for one_name, one_line_number, one_literal in quoted_literals:
+        if one_literal in LEDGER_LITERALS_NOT_IN_THE_TREE:
+            exemptions_used.add(one_literal)
+
             continue
 
-        segments = re.split(r"\{[^}]*\}", one_literal)
-
-        every_segment_is_present = True
-
-        for one_segment in segments:
-            if len(one_segment) < MIN_LITERAL_FRAGMENT:
-                continue
-
-            if one_segment not in searched_text:
-                every_segment_is_present = False
-
-        if every_segment_is_present:
+        if literal_is_in_the_tree(one_literal, searched_text):
             continue
 
-        missing.append(f"DECISIONS.md:{one_line_number} quotes {one_literal!r}")
+        missing.append(f"{one_name}:{one_line_number} quotes {one_literal!r}")
 
     failure_message = (
-        f"these Active decision rows quote a user-facing literal that appears nowhere under "
-        f"src/ or tests/, so either the code moved on or the row should be Superseded: {missing}"
+        f"these live ledger rows quote a user-facing literal that appears nowhere under "
+        f"src/ or tests/, so either the code moved on or the row should be retired: {missing}"
     )
 
     assert missing == [], failure_message
+
+    unused_exemptions = sorted(set(LEDGER_LITERALS_NOT_IN_THE_TREE) - exemptions_used)
+
+    unused_message = (
+        f"these literal exemptions are not quoted by any live ledger row any more, so they should "
+        f"be deleted: {unused_exemptions}"
+    )
+
+    assert unused_exemptions == [], unused_message
 
 
 LEDGER_IDENTIFIER_SHAPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 
 LEDGER_NAMES_NOT_IN_THE_TREE: dict[str, str] = {
     "SystemExit": "a builtin exception, named by the row about a worker raising one",
-    "snake_case": "a PEP 8 naming style, not a symbol",
-    "UPPER_SNAKE": "a PEP 8 naming style, not a symbol",
-    "CapWords": "a PEP 8 naming style, not a symbol",
-    "Error": "the suffix ruff's N818 asks for, not a class this repo defines",
-    "collect_ignore": "pytest's own hook, named as one way a guardrail suite could be emptied",
-    "pytest_plugins": "pytest's own config key, named by the row explaining why it was not used",
     "pytest_runtest_teardown(trylast=True)": "pytest's own hook, named as the exit for a limit",
-    "PytestDeprecationWarning": "pytest's class, named by the row that configured the warning away",
-    "Union[...]": "typing's spelling, recorded as the one this repo rejected",
-    "types.UnionType": "a standard library type the row reasons about",
-    "union_tag_not_found": "a pydantic error code, not a name this project defines",
-    "union_tag_invalid": "a pydantic error code, not a name this project defines",
-    'ZoneInfo("Europe/London")': "a standard library zone used in a past round-trip probe",
-    "TzInfo(0)": "pydantic's repr for a zero offset, quoted from that probe's output",
-    "F_FULLFSYNC": "a macOS fsync flag, named to bound a durability claim",
     "object.__setattr__": "a standard library escape hatch the row names as a hazard",
     "operator.attrgetter": "a standard library indirection the ast scanner cannot see",
     "asyncio.Lock.acquire": "a standard library method whose fast path the row reasons about",
