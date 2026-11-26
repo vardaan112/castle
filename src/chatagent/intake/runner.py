@@ -20,6 +20,7 @@ from chatagent.domain.decisions import (
     IntakeKind,
 )
 from chatagent.domain.ids import MessageId, ModelCallId, RequestId
+from chatagent.domain.log_fields import MISSING_FIELD
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import CostClass
 from chatagent.intake.classifier import (
@@ -49,7 +50,6 @@ __all__ = [
 
 LOGGER = logging.getLogger(__name__)
 
-MISSING_FIELD = "-"
 
 MAX_MODEL_RETRIES = 2
 """How many further calls one burst is worth after the first has failed."""

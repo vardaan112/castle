@@ -68,6 +68,7 @@ from chatagent.domain.chat_state import ChatState, empty
 from chatagent.domain.errors import IllegalTransition, StateError
 from chatagent.domain.events import FailureReason
 from chatagent.domain.ids import ChatId, MessageId, RequestId, Revision, Seq, WorkerId
+from chatagent.domain.log_fields import MISSING_FIELD
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import CostClass
 from chatagent.outbox.outbox import deliver
@@ -105,8 +106,6 @@ INTERNAL_FAILURE_REASON: FailureReason = "internal"
 
 NO_RETRY_AFTER: float | None = None
 
-MISSING_FIELD = "-"
-"""What a log line says for a field the input it is about does not carry."""
 
 NOTHING_PENDING = 0
 

@@ -95,6 +95,27 @@ class _Waiting:
     ticket: int
 
 
+def _names_this_request(entries: list[_Waiting], chat_id: ChatId, request_id: RequestId) -> bool:
+    """Say whether one of these waiting entries is this chat's request.
+
+    Args:
+        entries: The entries to look through.
+        chat_id: The chat to match.
+        request_id: The request to match.
+
+    Returns:
+        True when one entry names both.
+    """
+    for one_entry in entries:
+        if one_entry.chat_id != chat_id:
+            continue
+
+        if one_entry.request_id == request_id:
+            return True
+
+    return False
+
+
 class SimpleSlotManager:
     """Grants worker slots under a per-chat cap and a global cap, first served among the free.
 
@@ -190,6 +211,11 @@ class SimpleSlotManager:
 
             raise ValueError(negative_message)
 
+        already_pending = self._is_already_pending(chat_id, request_id)
+
+        if already_pending:
+            return
+
         ticket = self._next_ticket
 
         self._next_ticket = ticket + 1
@@ -208,6 +234,32 @@ class SimpleSlotManager:
         self._timers[ticket] = handle
 
         self._delayed[ticket] = entry
+
+    def _is_already_pending(self, chat_id: ChatId, request_id: RequestId) -> bool:
+        """Say whether this request is already waiting for a slot or waiting out a delay.
+
+        A **granted** request is not pending: its entry left the queue when the slot was granted.
+        That is the whole point of keying on pending rather than on ever-requested. A retry asks
+        again under the same request id once its slot has been released, and the scheduler's
+        hedging asks for a second slot for a request that is already running, so a guard that
+        remembered every request ever asked for would break the first and forbid the second.
+
+        Args:
+            chat_id: The chat asking.
+            request_id: The request asking.
+
+        Returns:
+            True when a repeat should be ignored.
+        """
+        delayed_entries: list[_Waiting] = []
+
+        for one_ticket in self._delayed:
+            delayed_entries.append(self._delayed[one_ticket])
+
+        if _names_this_request(delayed_entries, chat_id, request_id):
+            return True
+
+        return _names_this_request(self._waiting, chat_id, request_id)
 
     def release(self, chat_id: ChatId, worker_id: WorkerId) -> None:
         """Give back the slot one worker was holding, if this manager still holds it.
@@ -488,6 +540,11 @@ class FairSlotManager:
 
             raise ValueError(negative_message)
 
+        already_pending = self._is_already_pending(chat_id, request_id)
+
+        if already_pending:
+            return
+
         ticket = self._next_ticket
 
         self._next_ticket = ticket + 1
@@ -506,6 +563,37 @@ class FairSlotManager:
         self._timers[ticket] = handle
 
         self._delayed[ticket] = entry
+
+    def _is_already_pending(self, chat_id: ChatId, request_id: RequestId) -> bool:
+        """Say whether this request is already waiting for a slot or waiting out a delay.
+
+        A **granted** request is not pending: its entry left the queue when the slot was granted.
+        That is the whole point of keying on pending rather than on ever-requested. A retry asks
+        again under the same request id once its slot has been released, and the scheduler's
+        hedging asks for a second slot for a request that is already running, so a guard that
+        remembered every request ever asked for would break the first and forbid the second.
+
+        Args:
+            chat_id: The chat asking.
+            request_id: The request asking.
+
+        Returns:
+            True when a repeat should be ignored.
+        """
+        delayed_entries: list[_Waiting] = []
+
+        for one_ticket in self._delayed:
+            delayed_entries.append(self._delayed[one_ticket])
+
+        if _names_this_request(delayed_entries, chat_id, request_id):
+            return True
+
+        queue = self._queues.get(chat_id)
+
+        if queue is None:
+            return False
+
+        return _names_this_request(queue, chat_id, request_id)
 
     def release(self, chat_id: ChatId, worker_id: WorkerId) -> None:
         """Give back the slot one worker was holding, if this manager still holds it.

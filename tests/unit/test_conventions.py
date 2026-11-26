@@ -13,6 +13,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 import chatagent
+from chatagent.domain.log_fields import LOG_FIELD_KEYS
 
 BANNED_CALLABLE_RULES = {
     "datetime.datetime.now": "datetime.now outside adapters",
@@ -2134,6 +2135,107 @@ def test_the_post_key_parsing_check_allows_using_a_key_whole() -> None:
     findings = find_post_key_parsing(WORKER_PATH, whole_text)
 
     assert findings == []
+
+
+LOGGER_METHOD_NAMES = frozenset({"debug", "info", "warning", "error", "critical", "exception"})
+"""The logging methods a call site may use, so a receiver named ``LOGGER`` is unambiguous."""
+
+
+def log_calls_under(source_root: pathlib.Path) -> list[tuple[str, int, str]]:
+    """Return every call made on a module's ``LOGGER``, with the format string it was given.
+
+    Keying on the receiver's name rather than on the method name is what keeps
+    ``one_task.exception()`` out: a dropped task's exception is retrieved with the same method name
+    a logger carries, and there are four such calls under ``src/``.
+
+    Args:
+        source_root: The ``src`` directory to walk.
+
+    Returns:
+        One ``(path relative to the root, line number, format string)`` triple per call. A call
+        whose first argument is not a plain string is reported with an empty format string, so it
+        fails the test below rather than passing unseen.
+    """
+    found: list[tuple[str, int, str]] = []
+
+    for one_path in sorted(source_root.rglob("*.py")):
+        tree = ast.parse(one_path.read_text(encoding="utf-8"))
+
+        for one_node in ast.walk(tree):
+            if not isinstance(one_node, ast.Call):
+                continue
+
+            called = one_node.func
+
+            if not isinstance(called, ast.Attribute):
+                continue
+
+            if called.attr not in LOGGER_METHOD_NAMES:
+                continue
+
+            receiver = called.value
+
+            if not isinstance(receiver, ast.Name):
+                continue
+
+            if receiver.id != "LOGGER":
+                continue
+
+            format_text = ""
+
+            if len(one_node.args) > 0:
+                first_argument = one_node.args[0]
+
+                if isinstance(first_argument, ast.Constant) and isinstance(
+                    first_argument.value, str
+                ):
+                    format_text = first_argument.value
+
+            relative = one_path.relative_to(source_root)
+
+            found.append((str(relative), one_node.lineno, format_text))
+
+    return found
+
+
+def test_every_log_call_names_the_chat_the_request_and_the_revision() -> None:
+    """``CLAUDE.md`` says every log line carries all three keys; this is that rule, enforced.
+
+    The keys are read out of the format string rather than out of keyword arguments, because that
+    is how every call site writes them: the three values are positional and the keys are literal
+    text. A rule demanding keyword arguments would fail all ten calls and be a migration rather
+    than a guard.
+
+    A call that cannot supply a value writes ``MISSING_FIELD`` for it, which is why this holds the
+    *keys* and not the values. Seven of the ten call sites need the sentinel for at least one key,
+    and two need it for all three: intake decides whether a burst becomes a request at all, and one
+    model client serves every chat, so there is nothing truthful to put there. Demanding real
+    values would be unsatisfiable without threading a chat through the model port.
+    """
+    source_root = find_source_tree_root()
+
+    every_call = log_calls_under(source_root)
+
+    assert len(every_call) > 0, "no log calls found under src/; has the logger name changed?"
+
+    missing: list[str] = []
+
+    for one_file, one_line, one_format in every_call:
+        absent: list[str] = []
+
+        for one_key in LOG_FIELD_KEYS:
+            if f"{one_key}=" not in one_format:
+                absent.append(one_key)
+
+        if len(absent) > 0:
+            missing.append(f"{one_file}:{one_line} omits {absent}")
+
+    failure_message = (
+        f"every log call must name chat_id, request_id and revision, writing MISSING_FIELD where "
+        f"there is no value; these do not: {missing}"
+    )
+
+    assert missing == [], failure_message
 
 
 def test_no_source_file_parses_a_post_key_to_find_a_request() -> None:

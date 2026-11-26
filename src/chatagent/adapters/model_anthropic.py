@@ -38,6 +38,7 @@ from anthropic.types import TextBlock as SdkTextBlock
 from anthropic.types import ToolUseBlock as SdkToolUseBlock
 from pydantic import JsonValue
 
+from chatagent.domain.log_fields import MISSING_FIELD
 from chatagent.ports.model import (
     BadRequestError,
     ContentBlock,
@@ -75,7 +76,6 @@ __all__ = [
 
 LOGGER = logging.getLogger(__name__)
 
-MISSING_FIELD = "-"
 
 INTAKE_MODEL_ENVIRONMENT_VARIABLE = "CASTLE_INTAKE_MODEL"
 

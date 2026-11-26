@@ -1584,3 +1584,202 @@ def test_every_waiting_request_is_granted_once_capacity_frees(
         assert walk.outstanding[one_chat_id] == [], (
             f"{one_chat_id} has requests that were never granted a slot"
         )
+
+
+REQUEST_ONE: RequestId = make_request_id("req-one")
+
+
+def test_a_repeated_request_while_one_is_queued_grants_only_one_slot() -> None:
+    """Asking twice for the same request must not take two slots.
+
+    The actor can reach ``request`` twice for one request: a recovery re-queues what the log says
+    was running, and a retry asks again. A second ticket spends a slot on a worker that never
+    starts, which costs a queue cycle and a worker id for nothing.
+    """
+    manager, _clock = build_manager(per_chat=1, globally=1)
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, request_number(99), QUICK, 0.0)
+
+    occupying_grant = sink.grants()[0]
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 0.0)
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 0.0)
+
+    assert manager.waiting_count() == 1, "the repeat was queued a second time"
+
+    manager.release(CHAT_A, occupying_grant.worker_id)
+
+    grants = sink.grants()
+
+    assert len(grants) == 2, "the repeat took a second slot"
+
+    assert grants[1].request_id == REQUEST_ONE
+
+    assert manager.waiting_count() == 0
+
+
+async def test_a_repeated_request_while_one_waits_out_a_delay_arms_one_timer() -> None:
+    """A delayed repeat is pending too, so it must not arm a second wait."""
+    manager, clock = build_manager()
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 5.0)
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 5.0)
+
+    assert manager.pending_timer_count() == 1, "the repeat armed a second wait"
+
+    await clock.advance(5.0)
+
+    grants = sink.grants()
+
+    assert len(grants) == 1
+
+
+def test_a_request_is_honoured_again_once_its_slot_has_been_released() -> None:
+    """The guard is keyed on pending, not on ever-requested, so a retry still works.
+
+    This is the half that would break if the guard remembered every request it had ever seen: a
+    retryable failure releases the slot and asks again under the same request id.
+    """
+    manager, _clock = build_manager(per_chat=1, globally=1)
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 0.0)
+
+    first_grant = sink.grants()[0]
+
+    manager.release(CHAT_A, first_grant.worker_id)
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 0.0)
+
+    grants = sink.grants()
+
+    assert len(grants) == 2, "a retry under the same request id was refused a slot"
+
+    assert grants[0].worker_id != grants[1].worker_id
+
+
+def test_a_running_request_may_still_ask_for_a_second_slot() -> None:
+    """A granted request is not pending, which is what leaves room for a hedge.
+
+    ``SlotGranted`` already carries a ``hedge`` flag and the scheduler part will grant a second
+    slot for one request. A guard keyed on ever-requested would forbid that outright, so this test
+    pins the looser rule deliberately rather than by accident.
+    """
+    manager, _clock = build_manager(per_chat=2, globally=2)
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 0.0)
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 0.0)
+
+    grants = sink.grants()
+
+    assert len(grants) == 2, "a running request could not be given a second slot"
+
+
+def test_a_repeated_request_is_honoured_again_after_the_chat_is_detached() -> None:
+    """Detaching drops a chat's queue, so nothing is left behind to suppress the next ask."""
+    manager, _clock = build_manager(per_chat=1, globally=1)
+
+    first_sink = RecordingSink()
+
+    manager.attach(CHAT_A, first_sink)
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 5.0)
+
+    manager.detach(CHAT_A)
+
+    second_sink = RecordingSink()
+
+    manager.attach(CHAT_A, second_sink)
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 0.0)
+
+    assert len(second_sink.grants()) == 1, "the detached chat's entry blocked the new ask"
+
+
+def test_a_repeated_fair_request_while_one_is_queued_grants_only_one_slot() -> None:
+    """The manager the registry actually runs has the same guard."""
+    manager, _clock = build_fair_manager(per_chat=1, globally=1)
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, request_number(99), QUICK, 0.0)
+
+    occupying_grant = sink.grants()[0]
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 0.0)
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 0.0)
+
+    assert manager.waiting_count_for(CHAT_A) == 1, "the repeat was queued a second time"
+
+    manager.release(CHAT_A, occupying_grant.worker_id)
+
+    grants = sink.grants()
+
+    assert len(grants) == 2, "the repeat took a second slot"
+
+    assert grants[1].request_id == REQUEST_ONE
+
+
+def test_two_chats_asking_for_the_same_request_id_are_not_confused() -> None:
+    """The guard is keyed on the pair, so one chat's request never suppresses another's."""
+    manager, _clock = build_fair_manager(per_chat=1, globally=2)
+
+    sink_a = RecordingSink()
+
+    sink_b = RecordingSink()
+
+    manager.attach(CHAT_A, sink_a)
+
+    manager.attach(CHAT_B, sink_b)
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 0.0)
+
+    manager.request(CHAT_B, REQUEST_ONE, QUICK, 0.0)
+
+    assert len(sink_a.grants()) == 1
+
+    assert len(sink_b.grants()) == 1, "the other chat's identical id suppressed this one"
+
+
+async def test_a_repeated_fair_request_while_one_waits_out_a_delay_arms_one_timer() -> None:
+    """The delayed half of the guard, on the manager the registry runs.
+
+    A retry's wait lives in the delay table rather than in a chat's queue, so the two halves of
+    the pending check are separate code paths and each needs its own case on each manager.
+    """
+    manager, clock = build_fair_manager()
+
+    sink = RecordingSink()
+
+    manager.attach(CHAT_A, sink)
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 5.0)
+
+    manager.request(CHAT_A, REQUEST_ONE, QUICK, 5.0)
+
+    assert manager.pending_timer_count() == 1, "the repeat armed a second wait"
+
+    await clock.advance(5.0)
+
+    assert len(sink.grants()) == 1

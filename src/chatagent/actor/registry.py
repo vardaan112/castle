@@ -33,6 +33,7 @@ from chatagent.actor.inputs import BurstClosed, Incoming
 from chatagent.domain.chat_state import ChatState, fold
 from chatagent.domain.events import Event
 from chatagent.domain.ids import ChatId
+from chatagent.domain.log_fields import MISSING_FIELD
 from chatagent.domain.messages import ChatMessage, InboundMessage
 from chatagent.intake.debounce import ClockDebouncer, ClosedBurst
 from chatagent.ports.clock import Clock
@@ -52,8 +53,6 @@ __all__ = [
 LOGGER = logging.getLogger(__name__)
 
 NOTHING_ROUTED = 0
-
-MISSING_FIELD = "-"
 
 
 @runtime_checkable
