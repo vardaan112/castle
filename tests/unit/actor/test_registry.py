@@ -49,7 +49,7 @@ from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.adapters.store_memory import MemoryEventStore
 from chatagent.domain.chat_state import ChatState, empty
 from chatagent.domain.errors import StateError
-from chatagent.domain.events import Event, RequestRequeued
+from chatagent.domain.events import Event, PostConfirmed, RequestRequeued
 from chatagent.domain.ids import (
     ChatId,
     MessageId,
@@ -2217,5 +2217,99 @@ async def test_a_registry_over_an_empty_log_recovers_nothing() -> None:
     types_seen = await stored_event_types(harness, CHAT_A)
 
     assert "RequestRequeued" not in types_seen, "a fresh chat recovered something"
+
+    await harness.registry.aclose()
+
+
+async def test_a_crash_mid_worker_leaves_the_request_running_until_recovery() -> None:
+    """Boundary `mid_worker`: the process dies while a worker is spending its time.
+
+    This is the boundary with the most at stake, because the work was started and paid for and the
+    log says so. What the log cannot say is that nobody is coming back for it, which is why
+    `RequestRequeued` exists and why recovery has to emit one.
+    """
+    harness = Harness()
+
+    harness.registry.start()
+
+    harness.say(CHAT_A, ALICE, "do a deep dive on NVDA's last quarter")
+
+    await harness.clock.advance(WINDOW_SECONDS)
+
+    await harness.clock.run_until_idle()
+
+    await harness.clock.advance(MID_RUN_SECONDS)
+
+    mid_run = await stored_event_types(harness, CHAT_A)
+
+    assert "WorkerStarted" in mid_run
+
+    assert "RequestRequeued" not in mid_run, "nothing should be requeued before the crash"
+
+    await harness.registry.aclose()
+
+    second = harness.build_registry()
+
+    harness.registry = second
+
+    second.start()
+
+    recovered = await second.recover_every_chat()
+
+    assert recovered > 0, "recovery built no actors, so nothing could be recovered"
+
+    await harness.settle()
+
+    after = await stored_event_types(harness, CHAT_A)
+
+    assert "RequestRequeued" in after
+
+    await harness.registry.aclose()
+
+
+async def test_a_crash_mid_delivery_does_not_post_the_same_key_twice() -> None:
+    """Boundary `mid_delivery`: the process dies with a post written down and not confirmed.
+
+    The log holds a `PostIntended` and cannot say whether the platform took it. The retry after
+    recovery has to reach the **same** post, which is what the gateway's key fence is for, and a
+    member seeing one answer twice is the visible form of getting it wrong.
+    """
+    harness = Harness()
+
+    harness.registry.start()
+
+    harness.say(CHAT_A, ALICE, "what's the price of NVDA?")
+
+    await harness.clock.advance(WINDOW_SECONDS)
+
+    await harness.settle()
+
+    before = await stored_event_types(harness, CHAT_A)
+
+    assert "PostIntended" in before
+
+    await harness.registry.aclose()
+
+    second = harness.build_registry()
+
+    harness.registry = second
+
+    second.start()
+
+    await second.recover_every_chat()
+
+    await harness.settle()
+
+    stored = await harness.store.read(CHAT_A)
+
+    confirmed_keys: list[str] = []
+
+    for one_stored in stored:
+        if isinstance(one_stored.event, PostConfirmed):
+            confirmed_keys.append(one_stored.event.post_key)
+
+    assert len(confirmed_keys) == len(set(confirmed_keys)), (
+        f"a post key was confirmed twice across the crash: {confirmed_keys}"
+    )
 
     await harness.registry.aclose()
