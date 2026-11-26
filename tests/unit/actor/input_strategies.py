@@ -20,6 +20,7 @@ from chatagent.actor.inputs import (
     ActorInput,
     BurstClosed,
     DeliveryFinished,
+    FastTakeDelivered,
     Incoming,
     IntakeResolved,
     Recover,
@@ -106,6 +107,7 @@ INPUT_KINDS = [
     "tick",
     "delivery",
     "recover",
+    "fast_take",
 ]
 """The kinds ``draw_actor_input_for`` chooses between, one per member of the input union.
 
@@ -478,6 +480,46 @@ def draw_worker_steered_for(draw: st.DrawFn, state: ChatState) -> WorkerSteeredI
 
 
 @st.composite
+def draw_fast_take_delivered_for(draw: st.DrawFn, state: ChatState) -> FastTakeDelivered:
+    """Draw a fast take for a request the chat holds, at a revision it has reached.
+
+    An older revision is drawn as well as the current one, because a take of a question that was
+    since amended is the case the policy has to refuse rather than a case that cannot happen.
+
+    Args:
+        draw: Hypothesis' draw function, taken from the enclosing composite strategy.
+        state: The chat the take is about.
+
+    Returns:
+        The input.
+    """
+    known_ids = sorted(state.requests)
+
+    if len(known_ids) == 0:
+        stray = FastTakeDelivered(
+            request_id=make_request_id("req-unknown"),
+            revision=make_revision(1),
+            text="first look at a question this chat never had",
+        )
+
+        return stray
+
+    chosen_id = draw(st.sampled_from(known_ids))
+
+    chosen = state.requests[chosen_id]
+
+    revision = draw(st.integers(min_value=1, max_value=chosen.revision))
+
+    built = FastTakeDelivered(
+        request_id=chosen_id,
+        revision=make_revision(revision),
+        text="first look at the question",
+    )
+
+    return built
+
+
+@st.composite
 def draw_delivery_finished_for(draw: st.DrawFn, state: ChatState) -> DeliveryFinished:
     """Draw a delivery outcome shaped the way ``deliver`` really returns them.
 
@@ -666,6 +708,9 @@ def draw_actor_input_for(draw: st.DrawFn, state: ChatState) -> ActorInput:
 
     if kind == "recover":
         return Recover()
+
+    if kind == "fast_take":
+        return draw(draw_fast_take_delivered_for(state))
 
     return draw(draw_delivery_finished_for(state))
 

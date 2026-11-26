@@ -50,6 +50,7 @@ from chatagent.actor.effects import (
     Effect,
     RequestSlot,
     RunIntakeModel,
+    StartFastTake,
     StartWorker,
     SteerWorker,
     WakeAt,
@@ -58,6 +59,7 @@ from chatagent.actor.inputs import (
     ActorInput,
     BurstClosed,
     DeliveryFinished,
+    FastTakeDelivered,
     IntakeResolved,
     Recover,
     SlotGranted,
@@ -191,6 +193,25 @@ class WorkerRunner(Protocol):
         Args:
             steer: The request, the runs to reach, and the spec and revision they should take on.
             applied: Called with a worker id and a revision when that run really applies a steer.
+        """
+        ...
+
+    async def fast_take(self, start: StartFastTake) -> str | None:
+        """Make one cheap first pass at a deep question, or return None if it cannot.
+
+        It returns the text rather than an input, because a fast take has nothing to report but
+        its words: no worker id to release, no attempt to count, no slot to give back.
+
+        ``None`` is the whole of its failure handling. A take is a nicety and the request is being
+        answered properly either way, so a runner that cannot make one says so and the actor writes
+        nothing down. An exception here would be the alternative, and it would put a failure in the
+        log about work nobody asked to be reliable.
+
+        Args:
+            start: The request, revision and spec to take a pass at.
+
+        Returns:
+            The take's text, or None when there is none to give.
         """
         ...
 
@@ -446,6 +467,8 @@ class ChatActor:
         self._intake_tasks: dict[tuple[MessageId, ...], asyncio.Task[None]] = {}
 
         self._ack_tasks: set[asyncio.Task[None]] = set()
+
+        self._fast_take_tasks: set[asyncio.Task[None]] = set()
 
         self._delivery_task: asyncio.Task[None] | None = None
 
@@ -728,7 +751,14 @@ class ChatActor:
         self._delivery_task = None
 
     def _every_live_task(self) -> list[asyncio.Task[None]]:
-        """Return a snapshot of every supervised task, which done callbacks mutate underneath."""
+        """Return a snapshot of every supervised task, which done callbacks mutate underneath.
+
+        The ack and fast-take sets belong here even though neither reports anything back. A task
+        this does not name is one ``aclose`` cannot wait for, so it outlives the actor and the
+        event loop complains about it after the test that created it has passed. The acks were
+        already missing and got away with it because an in-memory ack finishes immediately; a fast
+        take sleeps, so it did not.
+        """
         collected: list[asyncio.Task[None]] = []
 
         for one_worker_task in self._worker_tasks.values():
@@ -736,6 +766,12 @@ class ChatActor:
 
         for one_intake_task in self._intake_tasks.values():
             collected.append(one_intake_task)
+
+        for one_ack_task in self._ack_tasks:
+            collected.append(one_ack_task)
+
+        for one_fast_take_task in self._fast_take_tasks:
+            collected.append(one_fast_take_task)
 
         delivery_task = self._delivery_task
 
@@ -961,7 +997,69 @@ class ChatActor:
 
             return
 
+        if isinstance(effect, StartFastTake):
+            self._start_fast_take(effect)
+
+            return
+
         self._set_the_wake(effect)
+
+    def _start_fast_take(self, effect: StartFastTake) -> None:
+        """Run one cheap first pass in a task of its own, and submit whatever it says.
+
+        Detached rather than awaited, because the real work is already running and a take that
+        held up the actor's step would delay the answer it exists to cover for. A take that
+        returns nothing submits nothing: there is no event for "no quick take", because the
+        absence of a post is already the whole of it.
+
+        Args:
+            effect: The request, revision and spec to take a pass at.
+        """
+        coroutine = self._carry_out_fast_take(effect)
+
+        task = asyncio.create_task(coroutine)
+
+        self._fast_take_tasks.add(task)
+
+        task.add_done_callback(self._fast_take_tasks.discard)
+
+    async def _carry_out_fast_take(self, effect: StartFastTake) -> None:
+        """Ask the runner for a take and submit it when there is one.
+
+        A raising runner is logged and dropped rather than allowed to kill the chat. The port says
+        a take's failure costs nothing, and that has to be true of a bug in the runner as well as
+        of a model that would not answer: the request is still being answered properly, and one
+        fewer thing was said in the meantime. Dropping it silently would be the other mistake, so
+        it is logged with the three fields every log line here carries.
+
+        ``CancelledError`` is re-raised untouched. Shutdown cancels this task, and swallowing that
+        would make ``aclose`` wait for work it had just told to stop.
+
+        Args:
+            effect: The request, revision and spec to take a pass at.
+        """
+        try:
+            text = await self._workers.fast_take(effect)
+        except asyncio.CancelledError:
+            raise
+        except Exception as problem:
+            LOGGER.warning(
+                "a fast take failed and was dropped: chat_id=%s request_id=%s revision=%s "
+                "reason=%s",
+                self._chat_id,
+                effect.request_id,
+                effect.revision,
+                problem,
+            )
+
+            return
+
+        if text is None:
+            return
+
+        self.submit(
+            FastTakeDelivered(request_id=effect.request_id, revision=effect.revision, text=text)
+        )
 
     def _start_ack(self, effect: AckMessage) -> None:
         """Tell the platform one message is recorded, in a task of its own.

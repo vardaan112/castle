@@ -12,7 +12,7 @@ worker id it was started under.
 from functools import partial
 
 from chatagent.actor.chat_actor import ChatContext, SteerSink
-from chatagent.actor.effects import StartWorker, SteerWorker
+from chatagent.actor.effects import StartFastTake, StartWorker, SteerWorker
 from chatagent.actor.inputs import WorkerErrored, WorkerReported
 from chatagent.domain.ids import Revision, WorkerId
 from chatagent.workers.worker import Worker, WorkerAnswer, WorkerJob
@@ -38,6 +38,17 @@ class ModelWorkerRunner:
         self.steers_taken: list[tuple[WorkerId, Revision]] = []
 
         self._sinks: dict[WorkerId, SteerSink] = {}
+
+    async def fast_take(self, start: StartFastTake) -> str | None:
+        """Make no quick take: a real fast take is a model call this part does not wire yet.
+
+        Args:
+            start: Ignored.
+
+        Returns:
+            None, which the actor treats as "nothing to say".
+        """
+        return None
 
     async def run(self, start: StartWorker, context: ChatContext) -> WorkerReported | WorkerErrored:
         """Answer one request and hand the outcome back in the actor's own shape.

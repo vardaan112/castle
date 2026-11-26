@@ -9,9 +9,10 @@ slots every QUEUED request, so the requeued one is slotted in the same step. Slo
 miss exactly the requests recovery exists for, and the suite would still be green.
 """
 
-from chatagent.actor.effects import Debounce, RequestSlot
-from chatagent.actor.inputs import Recover
+from chatagent.actor.effects import Debounce, RequestSlot, StartFastTake
+from chatagent.actor.inputs import FastTakeDelivered, Recover, SlotGranted
 from chatagent.domain.events import RequestRequeued
+from chatagent.domain.ids import make_request_id, make_revision, make_worker_id
 from chatagent.domain.requests import RequestState
 from tests.unit.actor.scenarios import ALICE, chat_with_messages, chat_with_request_in
 from tests.unit.actor.test_decide import effect_types, event_types, run
@@ -87,3 +88,101 @@ def test_an_unsettled_message_is_handed_back_to_the_debouncer() -> None:
             debounced.append(one_effect.message.message_id)
 
     assert len(debounced) == 2, "both unsettled messages should be re-debounced"
+
+
+def test_a_deep_request_asks_for_a_fast_take_when_its_first_worker_starts() -> None:
+    """The case the feature is for: a slow question gets something said early."""
+    scenario = chat_with_request_in(RequestState.QUEUED, cost_class="deep")
+
+    only_id = sorted(scenario.state.requests)[0]
+
+    step = run(
+        scenario.state,
+        SlotGranted(request_id=only_id, worker_id=make_worker_id("wrk-fast"), hedge=False),
+    )
+
+    takes: list[StartFastTake] = []
+
+    for one_effect in step.effects:
+        if isinstance(one_effect, StartFastTake):
+            takes.append(one_effect)
+
+    assert len(takes) == 1
+
+    assert takes[0].request_id == only_id
+
+
+def test_a_quick_request_asks_for_no_fast_take() -> None:
+    """A quick answer arrives in seconds, so a take of it would say less and arrive with it."""
+    scenario = chat_with_request_in(RequestState.QUEUED, cost_class="quick")
+
+    only_id = sorted(scenario.state.requests)[0]
+
+    step = run(
+        scenario.state,
+        SlotGranted(request_id=only_id, worker_id=make_worker_id("wrk-quick"), hedge=False),
+    )
+
+    assert "StartFastTake" not in effect_types(step)
+
+
+def test_a_hedge_asks_for_no_fast_take() -> None:
+    """A hedge joins a run already going, so that request already had its take."""
+    scenario = chat_with_request_in(RequestState.RUNNING, cost_class="deep")
+
+    only_id = sorted(scenario.state.requests)[0]
+
+    step = run(
+        scenario.state,
+        SlotGranted(request_id=only_id, worker_id=make_worker_id("wrk-hedge"), hedge=True),
+    )
+
+    assert "StartFastTake" not in effect_types(step)
+
+
+def test_a_fast_take_for_a_request_the_chat_never_had_is_dropped() -> None:
+    """Writing it down would put an event in the log naming a request the fold cannot find."""
+    scenario = chat_with_messages(1, ALICE)
+
+    step = run(
+        scenario.state,
+        FastTakeDelivered(
+            request_id=make_request_id("req-never"),
+            revision=make_revision(1),
+            text="first look at nothing",
+        ),
+    )
+
+    assert event_types(step) == []
+
+
+def test_a_fast_take_for_a_finished_request_is_dropped() -> None:
+    """A take has no state to clean up, so the only thing to do is not write it down."""
+    scenario = chat_with_request_in(RequestState.CANCELLED, cost_class="deep")
+
+    only_id = sorted(scenario.state.requests)[0]
+
+    step = run(
+        scenario.state,
+        FastTakeDelivered(
+            request_id=only_id, revision=make_revision(1), text="first look at the question"
+        ),
+    )
+
+    assert "FastTakeReady" not in event_types(step)
+
+
+def test_a_fast_take_for_a_live_request_is_recorded() -> None:
+    """The ordinary case, and the one the policy reads to decide whether to post it."""
+    scenario = chat_with_request_in(RequestState.RUNNING, cost_class="deep")
+
+    only_id = sorted(scenario.state.requests)[0]
+
+    step = run(
+        scenario.state,
+        FastTakeDelivered(
+            request_id=only_id, revision=make_revision(1), text="first look at the question"
+        ),
+    )
+
+    assert "FastTakeReady" in event_types(step)

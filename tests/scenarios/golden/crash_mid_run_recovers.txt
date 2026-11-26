@@ -9,8 +9,11 @@ before the crash
   4  PostIntended
   5  WorkerStarted
   6  PostConfirmed
-  7  PostIntended
-  8  PostConfirmed
+  7  FastTakeReady
+  8  PostIntended
+  9  PostConfirmed
+ 10  PostIntended
+ 11  PostConfirmed
 
 after recovery
 --------------
@@ -21,10 +24,13 @@ after recovery
   4  PostIntended
   5  WorkerStarted
   6  PostConfirmed
-  7  PostIntended
-  8  PostConfirmed
-  9  RequestRequeued  reason=crash_recovery
- 10  WorkerStarted
- 11  ResultReady
- 12  PostIntended
- 13  PostConfirmed
+  7  FastTakeReady
+  8  PostIntended
+  9  PostConfirmed
+ 10  PostIntended
+ 11  PostConfirmed
+ 12  RequestRequeued  reason=crash_recovery
+ 13  WorkerStarted
+ 14  ResultReady
+ 15  PostIntended
+ 16  PostConfirmed

@@ -26,7 +26,7 @@ from chatagent.actor.chat_actor import (
     WorkerRunner,
 )
 from chatagent.actor.decide import ActorConfig
-from chatagent.actor.effects import StartWorker, SteerWorker
+from chatagent.actor.effects import StartFastTake, StartWorker, SteerWorker
 from chatagent.actor.inputs import (
     ActorInput,
     BurstClosed,
@@ -62,13 +62,13 @@ from chatagent.domain.ids import (
     make_user_id,
     make_worker_id,
 )
-from chatagent.domain.messages import ChatMessage
+from chatagent.domain.messages import ChatMessage, InboundMessage, OutgoingPost, Reaction
 from chatagent.domain.policy import OutboxConfig, post_key_for
 from chatagent.domain.requests import CostClass, RequestState
 from chatagent.intake.rules import IntakeConfig
 from chatagent.outbox.outbox import DeliveryOutcome
 from chatagent.ports.event_store import ConcurrencyError, EventStore, StoredEvent
-from chatagent.ports.gateway import GatewayError, TransientSendError
+from chatagent.ports.gateway import ChatGateway, GatewayError, TransientSendError
 from chatagent.sim.oracle_intake import OracleIntake
 from chatagent.sim.worker_fake import FakeWorkerRunner, ScriptedFailure
 from tests.builders import make_chat_message, make_post_confirmed
@@ -370,6 +370,17 @@ class CrashingWorkers:
 
         self.runs = 0
 
+    async def fast_take(self, start: StartFastTake) -> str | None:
+        """Make no quick take: this double is about the real worker's behaviour.
+
+        Args:
+            start: Ignored.
+
+        Returns:
+            None, which the actor treats as "nothing to say".
+        """
+        return None
+
     async def run(self, start: StartWorker, context: ChatContext) -> WorkerReported | WorkerErrored:
         """Raise on the first run, and answer every run after it.
 
@@ -479,6 +490,7 @@ def build_config(require_mention: bool = False, min_post_gap_ms: int = NO_GAP_MS
 def build_actor(
     parts: Parts,
     store: EventStore | None = None,
+    gateway: ChatGateway | None = None,
     intake: IntakeRunner | None = None,
     workers: WorkerRunner | None = None,
     slots: SlotManager | None = None,
@@ -499,6 +511,11 @@ def build_actor(
     Returns:
         The actor, not yet started.
     """
+    chosen_gateway: ChatGateway = parts.gateway
+
+    if gateway is not None:
+        chosen_gateway = gateway
+
     chosen_store: EventStore = parts.store
 
     if store is not None:
@@ -534,7 +551,7 @@ def build_actor(
         chosen_store,
         parts.clock,
         parts.ids,
-        parts.gateway,
+        chosen_gateway,
         chosen_intake,
         chosen_workers,
         chosen_slots,
@@ -1722,6 +1739,17 @@ class SlowToDieWorkers:
 
         self.steers_ignored = 0
 
+    async def fast_take(self, start: StartFastTake) -> str | None:
+        """Make no quick take: this double is about the real worker's behaviour.
+
+        Args:
+            start: Ignored.
+
+        Returns:
+            None, which the actor treats as "nothing to say".
+        """
+        return None
+
     async def run(self, start: StartWorker, context: ChatContext) -> WorkerReported | WorkerErrored:
         """Wait to be cancelled, then take a while about it.
 
@@ -1918,7 +1946,12 @@ async def test_a_retrys_wait_is_handed_to_the_scheduler_and_really_waited() -> N
 
 
 async def test_a_second_wake_is_set_after_the_first_one_has_fired() -> None:
-    """A fired timer leaves nothing behind, so the next deadline is not swallowed as older."""
+    """A fired timer leaves nothing behind, so the next deadline is not swallowed as older.
+
+    The second advance is the quick take's. Part 7.2 gave a deep request a cheap first pass that
+    posts at two seconds, before the status line at three, so arming the refusal any earlier would
+    refuse the take instead of the status line and this test would be about something else.
+    """
     parts = build_parts()
 
     actor = build_actor(parts)
@@ -1931,9 +1964,11 @@ async def test_a_second_wake_is_set_after_the_first_one_has_fired() -> None:
 
     assert actor.pending_wake_at() == START + timedelta(seconds=3.0)
 
+    await parts.clock.advance(1.0)
+
     parts.gateway.fail_next(1, TransientSendError(10.0))
 
-    await parts.clock.advance(2.0)
+    await parts.clock.advance(1.0)
 
     assert actor.has_pending_wake() is True, "the refused status line asked for another wake"
 
@@ -2303,3 +2338,183 @@ def _never_applied(worker_id: WorkerId, revision: Revision) -> None:
         revision: The revision it claimed to move to.
     """
     raise AssertionError(f"worker {worker_id} applied a steer to revision {revision}")
+
+
+class RaisingFastTakeWorkers:
+    """A runner whose quick take blows up, to prove the chat survives it."""
+
+    def __init__(self, clock: FakeClock, ids: SeededIdGen) -> None:
+        """Wrap a working runner and break only its fast take.
+
+        Args:
+            clock: The clock the real runner spends.
+            ids: Where the real runner's call ids come from.
+        """
+        self._inner = FakeWorkerRunner(clock, ids)
+
+        self.fast_takes_asked = 0
+
+    async def run(self, start: StartWorker, context: ChatContext) -> WorkerReported | WorkerErrored:
+        """Run the real worker.
+
+        Args:
+            start: The request to run.
+            context: What the chat looks like around it.
+
+        Returns:
+            Whatever the real runner said.
+        """
+        reported = await self._inner.run(start, context)
+
+        return reported
+
+    async def fast_take(self, start: StartFastTake) -> str | None:
+        """Blow up instead of answering.
+
+        Args:
+            start: Ignored.
+
+        Returns:
+            Never.
+
+        Raises:
+            RuntimeError: Always.
+        """
+        self.fast_takes_asked = self.fast_takes_asked + 1
+
+        broken_message = "this runner cannot make a quick take"
+
+        raise RuntimeError(broken_message)
+
+    def steer(self, steer: SteerWorker, applied: SteerSink) -> None:
+        """Pass a steer to the real runner.
+
+        Args:
+            steer: The amendment to hand over.
+            applied: Where the runner says it landed.
+        """
+        self._inner.steer(steer, applied)
+
+    async def aclose(self) -> None:
+        """Close the real runner."""
+        await self._inner.aclose()
+
+
+async def test_a_fast_take_that_raises_does_not_kill_the_chat() -> None:
+    """The port says a take's failure costs nothing, and that has to include a runner's bug.
+
+    The request is still being answered properly either way; one fewer thing was said in the
+    meantime. An actor that died here would turn a nicety into an outage.
+    """
+    parts = build_parts()
+
+    broken = RaisingFastTakeWorkers(parts.clock, parts.ids)
+
+    actor = build_actor(parts, workers=broken)
+
+    actor.start()
+
+    say(parts, actor, ALICE, DEEP_QQQ)
+
+    try:
+        await parts.clock.advance(10.0)
+
+        assert broken.fast_takes_asked == 1, "the take was never attempted"
+
+        assert actor.failure is None, f"the chat died over a quick take: {actor.failure}"
+    finally:
+        await actor.aclose()
+
+        await parts.slots.aclose()
+
+    posted = [one.text for one in parts.gateway.transcript() if getattr(one, "text", None)]
+
+    quick_takes: list[str] = []
+
+    for one_text in posted:
+        if one_text.startswith("Quick take:"):
+            quick_takes.append(one_text)
+
+    assert quick_takes == [], "a take that raised still reached the chat"
+
+
+class SlowAckGateway:
+    """A platform whose ack takes time, so a close can land while one is in flight."""
+
+    def __init__(self, inner: MemoryGateway, clock: FakeClock, ack_seconds: float) -> None:
+        """Wrap a working gateway and slow only its ack.
+
+        Args:
+            inner: The platform that does the delivering and the posting.
+            clock: Where the delay is spent, so it is virtual.
+            ack_seconds: How long an ack takes.
+        """
+        self._inner = inner
+
+        self._clock = clock
+
+        self._ack_seconds = ack_seconds
+
+        self.acks_started = 0
+
+    def incoming(self) -> AsyncIterator[InboundMessage]:
+        """Return the real gateway's stream."""
+        return self._inner.incoming()
+
+    async def post(self, post: OutgoingPost) -> MessageId:
+        """Post through the real gateway.
+
+        Args:
+            post: What to send.
+
+        Returns:
+            The platform's id.
+        """
+        return await self._inner.post(post)
+
+    async def react(self, reaction: Reaction) -> None:
+        """React through the real gateway.
+
+        Args:
+            reaction: The emoji to attach.
+        """
+        await self._inner.react(reaction)
+
+    async def ack(self, message_id: MessageId) -> None:
+        """Take a while, then ack.
+
+        Args:
+            message_id: The message to forget.
+        """
+        self.acks_started = self.acks_started + 1
+
+        await self._clock.sleep(self._ack_seconds)
+
+        await self._inner.ack(message_id)
+
+
+async def test_closing_waits_for_an_ack_still_in_flight() -> None:
+    """An ack task `aclose` does not know about is one that outlives the actor.
+
+    It would then be cancelled by the event loop's own teardown and reported as a task whose
+    exception nobody retrieved, in whatever test happened to run next. The acks were missing from
+    the supervised set for exactly this reason and got away with it because an in-memory ack
+    finishes immediately.
+    """
+    parts = build_parts()
+
+    slow = SlowAckGateway(parts.gateway, parts.clock, 30.0)
+
+    actor = build_actor(parts, gateway=slow)
+
+    actor.start()
+
+    say(parts, actor, ALICE, NVDA_PRICE)
+
+    await parts.clock.run_until_idle()
+
+    assert slow.acks_started == 1, "the ack was never started"
+
+    await actor.aclose()
+
+    await parts.slots.aclose()

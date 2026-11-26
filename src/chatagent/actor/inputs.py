@@ -23,6 +23,7 @@ __all__ = [
     "ActorInput",
     "BurstClosed",
     "DeliveryFinished",
+    "FastTakeDelivered",
     "Incoming",
     "IntakeResolved",
     "Recover",
@@ -158,6 +159,26 @@ class Tick:
 
 
 @dataclass(frozen=True)
+class FastTakeDelivered:
+    """A cheap first pass came back, carrying the revision it was a take of and its text.
+
+    The revision is the take's, not the request's. By the time this arrives the request may have
+    been amended, and the policy is what decides whether a take of the old question is still worth
+    saying; this input's job is to record what came back, faithfully.
+
+    A fast take that failed sends nothing. It is not an attempt and holds no slot, so there is
+    nothing to release and nothing to retry: the request is still being answered properly, and one
+    fewer thing was said in the meantime.
+    """
+
+    request_id: RequestId
+
+    revision: Revision
+
+    text: str
+
+
+@dataclass(frozen=True)
 class Recover:
     """This actor has just been built over a log that a dead process left behind.
 
@@ -188,6 +209,7 @@ type ActorInput = (
     | WorkerSteeredInput
     | Tick
     | DeliveryFinished
+    | FastTakeDelivered
     | Recover
 )
 """One thing that arrived in the actor's inbox, in the nine shapes it can take.

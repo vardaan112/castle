@@ -3,10 +3,11 @@ scenario: burst_reply_closes_immediately / demo-chat
 -- chat --
 [09:00:00] msg_000001 alice: deep dive on NVDA margins
 [09:00:00] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
-[09:00:03] msg_000002 bot [req_0001_00000000:1:status] (reply to msg_000001 "deep dive on NVDA margins"): On it: deep dive on NVDA margins
-[09:00:05] msg_000003 alice (reply to msg_000001 "deep dive on NVDA margins"): make it the last five years
-[09:00:05] msg_000004 bot [req_0001_00000000:2:status] (reply to msg_000001 "deep dive on NVDA margins"): Updated #2: make it the last five years
-[09:00:25] msg_000005 bot [req_0001_00000000:2:full] (reply to msg_000001 "deep dive on NVDA margins"): (updated: make it the last five years)
+[09:00:02] msg_000002 bot [req_0001_00000000:1:fast] (reply to msg_000001 "deep dive on NVDA margins"): Quick take: looking at this now, the full answer is still running
+[09:00:03] msg_000003 bot [req_0001_00000000:1:status] (reply to msg_000001 "deep dive on NVDA margins"): On it: deep dive on NVDA margins
+[09:00:05] msg_000004 alice (reply to msg_000001 "deep dive on NVDA margins"): make it the last five years
+[09:00:05] msg_000005 bot [req_0001_00000000:2:status] (reply to msg_000001 "deep dive on NVDA margins"): Updated #2: make it the last five years
+[09:00:25] msg_000006 bot [req_0001_00000000:2:full] (reply to msg_000001 "deep dive on NVDA margins"): (updated: make it the last five years)
 
 Answer to: make it the last five years (rev 2)
 
@@ -17,7 +18,7 @@ req_0001_00000000 alice seq=0 rev=2 POSTED medium "make it the last five years"
 [09:00:00] IntakeDecided msg_000001 source=model kind=new
 [09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
 [09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
-[09:00:05] IntakeDecided msg_000003 source=model kind=amend
+[09:00:05] IntakeDecided msg_000004 source=model kind=amend
 [09:00:05] RequestAmended req_0001_00000000 rev=2 mode=restart
 [09:00:05] WorkerStarted req_0001_00000000 rev=2 attempt=2 worker=wrk_0001_00000001
 [09:00:25] ResultReady req_0001_00000000 rev=2 attempt=2

@@ -8,6 +8,7 @@ from chatagent.actor.inputs import (
     ActorInput,
     BurstClosed,
     DeliveryFinished,
+    FastTakeDelivered,
     Incoming,
     IntakeResolved,
     Recover,
@@ -39,11 +40,13 @@ INPUT_CLASSES = [
     WorkerSteeredInput,
     Tick,
     DeliveryFinished,
+    FastTakeDelivered,
     Recover,
 ]
 
 EXPECTED_FIELDS: list[tuple[type[Any], list[str]]] = [
     (Recover, []),
+    (FastTakeDelivered, ["request_id", "revision", "text"]),
     (Incoming, ["message"]),
     (BurstClosed, ["user_id", "message_ids"]),
     (IntakeResolved, ["message_ids", "decision", "model_call_id", "fell_back"]),
@@ -132,6 +135,11 @@ def one_of_each() -> list[ActorInput]:
         Tick(),
         DeliveryFinished(outcome=DeliveryOutcome(confirmations=(), halted_by=None)),
         Recover(),
+        FastTakeDelivered(
+            request_id=make_request_id("req-1"),
+            revision=make_revision(1),
+            text="first look at the question",
+        ),
     ]
 
     return every_input

@@ -35,6 +35,7 @@ from chatagent.actor.effects import (
     Effect,
     RequestSlot,
     RunIntakeModel,
+    StartFastTake,
     StartWorker,
     SteerWorker,
     WakeAt,
@@ -43,6 +44,7 @@ from chatagent.actor.inputs import (
     ActorInput,
     BurstClosed,
     DeliveryFinished,
+    FastTakeDelivered,
     Incoming,
     IntakeResolved,
     Recover,
@@ -63,6 +65,7 @@ from chatagent.domain.events import (
     ClarificationExpired,
     Event,
     FailureReason,
+    FastTakeReady,
     IntakeDecided,
     IntakeSource,
     MessageReceived,
@@ -177,6 +180,9 @@ RESTARTING_STATES: frozenset[RequestState] = frozenset([RequestState.RUNNING, Re
 NO_ATTEMPTS = 0
 
 FIRST_ATTEMPT = 1
+
+DEEP_COST_CLASS = "deep"
+"""The one cost class a fast take is worth making, because it is the only slow one."""
 
 FIRST_BACKOFF_INDEX = 0
 
@@ -1494,6 +1500,89 @@ def _on_intake_resolved(
     _apply_decision(run, outcome, burst, now, config, ids)
 
 
+def _ask_for_a_fast_take(
+    run: _Run,
+    request_id: RequestId,
+    target: Request,
+    attempt: int,
+    request_is_running: bool,
+) -> None:
+    """Ask for a cheap first pass, but only on a deep request's very first start.
+
+    Three conditions, and each rules out a case where a take would be waste rather than help:
+
+    - **deep only.** A quick request is answered in seconds, so a take of it would arrive about
+      when the answer does and say less.
+    - **not a hedge.** A hedge is a second worker on a run already going, so its request already
+      had its take when the first worker started. This is checked before the attempt count because
+      it is a fact about *this* start, while the attempt is derived from the request's history: a
+      hedge of a first attempt would otherwise fall through to a condition that happens to catch
+      it for the wrong reason.
+    - **the first attempt only.** A retry means the member has already waited through one run; a
+      second quick take at that point repeats what they were told rather than adding to it.
+
+    Args:
+        run: The step being decided.
+        request_id: The request starting work.
+        target: That request, for its spec and revision.
+        attempt: Which attempt is starting, counted from one.
+        request_is_running: Whether this start is a hedge alongside a live worker.
+    """
+    is_deep = target.spec.cost_class == DEEP_COST_CLASS
+
+    if not is_deep:
+        return
+
+    if request_is_running:
+        return
+
+    is_first_attempt = attempt == FIRST_ATTEMPT
+
+    if not is_first_attempt:
+        return
+
+    run.add_effect(StartFastTake(request_id=request_id, revision=target.revision, spec=target.spec))
+
+
+def _on_fast_take_delivered(
+    run: _Run, actor_input: FastTakeDelivered, now: datetime, ids: IdGen
+) -> None:
+    """Record a cheap first pass, or drop it when the request has moved past wanting one.
+
+    The request can be gone or finished by the time this arrives, and a take has no state of its
+    own to clean up, so there is nothing to do but not write it down. Writing it anyway would put
+    an event in the log naming a request that no longer exists, which the fold refuses.
+
+    The revision is **not** checked here. A take of an older revision is recorded and the policy
+    decides it is too stale to post, which keeps the judgement in one place rather than two.
+
+    Args:
+        run: The step being decided.
+        actor_input: The take that came back.
+        now: The time to stamp the event at.
+        ids: Where the event id comes from.
+    """
+    target = run.state.requests.get(actor_input.request_id)
+
+    if target is None:
+        return
+
+    if is_terminal(target.state):
+        return
+
+    ready = FastTakeReady(
+        event_id=ids.new_event_id(),
+        chat_id=run.state.chat_id,
+        at=now,
+        causation_id=run.caused_by(),
+        request_id=actor_input.request_id,
+        revision=actor_input.revision,
+        text=actor_input.text,
+    )
+
+    run.add_event(ready)
+
+
 def _on_slot_granted(run: _Run, actor_input: SlotGranted, now: datetime, ids: IdGen) -> None:
     """Spend a granted slot, or let the actor release it because there is nothing to run.
 
@@ -1559,6 +1648,8 @@ def _on_slot_granted(run: _Run, actor_input: SlotGranted, now: datetime, ids: Id
             spec=target.spec,
         )
     )
+
+    _ask_for_a_fast_take(run, actor_input.request_id, target, attempt, request_is_running)
 
 
 def _on_worker_reported(run: _Run, actor_input: WorkerReported, now: datetime, ids: IdGen) -> None:
@@ -2139,6 +2230,9 @@ def decide(
 
     elif isinstance(actor_input, DeliveryFinished):
         _on_delivery_finished(run, actor_input, now, ids)
+
+    elif isinstance(actor_input, FastTakeDelivered):
+        _on_fast_take_delivered(run, actor_input, now, ids)
 
     elif isinstance(actor_input, Recover):
         _on_recover(run, now, ids)

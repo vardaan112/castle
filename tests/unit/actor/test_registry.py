@@ -22,7 +22,7 @@ from chatagent.actor.chat_actor import (
     SteerSink,
 )
 from chatagent.actor.decide import ActorConfig
-from chatagent.actor.effects import StartWorker, SteerWorker
+from chatagent.actor.effects import StartFastTake, StartWorker, SteerWorker
 from chatagent.actor.inputs import (
     ActorInput,
     BurstClosed,
@@ -113,7 +113,24 @@ class CountingWorkers:
         """
         self._inner = inner
 
+        self.fast_takes_asked = 0
+
         self.closes = 0
+
+    async def fast_take(self, start: StartFastTake) -> str | None:
+        """Count the take and pass it to the runner underneath.
+
+        Args:
+            start: The request, revision and spec to take a pass at.
+
+        Returns:
+            Whatever the inner runner said.
+        """
+        self.fast_takes_asked = self.fast_takes_asked + 1
+
+        text = await self._inner.fast_take(start)
+
+        return text
 
     async def run(self, start: StartWorker, context: ChatContext) -> WorkerReported | WorkerErrored:
         """Run one worker through the wrapped runner.

@@ -3,11 +3,12 @@ scenario: low_confidence_cancel_becomes_new
 -- chat --
 [09:00:00] msg_000001 alice: do a deep dive on NVDA margins
 [09:00:00] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
-[09:00:03] msg_000002 bot [req_0001_00000000:1:status] (reply to msg_000001 "do a deep dive on NVDA margins"): On it: do a deep dive on NVDA margins
-[09:00:05] msg_000003 alice: actually never mind that one
-[09:00:05] msg_000003 bot [req_0001_00000001:1:ack] reacted 👀
-[09:00:07] msg_000004 bot [req_0001_00000001:1:full] (reply to msg_000003 "actually never mind that one"): Answer to: actually never mind that one (rev 1)
-[09:03:00] msg_000005 bot [req_0001_00000000:1:full] (reply to msg_000001 "do a deep dive on NVDA margins"): Answer to: do a deep dive on NVDA margins (rev 1)
+[09:00:02] msg_000002 bot [req_0001_00000000:1:fast] (reply to msg_000001 "do a deep dive on NVDA margins"): Quick take: looking at this now, the full answer is still running
+[09:00:03] msg_000003 bot [req_0001_00000000:1:status] (reply to msg_000001 "do a deep dive on NVDA margins"): On it: do a deep dive on NVDA margins
+[09:00:05] msg_000004 alice: actually never mind that one
+[09:00:05] msg_000004 bot [req_0001_00000001:1:ack] reacted 👀
+[09:00:07] msg_000005 bot [req_0001_00000001:1:full] (reply to msg_000004 "actually never mind that one"): Answer to: actually never mind that one (rev 1)
+[09:03:00] msg_000006 bot [req_0001_00000000:1:full] (reply to msg_000001 "do a deep dive on NVDA margins"): Answer to: do a deep dive on NVDA margins (rev 1)
 
 -- requests --
 req_0001_00000000 alice seq=0 rev=1 POSTED deep "do a deep dive on NVDA margins"
@@ -17,7 +18,7 @@ req_0001_00000001 alice seq=1 rev=1 POSTED quick "actually never mind that one"
 [09:00:00] IntakeDecided msg_000001 source=model kind=new
 [09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
 [09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
-[09:00:05] IntakeDecided msg_000003 source=model kind=new
+[09:00:05] IntakeDecided msg_000004 source=model kind=new
 [09:00:05] RequestCreated req_0001_00000001 rev=1 state=QUEUED
 [09:00:05] WorkerStarted req_0001_00000001 rev=1 attempt=1 worker=wrk_0001_00000001
 [09:00:07] ResultReady req_0001_00000001 rev=1 attempt=1

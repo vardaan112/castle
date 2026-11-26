@@ -13,6 +13,7 @@ from chatagent.actor.effects import (
     Effect,
     RequestSlot,
     RunIntakeModel,
+    StartFastTake,
     StartWorker,
     SteerWorker,
     WakeAt,
@@ -29,6 +30,7 @@ NOW = datetime(2026, 6, 1, tzinfo=UTC)
 
 EFFECT_CLASSES = [
     AckMessage,
+    StartFastTake,
     Debounce,
     RunIntakeModel,
     RequestSlot,
@@ -41,6 +43,7 @@ EFFECT_CLASSES = [
 
 EXPECTED_FIELDS: list[tuple[type[Any], list[str]]] = [
     (AckMessage, ["message_id"]),
+    (StartFastTake, ["request_id", "revision", "spec"]),
     (Debounce, ["message"]),
     (RunIntakeModel, ["message_ids", "target_hint"]),
     (RequestSlot, ["request_id", "cost_class", "delay_s"]),
@@ -91,6 +94,7 @@ def one_of_each() -> list[Effect]:
             revision=make_revision(2),
         ),
         Deliver(),
+        StartFastTake(request_id=make_request_id("req-1"), revision=make_revision(1), spec=spec),
         WakeAt(when=NOW),
     ]
 

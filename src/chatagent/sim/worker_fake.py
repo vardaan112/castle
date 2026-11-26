@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from chatagent.actor.chat_actor import ChatContext, SteerSink
-from chatagent.actor.effects import StartWorker, SteerWorker
+from chatagent.actor.effects import StartFastTake, StartWorker, SteerWorker
 from chatagent.actor.inputs import WorkerErrored, WorkerReported
 from chatagent.domain.events import FailureReason
 from chatagent.domain.ids import Revision, WorkerId
@@ -32,6 +32,8 @@ from chatagent.ports.ids import IdGen
 __all__ = [
     "DEEP_SECONDS",
     "DURATION_BY_COST_CLASS",
+    "FAST_TAKE_SECONDS",
+    "FAST_TAKE_TEXT",
     "MEDIUM_SECONDS",
     "QUICK_SECONDS",
     "FakeWorkerRunner",
@@ -39,6 +41,22 @@ __all__ = [
     "ScriptedFailure",
     "answer_for",
 ]
+
+FAST_TAKE_TEXT = "looking at this now, the full answer is still running"
+"""What this fake's quick take says, which is fixed because the brief says a fixed answer.
+
+It does not quote the question. The policy's prefix already says "Quick take: ", and quoting the
+question after that read as "Quick take: first look at do a deep dive on NVDA margins" in every
+golden that has one. A transcript is read by people, so the fake's words have to survive being
+read.
+"""
+
+FAST_TAKE_SECONDS = 2.0
+"""How long a quick take takes, whatever the question's own cost class.
+
+A take that took as long as the deep run it covers for would arrive with the answer and be worth
+nothing, so this is fixed rather than scaled.
+"""
 
 QUICK_SECONDS = 2.0
 
@@ -160,6 +178,8 @@ class FakeWorkerRunner:
 
         self._live_runs: dict[WorkerId, LiveRun] = {}
 
+        self.fast_takes_started: list[StartFastTake] = []
+
     async def run(self, start: StartWorker, context: ChatContext) -> WorkerReported | WorkerErrored:
         """Spend this request's time and then answer it, or fail the way the script says.
 
@@ -238,6 +258,28 @@ class FakeWorkerRunner:
         )
 
         return reported
+
+    async def fast_take(self, start: StartFastTake) -> str | None:
+        """Spend a fixed two seconds and answer with a quick take of the question.
+
+        Two seconds rather than the cost class's own duration, because the whole point of a take
+        is that it arrives while the real work is still going. A take that took as long as the
+        deep run it covers for would arrive with the answer and be worth nothing.
+
+        Args:
+            start: The request, revision and spec to take a pass at.
+
+        Returns:
+            The take's text.
+
+        Raises:
+            asyncio.CancelledError: If the take was cancelled, which reports nothing.
+        """
+        self.fast_takes_started.append(start)
+
+        await self._clock.sleep(FAST_TAKE_SECONDS)
+
+        return FAST_TAKE_TEXT
 
     async def aclose(self) -> None:
         """Hold nothing to cancel: this runner has no cache."""

@@ -16,7 +16,8 @@ scenario: deep_then_three_quick / chat-alpha
 [09:00:04] msg_000008 bot [req_0001_00000002:1:full] (reply to msg_000003 "what's the price of TSM?"): Answer to: what's the price of TSM? (rev 1)
 [09:00:06] msg_000009 bot [req_0001_00000003:1:full] (reply to msg_000004 "what's the price of AAPL?"): Answer to: what's the price of AAPL? (rev 1)
 [09:00:08] msg_000010 bot [req_0001_00000004:1:full] (reply to msg_000005 "what's the price of MSFT?"): Answer to: what's the price of MSFT? (rev 1)
-[09:03:08] msg_000011 bot [req_0001_00000001:1:full] (reply to msg_000002 "do a deep dive on AMD's last quarter"): Answer to: do a deep dive on AMD's last quarter (rev 1)
+[09:00:10] msg_000011 bot [req_0001_00000001:1:fast] (reply to msg_000002 "do a deep dive on AMD's last quarter"): Quick take: looking at this now, the full answer is still running
+[09:03:08] msg_000012 bot [req_0001_00000001:1:full] (reply to msg_000002 "do a deep dive on AMD's last quarter"): Answer to: do a deep dive on AMD's last quarter (rev 1)
 
 -- requests --
 req_0001_00000000 alice seq=0 rev=1 POSTED quick "what's the price of NVDA?"

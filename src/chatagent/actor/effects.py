@@ -27,6 +27,7 @@ __all__ = [
     "Effect",
     "RequestSlot",
     "RunIntakeModel",
+    "StartFastTake",
     "StartWorker",
     "SteerWorker",
     "WakeAt",
@@ -139,6 +140,27 @@ class AckMessage:
 
 
 @dataclass(frozen=True)
+class StartFastTake:
+    """Ask for one cheap first pass on a deep request, alongside the real work.
+
+    It carries the spec because the fast take is a model call about the question, and it carries
+    the revision so the answer that comes back can be checked against the question that is current
+    by then. Neither is read back out of the log by whoever runs it: a worker runner has no access
+    to the log, which is why the effect holds everything rather than an id to look things up with.
+
+    It is a separate effect from ``StartWorker`` rather than a flag on it, because the two are not
+    the same kind of work. A fast take takes no slot, counts as no attempt, and its failure costs
+    nothing: the request is still being answered properly either way.
+    """
+
+    request_id: RequestId
+
+    revision: Revision
+
+    spec: RequestSpec
+
+
+@dataclass(frozen=True)
 class Deliver:
     """Send the posts the log now says are pending, one at a time, until they are gone.
 
@@ -162,6 +184,7 @@ type Effect = (
     | CancelWorkers
     | SteerWorker
     | Deliver
+    | StartFastTake
     | AckMessage
     | WakeAt
 )

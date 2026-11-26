@@ -6,17 +6,21 @@ scenario: two_chats_isolated / chat-alpha
 [09:00:01] msg_000002 bob: deep dive on NVDA margins
 [09:00:01] msg_000002 bot [req_0001_00000001:1:ack] reacted 👀
 [09:00:02] msg_000003 carol: deep dive on QQQ holdings
+[09:00:02] msg_000004 bot [req_0001_00000000:1:fast] (reply to msg_000001 "do a deep dive on AMD's last quarter"): Quick take: looking at this now, the full answer is still running
 [09:00:02] msg_000003 bot [req_0001_00000002:1:ack] reacted 👀
-[09:00:03] msg_000004 bot [req_0001_00000000:1:status] (reply to msg_000001 "do a deep dive on AMD's last quarter"): On it: do a deep dive on AMD's last quarter
-[09:00:03] msg_000005 dave: deep dive on SPY holdings
-[09:00:03] msg_000005 bot [req_0001_00000003:1:ack] reacted 👀
-[09:00:04] msg_000006 bot [req_0001_00000001:1:status] (reply to msg_000002 "deep dive on NVDA margins"): On it: deep dive on NVDA margins
-[09:00:05] msg_000008 bot [req_0001_00000002:1:status] (reply to msg_000003 "deep dive on QQQ holdings"): On it: deep dive on QQQ holdings
-[09:00:06] msg_000009 bot [req_0001_00000003:1:status] (reply to msg_000005 "deep dive on SPY holdings"): On it: deep dive on SPY holdings
-[09:03:00] msg_000011 bot [req_0001_00000000:1:full] (reply to msg_000001 "do a deep dive on AMD's last quarter"): Answer to: do a deep dive on AMD's last quarter (rev 1)
-[09:03:01] msg_000012 bot [req_0001_00000001:1:full] (reply to msg_000002 "deep dive on NVDA margins"): Answer to: deep dive on NVDA margins (rev 1)
-[09:03:02] msg_000013 bot [req_0001_00000002:1:full] (reply to msg_000003 "deep dive on QQQ holdings"): Answer to: deep dive on QQQ holdings (rev 1)
-[09:03:03] msg_000014 bot [req_0001_00000003:1:full] (reply to msg_000005 "deep dive on SPY holdings"): Answer to: deep dive on SPY holdings (rev 1)
+[09:00:03] msg_000005 bot [req_0001_00000000:1:status] (reply to msg_000001 "do a deep dive on AMD's last quarter"): On it: do a deep dive on AMD's last quarter
+[09:00:03] msg_000006 dave: deep dive on SPY holdings
+[09:00:03] msg_000007 bot [req_0001_00000001:1:fast] (reply to msg_000002 "deep dive on NVDA margins"): Quick take: looking at this now, the full answer is still running
+[09:00:03] msg_000006 bot [req_0001_00000003:1:ack] reacted 👀
+[09:00:04] msg_000008 bot [req_0001_00000001:1:status] (reply to msg_000002 "deep dive on NVDA margins"): On it: deep dive on NVDA margins
+[09:00:04] msg_000010 bot [req_0001_00000002:1:fast] (reply to msg_000003 "deep dive on QQQ holdings"): Quick take: looking at this now, the full answer is still running
+[09:00:05] msg_000011 bot [req_0001_00000002:1:status] (reply to msg_000003 "deep dive on QQQ holdings"): On it: deep dive on QQQ holdings
+[09:00:05] msg_000012 bot [req_0001_00000003:1:fast] (reply to msg_000006 "deep dive on SPY holdings"): Quick take: looking at this now, the full answer is still running
+[09:00:06] msg_000013 bot [req_0001_00000003:1:status] (reply to msg_000006 "deep dive on SPY holdings"): On it: deep dive on SPY holdings
+[09:03:00] msg_000015 bot [req_0001_00000000:1:full] (reply to msg_000001 "do a deep dive on AMD's last quarter"): Answer to: do a deep dive on AMD's last quarter (rev 1)
+[09:03:01] msg_000016 bot [req_0001_00000001:1:full] (reply to msg_000002 "deep dive on NVDA margins"): Answer to: deep dive on NVDA margins (rev 1)
+[09:03:02] msg_000017 bot [req_0001_00000002:1:full] (reply to msg_000003 "deep dive on QQQ holdings"): Answer to: deep dive on QQQ holdings (rev 1)
+[09:03:03] msg_000018 bot [req_0001_00000003:1:full] (reply to msg_000006 "deep dive on SPY holdings"): Answer to: deep dive on SPY holdings (rev 1)
 
 -- requests --
 req_0001_00000000 alice seq=0 rev=1 POSTED deep "do a deep dive on AMD's last quarter"
@@ -34,7 +38,7 @@ req_0001_00000003 dave seq=3 rev=1 POSTED deep "deep dive on SPY holdings"
 [09:00:02] IntakeDecided msg_000003 source=model kind=new
 [09:00:02] RequestCreated req_0001_00000002 rev=1 state=QUEUED
 [09:00:02] WorkerStarted req_0001_00000002 rev=1 attempt=1 worker=wrk_0001_00000002
-[09:00:03] IntakeDecided msg_000005 source=model kind=new
+[09:00:03] IntakeDecided msg_000006 source=model kind=new
 [09:00:03] RequestCreated req_0001_00000003 rev=1 state=QUEUED
 [09:00:03] WorkerStarted req_0001_00000003 rev=1 attempt=1 worker=wrk_0001_00000003
 [09:03:00] ResultReady req_0001_00000000 rev=1 attempt=1
@@ -45,15 +49,15 @@ req_0001_00000003 dave seq=3 rev=1 POSTED deep "deep dive on SPY holdings"
 scenario: two_chats_isolated / chat-beta
 
 -- chat --
-[09:00:04] msg_000007 erin: what's the price of NVDA?
-[09:00:04] msg_000007 bot [req_0001_00000004:1:ack] reacted 👀
-[09:00:06] msg_000010 bot [req_0001_00000004:1:full] (reply to msg_000007 "what's the price of NVDA?"): Answer to: what's the price of NVDA? (rev 1)
+[09:00:04] msg_000009 erin: what's the price of NVDA?
+[09:00:04] msg_000009 bot [req_0001_00000004:1:ack] reacted 👀
+[09:00:06] msg_000014 bot [req_0001_00000004:1:full] (reply to msg_000009 "what's the price of NVDA?"): Answer to: what's the price of NVDA? (rev 1)
 
 -- requests --
 req_0001_00000004 erin seq=0 rev=1 POSTED quick "what's the price of NVDA?"
 
 -- log --
-[09:00:04] IntakeDecided msg_000007 source=model kind=new
+[09:00:04] IntakeDecided msg_000009 source=model kind=new
 [09:00:04] RequestCreated req_0001_00000004 rev=1 state=QUEUED
 [09:00:04] WorkerStarted req_0001_00000004 rev=1 attempt=1 worker=wrk_0001_00000004
 [09:00:06] ResultReady req_0001_00000004 rev=1 attempt=1
