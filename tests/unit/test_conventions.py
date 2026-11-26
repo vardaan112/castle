@@ -2716,7 +2716,7 @@ LEDGER_NAMES_NOT_IN_THE_TREE: dict[str, str] = {
     "gc.collect()": "a standard library call used in one of the row's measurements",
     "sqlite3.DatabaseError": "a standard library exception this adapter lets through untyped",
     "__del__": "a dunder the fix column proposes and the build deliberately does not write",
-    "split_to_budget": "the public name row 49's fix column proposes for a module not written yet",
+    "split_to_budget": "the public name a limit row proposes for a module not written yet",
 }
 
 
