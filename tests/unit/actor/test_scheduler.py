@@ -1,0 +1,783 @@
+"""The priority scheduler: cost order, aging, the tie-breaks, the caps, delay and cancel.
+
+The point of this file is the order grants come out in. Part 4.4's manager took turns between chats,
+which let a stream of new chats starve an established one; here a waiting request's rank improves
+with its own wait, so the starvation is gone rather than accepted. The newcomer-stream test below
+is that difference, pinned.
+"""
+
+from datetime import UTC, datetime
+
+import pytest
+
+from chatagent.actor.chat_actor import SlotManager
+from chatagent.actor.inputs import ActorInput, SlotGranted
+from chatagent.actor.scheduler import (
+    COST_RANKS,
+    DEFAULT_AGING_SECONDS,
+    PriorityScheduler,
+)
+from chatagent.adapters.clock_fake import FakeClock
+from chatagent.adapters.ids_fake import SeededIdGen
+from chatagent.domain.ids import (
+    ChatId,
+    RequestId,
+    make_chat_id,
+    make_request_id,
+    make_worker_id,
+)
+from chatagent.domain.requests import CostClass
+
+START = datetime(2026, 1, 1, 9, 0, 0, tzinfo=UTC)
+
+CHAT_A: ChatId = make_chat_id("chat-a")
+
+CHAT_B: ChatId = make_chat_id("chat-b")
+
+CHAT_C: ChatId = make_chat_id("chat-c")
+
+A_SEED = 7
+
+QUICK: CostClass = "quick"
+
+MEDIUM: CostClass = "medium"
+
+DEEP: CostClass = "deep"
+
+
+class RecordingSink:
+    """Keeps every grant one chat's actor would have been handed."""
+
+    def __init__(self) -> None:
+        """Start with nothing recorded."""
+        self.inputs: list[ActorInput] = []
+
+    def __call__(self, actor_input: ActorInput) -> None:
+        """Record one grant.
+
+        Args:
+            actor_input: What the scheduler handed over.
+        """
+        self.inputs.append(actor_input)
+
+    def granted_request_ids(self) -> list[RequestId]:
+        """Return the requests granted, in the order they were granted.
+
+        Returns:
+            One request id per grant.
+        """
+        collected: list[RequestId] = []
+
+        for one_input in self.inputs:
+            assert isinstance(one_input, SlotGranted)
+
+            collected.append(one_input.request_id)
+
+        return collected
+
+    def grants(self) -> list[SlotGranted]:
+        """Return the grants themselves.
+
+        Returns:
+            Every grant this sink received.
+        """
+        collected: list[SlotGranted] = []
+
+        for one_input in self.inputs:
+            assert isinstance(one_input, SlotGranted)
+
+            collected.append(one_input)
+
+        return collected
+
+
+def request_named(name: str) -> RequestId:
+    """Return a readable request id.
+
+    Args:
+        name: What to call it.
+
+    Returns:
+        The id.
+    """
+    built = make_request_id(name)
+
+    return built
+
+
+def build(
+    per_chat: int = 4, globally: int = 16, aging_s: float = DEFAULT_AGING_SECONDS
+) -> tuple[PriorityScheduler, FakeClock]:
+    """Return a scheduler and the clock its waits are measured on.
+
+    Args:
+        per_chat: The per-chat cap.
+        globally: The global cap.
+        aging_s: How long a request waits to gain a rank.
+
+    Returns:
+        The scheduler and its clock.
+    """
+    clock = FakeClock(START)
+
+    scheduler = PriorityScheduler(clock, SeededIdGen(A_SEED), per_chat, globally, aging_s)
+
+    return scheduler, clock
+
+
+def test_the_scheduler_is_a_slot_manager() -> None:
+    """The protocol the actor depends on is the one this class implements."""
+    scheduler, _clock = build()
+
+    assert isinstance(scheduler, SlotManager)
+
+
+def test_the_cost_ranks_are_the_order_the_spec_names() -> None:
+    """Quick beats medium beats deep, which is the whole starting order."""
+    assert COST_RANKS["quick"] < COST_RANKS["medium"]
+
+    assert COST_RANKS["medium"] < COST_RANKS["deep"]
+
+
+@pytest.mark.parametrize(
+    ("cost_class", "waited_s", "expected"),
+    [
+        (QUICK, 0.0, 0),
+        (MEDIUM, 0.0, 1),
+        (DEEP, 0.0, 2),
+        (DEEP, 19.0, 2),
+        (DEEP, 20.0, 1),
+        (DEEP, 40.0, 0),
+        (DEEP, 60.0, -1),
+        (QUICK, 20.0, -1),
+    ],
+)
+def test_a_rank_improves_by_one_for_every_whole_aging_window_waited(
+    cost_class: CostClass, waited_s: float, expected: int
+) -> None:
+    """Aging is a whole-window step, so a rank is stable between windows and never fractional."""
+    scheduler, _clock = build(aging_s=20.0)
+
+    ranked = scheduler.effective_rank(cost_class, waited_s)
+
+    assert ranked == expected
+
+
+async def test_quick_work_is_granted_before_deep_work_that_arrived_first() -> None:
+    """Shortest job first: a cheap question overtakes an expensive one waiting on the same slot."""
+    scheduler, clock = build(per_chat=4, globally=1)
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("holder"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("deep-one"), DEEP, 0.0)
+
+    await clock.advance(1.0)
+
+    scheduler.request(CHAT_A, request_named("quick-one"), QUICK, 0.0)
+
+    held = sink.grants()[0]
+
+    scheduler.release(CHAT_A, held.worker_id)
+
+    granted = sink.granted_request_ids()
+
+    assert granted[1] == request_named("quick-one"), "the deep request was granted first"
+
+
+async def test_a_deep_request_overtakes_new_quick_work_once_it_has_aged() -> None:
+    """Aging is what stops shortest-job-first starving the expensive question for ever."""
+    scheduler, clock = build(per_chat=4, globally=1, aging_s=20.0)
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("holder"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("deep-one"), DEEP, 0.0)
+
+    await clock.advance(41.0)
+
+    scheduler.request(CHAT_A, request_named("quick-late"), QUICK, 0.0)
+
+    held = sink.grants()[0]
+
+    scheduler.release(CHAT_A, held.worker_id)
+
+    granted = sink.granted_request_ids()
+
+    assert granted[1] == request_named("deep-one"), "the aged deep request was passed over again"
+
+
+async def test_an_established_chat_is_not_starved_by_a_stream_of_newcomers() -> None:
+    """The bug part 4.4 left behind, now the thing that cannot happen.
+
+    The old rule sorted a chat that had never been granted ahead of every chat that had, so an
+    established chat waited for as long as new chats kept arriving. Aging replaces that: the
+    established chat's own wait is what earns it the next slot, and the bound below is what the
+    limit row it retires never had.
+    """
+    scheduler, clock = build(per_chat=4, globally=1)
+
+    established = RecordingSink()
+
+    scheduler.attach(CHAT_A, established)
+
+    scheduler.request(CHAT_A, request_named("a-first"), QUICK, 0.0)
+
+    first_grant = established.grants()[0]
+
+    scheduler.request(CHAT_A, request_named("a-second"), QUICK, 0.0)
+
+    newcomer_sinks: list[RecordingSink] = []
+
+    index = 0
+
+    while index < 10:
+        newcomer_chat = make_chat_id(f"chat-new-{index}")
+
+        newcomer_sink = RecordingSink()
+
+        scheduler.attach(newcomer_chat, newcomer_sink)
+
+        newcomer_sinks.append(newcomer_sink)
+
+        await clock.advance(1.0)
+
+        scheduler.request(newcomer_chat, request_named(f"new-{index}"), QUICK, 0.0)
+
+        index = index + 1
+
+    scheduler.release(CHAT_A, first_grant.worker_id)
+
+    assert established.granted_request_ids() == [
+        request_named("a-first"),
+        request_named("a-second"),
+    ], "the established chat was passed over for a newcomer"
+
+    for one_sink in newcomer_sinks:
+        assert one_sink.granted_request_ids() == [], "a newcomer took the freed slot"
+
+
+async def test_the_chat_granted_least_recently_goes_first() -> None:
+    """The second half of fairness: one chat's backlog must not shut another chat out.
+
+    Aging alone does not do this. Requests of one cost class age at the same rate, so arrival order
+    would decide everything and a chat with four questions queued would run all four before a chat
+    with one got its turn. Measured on the four-and-one scenario, that is exactly what happened.
+    """
+    scheduler, _clock = build(per_chat=4, globally=1)
+
+    sink_a = RecordingSink()
+
+    sink_b = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink_a)
+
+    scheduler.attach(CHAT_B, sink_b)
+
+    scheduler.request(CHAT_A, request_named("a-one"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("a-two"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("a-three"), QUICK, 0.0)
+
+    scheduler.request(CHAT_B, request_named("b-only"), QUICK, 0.0)
+
+    first = sink_a.grants()[0]
+
+    scheduler.release(CHAT_A, first.worker_id)
+
+    assert sink_b.granted_request_ids() == [request_named("b-only")], (
+        "chat A's backlog took the freed slot ahead of a chat that had run nothing"
+    )
+
+
+async def test_a_newcomer_joins_the_rotation_at_the_back() -> None:
+    """The correction to part 4.4, and the reason its starvation is gone.
+
+    4.4 treated a chat that had never been granted as the most deserving of all, so every new chat
+    jumped the rotation. A chat's counter is set when it attaches instead, to whatever the grant
+    sequence has reached, so arriving late earns no precedence.
+    """
+    scheduler, _clock = build(per_chat=4, globally=1)
+
+    established = RecordingSink()
+
+    scheduler.attach(CHAT_A, established)
+
+    scheduler.request(CHAT_A, request_named("a-one"), QUICK, 0.0)
+
+    first = established.grants()[0]
+
+    scheduler.request(CHAT_A, request_named("a-two"), QUICK, 0.0)
+
+    newcomer = RecordingSink()
+
+    scheduler.attach(CHAT_B, newcomer)
+
+    scheduler.request(CHAT_B, request_named("b-one"), QUICK, 0.0)
+
+    scheduler.release(CHAT_A, first.worker_id)
+
+    assert established.granted_request_ids() == [
+        request_named("a-one"),
+        request_named("a-two"),
+    ], "the newcomer jumped the rotation, which is part 4.4's starvation"
+
+
+async def test_a_tie_inside_one_chat_breaks_by_request_id() -> None:
+    """Two requests of one chat at one instant still need a total order, or a seed cannot repeat."""
+    scheduler, _clock = build(per_chat=4, globally=1)
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("holder"), QUICK, 0.0)
+
+    held = sink.grants()[0]
+
+    scheduler.request(CHAT_A, request_named("zeta"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("alpha"), QUICK, 0.0)
+
+    scheduler.release(CHAT_A, held.worker_id)
+
+    assert sink.granted_request_ids()[1] == request_named("alpha"), (
+        "a tie at one instant in one chat did not break by request id"
+    )
+
+
+async def test_a_repeat_while_one_is_queued_takes_no_second_slot() -> None:
+    """A recovery can ask twice for one request, and a second ticket spends a slot for nothing."""
+    scheduler, _clock = build(per_chat=1, globally=1)
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("holder"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("waiting"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("waiting"), QUICK, 0.0)
+
+    assert scheduler.waiting_count() == 1, "the repeat was queued a second time"
+
+
+async def test_a_repeat_while_one_waits_out_a_delay_arms_one_timer() -> None:
+    """A delayed repeat is pending too, so it must not arm a second wait."""
+    scheduler, clock = build()
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("retrying"), QUICK, 5.0)
+
+    scheduler.request(CHAT_A, request_named("retrying"), QUICK, 5.0)
+
+    assert scheduler.pending_timer_count() == 1
+
+    await clock.advance(5.0)
+
+    assert len(sink.grants()) == 1
+
+
+async def test_a_delayed_request_joins_the_queue_when_its_wait_is_over() -> None:
+    """A retry's wait is a timer on the injected clock, so nothing is granted early."""
+    scheduler, clock = build()
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("retrying"), QUICK, 5.0)
+
+    assert sink.grants() == []
+
+    await clock.advance(4.0)
+
+    assert sink.grants() == []
+
+    await clock.advance(1.0)
+
+    assert len(sink.grants()) == 1
+
+
+async def test_cancelling_a_queued_request_drops_it() -> None:
+    """A request cancelled before it starts must leave the queue, not be granted later."""
+    scheduler, _clock = build(per_chat=1, globally=1)
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("holder"), QUICK, 0.0)
+
+    held = sink.grants()[0]
+
+    scheduler.request(CHAT_A, request_named("doomed"), QUICK, 0.0)
+
+    dropped = scheduler.cancel(CHAT_A, request_named("doomed"))
+
+    assert dropped is True
+
+    assert scheduler.waiting_count() == 0
+
+    scheduler.release(CHAT_A, held.worker_id)
+
+    assert sink.granted_request_ids() == [request_named("holder")]
+
+
+async def test_cancelling_a_delayed_request_cancels_its_timer() -> None:
+    """A cancelled retry must not wake up and ask for a slot after the request has gone."""
+    scheduler, clock = build()
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("doomed"), QUICK, 5.0)
+
+    dropped = scheduler.cancel(CHAT_A, request_named("doomed"))
+
+    assert dropped is True
+
+    assert scheduler.pending_timer_count() == 0
+
+    await clock.advance(10.0)
+
+    assert sink.grants() == []
+
+
+async def test_cancelling_a_request_that_holds_a_slot_drops_nothing() -> None:
+    """A held slot is released by worker id, because only the actor knows which worker spent it."""
+    scheduler, _clock = build()
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("running"), QUICK, 0.0)
+
+    dropped = scheduler.cancel(CHAT_A, request_named("running"))
+
+    assert dropped is False
+
+    assert scheduler.held_count(CHAT_A) == 1
+
+
+async def test_neither_cap_is_ever_exceeded() -> None:
+    """Both of spec section 8's caps hold however many requests arrive at once."""
+    scheduler, _clock = build(per_chat=2, globally=3)
+
+    sinks: dict[ChatId, RecordingSink] = {}
+
+    for one_chat in [CHAT_A, CHAT_B, CHAT_C]:
+        one_sink = RecordingSink()
+
+        sinks[one_chat] = one_sink
+
+        scheduler.attach(one_chat, one_sink)
+
+    index = 0
+
+    while index < 4:
+        for one_chat in [CHAT_A, CHAT_B, CHAT_C]:
+            scheduler.request(one_chat, request_named(f"{one_chat}-{index}"), QUICK, 0.0)
+
+        index = index + 1
+
+    total_held = 0
+
+    for one_chat in [CHAT_A, CHAT_B, CHAT_C]:
+        held = scheduler.held_count(one_chat)
+
+        assert held <= 2, "the per-chat cap was exceeded"
+
+        total_held = total_held + held
+
+    assert total_held == 3, "the global cap was not filled, or was exceeded"
+
+
+async def test_releasing_a_slot_this_scheduler_never_held_does_nothing() -> None:
+    """The actor may release one worker twice, so a release has to be idempotent."""
+    scheduler, _clock = build()
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("running"), QUICK, 0.0)
+
+    held = sink.grants()[0]
+
+    scheduler.release(CHAT_A, held.worker_id)
+
+    scheduler.release(CHAT_A, held.worker_id)
+
+    assert scheduler.held_count(CHAT_A) == 0
+
+
+async def test_detaching_a_chat_frees_its_slots_its_queue_and_its_waits() -> None:
+    """A chat given up on leaves nothing behind that a later grant could reach."""
+    scheduler, clock = build(per_chat=4, globally=16)
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("running"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("retrying"), QUICK, 5.0)
+
+    scheduler.detach(CHAT_A)
+
+    assert scheduler.held_count(CHAT_A) == 0
+
+    assert scheduler.waiting_count_for(CHAT_A) == 0
+
+    assert scheduler.pending_timer_count() == 0
+
+    await clock.advance(10.0)
+
+    assert len(sink.grants()) == 1, "a detached chat was handed a grant"
+
+
+async def test_a_grant_for_a_chat_with_no_sink_is_dropped_and_the_slot_is_not_taken() -> None:
+    """A chat that asked and then detached must not have a slot spent on nobody."""
+    scheduler, _clock = build()
+
+    scheduler.request(CHAT_A, request_named("orphan"), QUICK, 0.0)
+
+    assert scheduler.held_count(CHAT_A) == 0
+
+    assert scheduler.waiting_count() == 0
+
+
+async def test_aclose_cancels_a_delay_that_has_not_fired() -> None:
+    """A process coming down must not leave a timer that wakes into a closed scheduler."""
+    scheduler, clock = build()
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("retrying"), QUICK, 5.0)
+
+    await scheduler.aclose()
+
+    assert scheduler.pending_timer_count() == 0
+
+    await clock.advance(10.0)
+
+    assert sink.grants() == []
+
+
+@pytest.mark.parametrize(
+    ("per_chat", "globally", "aging_s"),
+    [(0, 16, 20.0), (4, 0, 20.0), (4, 16, 0.0), (-1, 16, 20.0)],
+)
+def test_a_cap_or_an_aging_window_that_is_not_positive_is_refused(
+    per_chat: int, globally: int, aging_s: float
+) -> None:
+    """A zero cap would grant nothing for ever and a zero window would divide by zero."""
+    clock = FakeClock(START)
+
+    with pytest.raises(ValueError, match="must be positive"):
+        PriorityScheduler(clock, SeededIdGen(A_SEED), per_chat, globally, aging_s)
+
+
+async def test_a_negative_delay_is_refused() -> None:
+    """A delay the clock cannot sleep is a caller mistake, not something to round to zero."""
+    scheduler, _clock = build()
+
+    with pytest.raises(ValueError, match="must not be negative"):
+        scheduler.request(CHAT_A, request_named("bad"), QUICK, -1.0)
+
+
+async def test_cancelling_one_request_leaves_the_others_queued() -> None:
+    """A cancel is one request's, so the queue behind it has to survive."""
+    scheduler, _clock = build(per_chat=4, globally=1)
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("holder"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("doomed"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("survivor"), QUICK, 0.0)
+
+    scheduler.cancel(CHAT_A, request_named("doomed"))
+
+    assert scheduler.waiting_count() == 1
+
+    held = sink.grants()[0]
+
+    scheduler.release(CHAT_A, held.worker_id)
+
+    assert sink.granted_request_ids()[1] == request_named("survivor")
+
+
+async def test_a_cancel_is_scoped_to_one_chat_and_one_request() -> None:
+    """Two chats may use the same request id, and one chat's cancel must not reach the other's."""
+    scheduler, clock = build(per_chat=4, globally=1)
+
+    sink_a = RecordingSink()
+
+    sink_b = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink_a)
+
+    scheduler.attach(CHAT_B, sink_b)
+
+    scheduler.request(CHAT_A, request_named("holder"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("shared-name"), QUICK, 5.0)
+
+    scheduler.request(CHAT_B, request_named("shared-name"), QUICK, 5.0)
+
+    scheduler.request(CHAT_B, request_named("other-name"), QUICK, 5.0)
+
+    dropped = scheduler.cancel(CHAT_A, request_named("shared-name"))
+
+    assert dropped is True
+
+    assert scheduler.pending_timer_count() == 2, "another chat's timers were cancelled too"
+
+    held = sink_a.grants()[0]
+
+    scheduler.release(CHAT_A, held.worker_id)
+
+    await clock.advance(5.0)
+
+    assert sink_b.granted_request_ids() == [request_named("shared-name")]
+
+
+async def test_releasing_for_a_chat_that_holds_nothing_does_nothing() -> None:
+    """A release naming a chat this scheduler has never granted must not raise."""
+    scheduler, _clock = build()
+
+    scheduler.release(CHAT_C, make_worker_id("wrk-ghost"))
+
+    assert scheduler.held_count(CHAT_C) == 0
+
+
+async def test_detaching_one_chat_leaves_another_chats_queue_alone() -> None:
+    """Giving up on one chat must not drop the work of every other chat waiting beside it."""
+    scheduler, clock = build(per_chat=4, globally=1)
+
+    sink_a = RecordingSink()
+
+    sink_b = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink_a)
+
+    scheduler.attach(CHAT_B, sink_b)
+
+    scheduler.request(CHAT_A, request_named("holder"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("a-waiting"), QUICK, 0.0)
+
+    scheduler.request(CHAT_B, request_named("b-waiting"), QUICK, 0.0)
+
+    scheduler.request(CHAT_B, request_named("b-delayed"), QUICK, 5.0)
+
+    scheduler.detach(CHAT_A)
+
+    assert scheduler.waiting_count_for(CHAT_B) == 0, "chat B's queued request was not granted"
+
+    assert scheduler.pending_timer_count() == 1, "chat B's delay was cancelled with chat A's"
+
+    await clock.advance(5.0)
+
+    assert sink_b.granted_request_ids() == [request_named("b-waiting")]
+
+
+async def test_a_chat_at_its_cap_is_skipped_so_another_chat_is_granted() -> None:
+    """The per-chat cap must not block the global queue: the next chat's work still starts."""
+    scheduler, _clock = build(per_chat=1, globally=4)
+
+    sink_a = RecordingSink()
+
+    sink_b = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink_a)
+
+    scheduler.attach(CHAT_B, sink_b)
+
+    scheduler.request(CHAT_A, request_named("a-running"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("a-blocked"), QUICK, 0.0)
+
+    scheduler.request(CHAT_B, request_named("b-ready"), QUICK, 0.0)
+
+    assert sink_a.granted_request_ids() == [request_named("a-running")]
+
+    assert sink_b.granted_request_ids() == [request_named("b-ready")], (
+        "chat A at its cap blocked chat B behind it"
+    )
+
+    assert scheduler.waiting_count_for(CHAT_A) == 1
+
+
+async def test_cancelling_one_delayed_request_leaves_the_chats_other_delays_armed() -> None:
+    """One chat can have two retries waiting, and a cancel names only one of them."""
+    scheduler, clock = build()
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("doomed"), QUICK, 5.0)
+
+    scheduler.request(CHAT_A, request_named("survivor"), QUICK, 5.0)
+
+    dropped = scheduler.cancel(CHAT_A, request_named("doomed"))
+
+    assert dropped is True
+
+    assert scheduler.pending_timer_count() == 1, "the chat's other retry was cancelled too"
+
+    await clock.advance(5.0)
+
+    assert sink.granted_request_ids() == [request_named("survivor")]
+
+
+async def test_detaching_a_chat_keeps_a_later_chats_queued_request() -> None:
+    """The queue is one list across chats, so dropping one chat's entries must not shift another's.
+
+    The detached chat's entry is deliberately **first** in the queue here: the loop that drops it
+    has to carry on to the entry behind it, and a test where the match is last would not show that.
+    """
+    scheduler, _clock = build(per_chat=4, globally=1)
+
+    sink_a = RecordingSink()
+
+    sink_b = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink_a)
+
+    scheduler.attach(CHAT_B, sink_b)
+
+    scheduler.request(CHAT_B, request_named("holder"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("a-first-in-queue"), QUICK, 0.0)
+
+    scheduler.request(CHAT_B, request_named("b-behind-it"), QUICK, 0.0)
+
+    assert scheduler.waiting_count() == 2
+
+    scheduler.detach(CHAT_A)
+
+    assert scheduler.waiting_count_for(CHAT_B) == 1, "chat B's queued request was dropped with A's"
+
+    assert scheduler.waiting_count_for(CHAT_A) == 0

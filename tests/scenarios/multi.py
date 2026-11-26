@@ -17,10 +17,10 @@ from datetime import timedelta
 
 from chatagent.actor.decide import ActorConfig
 from chatagent.actor.registry import ActorRegistry, ChatCollaborators, WindowedDebouncer
+from chatagent.actor.scheduler import PriorityScheduler
 from chatagent.actor.slots import (
     DEFAULT_MAX_WORKERS_GLOBAL,
     DEFAULT_MAX_WORKERS_PER_CHAT,
-    FairSlotManager,
 )
 from chatagent.adapters.clock_fake import FakeClock
 from chatagent.adapters.gateway_memory import MemoryGateway, TranscriptEntry
@@ -121,7 +121,7 @@ class MultiScenarioRun:
 
     workers: FakeWorkerRunner
 
-    slots: FairSlotManager
+    slots: PriorityScheduler
 
     window: ClockDebouncer
 
@@ -398,7 +398,9 @@ async def run_multi_scenario(scenario: MultiScenario) -> MultiScenarioRun:
 
     debouncer = WindowedDebouncer(window)
 
-    slots = FairSlotManager(clock, ids, scenario.max_workers_per_chat, scenario.max_workers_global)
+    slots = PriorityScheduler(
+        clock, ids, scenario.max_workers_per_chat, scenario.max_workers_global
+    )
 
     collaborators = ChatCollaborators(
         intake=intake, workers=workers, slots=slots, debouncer=debouncer

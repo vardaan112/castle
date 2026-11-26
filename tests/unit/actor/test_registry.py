@@ -38,10 +38,10 @@ from chatagent.actor.registry import (
     SharedSlotManager,
     WindowedDebouncer,
 )
+from chatagent.actor.scheduler import PriorityScheduler
 from chatagent.actor.slots import (
     DEFAULT_MAX_WORKERS_GLOBAL,
     DEFAULT_MAX_WORKERS_PER_CHAT,
-    FairSlotManager,
 )
 from chatagent.adapters.clock_fake import FakeClock
 from chatagent.adapters.gateway_memory import MemoryGateway
@@ -601,7 +601,9 @@ class Harness:
 
         self.debouncer = WindowedDebouncer(self.window)
 
-        self.slots = FairSlotManager(self.clock, self.ids, DEFAULT_MAX_WORKERS_PER_CHAT, global_cap)
+        self.slots = PriorityScheduler(
+            self.clock, self.ids, DEFAULT_MAX_WORKERS_PER_CHAT, global_cap
+        )
 
         self.collaborators = ChatCollaborators(
             intake=chosen_intake,
@@ -888,7 +890,7 @@ async def test_a_new_actor_folds_the_chat_s_existing_log() -> None:
 
     harness.debouncer = WindowedDebouncer(harness.window)
 
-    harness.slots = FairSlotManager(harness.clock, harness.ids)
+    harness.slots = PriorityScheduler(harness.clock, harness.ids)
 
     harness.collaborators = ChatCollaborators(
         intake=harness.fake_intake,

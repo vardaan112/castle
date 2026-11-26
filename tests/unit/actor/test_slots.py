@@ -1783,3 +1783,34 @@ async def test_a_repeated_fair_request_while_one_waits_out_a_delay_arms_one_time
     await clock.advance(5.0)
 
     assert len(sink.grants()) == 1
+
+
+async def test_fair_detaching_one_chat_leaves_another_chats_delay_armed() -> None:
+    """One chat's teardown must not cancel the retries another chat is waiting out.
+
+    The registry now runs ``PriorityScheduler``, so this manager is no longer driven through it and
+    this path needs its own case rather than arriving for free from a multi-chat scenario.
+    """
+    manager, clock = build_fair_manager()
+
+    sink_a = RecordingSink()
+
+    sink_b = RecordingSink()
+
+    manager.attach(CHAT_A, sink_a)
+
+    manager.attach(CHAT_B, sink_b)
+
+    manager.request(CHAT_A, request_number(1), QUICK, 5.0)
+
+    manager.request(CHAT_B, request_number(2), QUICK, 5.0)
+
+    assert manager.pending_timer_count() == 2
+
+    manager.detach(CHAT_A)
+
+    assert manager.pending_timer_count() == 1, "chat B's delay was cancelled with chat A's"
+
+    await clock.advance(5.0)
+
+    assert len(sink_b.grants()) == 1
