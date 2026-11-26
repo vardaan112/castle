@@ -10,11 +10,19 @@ file pretending to be a regression test.
 """
 
 import pathlib
+import socket
 
 import pytest
 
-from chatagent.adapters.model_recorded import RecordedModel, load_recorded_calls
-from chatagent.ports.model import ModelRequest
+from chatagent.adapters.model_anthropic import AnthropicModelClient
+from chatagent.adapters.model_recorded import (
+    ErrorRecord,
+    RecordedCall,
+    RecordedModel,
+    dump_recorded_calls,
+    load_recorded_calls,
+)
+from chatagent.ports.model import ModelError, ModelRequest, RateLimitedError
 
 RAW_DIRECTORY = pathlib.Path("tests/golden_sessions/raw")
 
@@ -98,3 +106,128 @@ async def test_the_recording_replays_without_a_network() -> None:
     returned = await replaying.create(first.request)
 
     assert returned is not None
+
+
+async def test_replaying_every_recorded_call_reaches_no_socket_at_all() -> None:
+    """ "Never touches the network" asserted by taking the network away, not by construction.
+
+    `socket.socket` is replaced with something that raises, so any attempt to open a connection
+    during the replay fails the test by name rather than quietly succeeding against a provider.
+    The whole recording is replayed, not one call of it: a replay that reached the network on its
+    twenty-sixth call would have passed the single-call version of this test.
+    """
+    calls = load_recorded_calls(WORKER_RECORDING)
+
+    assert len(calls) == EXPECTED_WORKER_CALLS
+
+    replaying = RecordedModel(calls)
+
+    real_socket = socket.socket
+
+    def refuse_every_socket(*arguments: object, **keywords: object) -> socket.socket:
+        raise AssertionError("the replay opened a socket")
+
+    socket.socket = refuse_every_socket  # type: ignore[assignment]
+
+    try:
+        for one_call in calls:
+            await _replay_one(replaying, one_call)
+    finally:
+        socket.socket = real_socket  # type: ignore[assignment]
+
+
+async def _replay_one(replaying: RecordedModel, one_call: RecordedCall) -> None:
+    """Replay one recorded call and hold what comes back to what was written down.
+
+    Args:
+        replaying: The model serving the recording.
+        one_call: The call to replay.
+    """
+    outcome = one_call.outcome
+
+    if isinstance(outcome, ErrorRecord):
+        with pytest.raises(ModelError):
+            await replaying.create(one_call.request)
+
+        return
+
+    returned = await replaying.create(one_call.request)
+
+    assert returned == outcome, (
+        "the replayed response differs from the one recorded, so the replay diff is not empty"
+    )
+
+
+async def test_a_replay_makes_no_provider_calls() -> None:
+    """The spec's own measure: model call count is 0.
+
+    Counted at the provider adapter rather than inferred. `RecordedModel` is not
+    `AnthropicModelClient`, so the count is zero by construction -- which is exactly why it is
+    worth asserting that the replay never constructs the live adapter either.
+    """
+    calls = load_recorded_calls(WORKER_RECORDING)
+
+    replaying = RecordedModel(calls)
+
+    assert not isinstance(replaying, AnthropicModelClient)
+
+    created = 0
+
+    real_init = AnthropicModelClient.__init__
+
+    def count_every_construction(
+        self: AnthropicModelClient, *arguments: object, **keywords: object
+    ):
+        nonlocal created
+
+        created = created + 1
+
+        return real_init(self, *arguments, **keywords)  # type: ignore[arg-type]
+
+    AnthropicModelClient.__init__ = count_every_construction  # type: ignore[assignment]
+
+    try:
+        for one_call in calls:
+            await _replay_one(replaying, one_call)
+    finally:
+        AnthropicModelClient.__init__ = real_init  # type: ignore[assignment]
+
+    assert created == 0, "a replay built the live model adapter"
+
+
+async def test_a_recording_that_holds_a_failure_replays_it_as_that_failure(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A recorded failure must come back as the same error class, from a file on disk.
+
+    `worker-calibration.jsonl` holds 26 calls and not one of them failed, so every assertion above
+    runs only the success arm: planting a bug that made the replay return a response instead of
+    raising the recorded error left the suite green. This writes a recording with a failure in it,
+    loads it back and replays it, so the arm that rebuilds an error is held to a file rather than
+    to a constructor.
+    """
+    first = load_recorded_calls(WORKER_RECORDING)[0]
+
+    failure = ErrorRecord(error_type="RateLimitedError", message="slow down")
+
+    failed_call = RecordedCall(
+        model_call_id=first.model_call_id,
+        request_hash=first.request_hash,
+        request=first.request,
+        outcome=failure,
+    )
+
+    written = tmp_path / "one-failure.jsonl"
+
+    written.write_text(dump_recorded_calls((failed_call,)), encoding="utf-8")
+
+    loaded = load_recorded_calls(written)
+
+    assert len(loaded) == 1
+
+    assert isinstance(loaded[0].outcome, ErrorRecord)
+
+    replaying = RecordedModel(loaded)
+
+    with pytest.raises(RateLimitedError):
+        await replaying.create(first.request)
