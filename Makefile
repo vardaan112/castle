@@ -1,4 +1,4 @@
-.PHONY: sim install fmt lint type imports test coverage deep check ci
+.PHONY: sim bench install fmt lint type imports test coverage deep check ci
 
 install:
 	uv sync
@@ -38,3 +38,7 @@ ci: check
 
 sim:
 	CASTLE_SIM_SEEDS=2000 CASTLE_CRASH_SEEDS=500 uv run pytest tests/sim/ -q --no-cov -p no:randomly
+
+bench:
+	uv run python -m chatagent.sim.bench_report > .reports/benchmark.md
+	@echo "wrote .reports/benchmark.md"
