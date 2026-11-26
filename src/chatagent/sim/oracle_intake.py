@@ -65,6 +65,22 @@ MEDIUM_COST: CostClass = "medium"
 
 NO_QUESTION = ""
 
+AMEND_MARKERS = ("make it", "make that", "instead", "i meant", "actually")
+"""The words that mark a reply as changing an earlier request rather than asking something new.
+
+A reply alone cannot tell the two apart, and treating every reply as an amendment was wrong in a
+way that hid two defects at once: a follow-up naming a different symbol became an amendment whose
+tickers were not a subset of its target's, so the actor restarted the worker instead of steering
+it; and because the follow-up never became a request of its own, it never carried a dependency, so
+`RequestUnblocked` appeared twice across forty-five simulation runs instead of twenty-five.
+
+The rule lives here, with the classifier, rather than in `timeline`. The first version keyed on the
+generator's two phrasings and broke the scenario suite, whose amendments say "make it the last five
+years for NVDA instead" and "actually I meant AMD". A classifier that only understood one caller's
+wording was not a classifier. `tests/unit/sim/test_amend_markers.py` holds the generator to
+producing text this reads correctly, which is the dependency in the right direction.
+"""
+
 NO_NOISE = 0.0
 
 ALL_NOISE = 1.0
@@ -490,6 +506,21 @@ class OracleIntake:
 
         target_id = _reply_target(state, last_message)
 
+        reply_amends = _text_amends(text)
+
+        if target_id is not None and not reply_amends:
+            follow_on = IntakeDecision(
+                kind=NEW_KIND,
+                target_request_id=None,
+                standalone_question=text,
+                tickers=tickers,
+                depends_on=frozenset([target_id]),
+                cost_class=cost_class,
+                confidence=HIGH_CONFIDENCE,
+            )
+
+            return follow_on
+
         if target_id is not None:
             amendment = IntakeDecision(
                 kind=AMEND_KIND,
@@ -559,6 +590,35 @@ def applicable_to(truth: IntakeDecision) -> list[str]:
         applicable.append("lose_target")
 
     return applicable
+
+
+def _text_amends(text: str) -> bool:
+    """Return whether a reply is changing an earlier request or asking something new.
+
+    Both arrive as a reply, so a reply alone cannot tell them apart. Treating every reply as an
+    amendment was wrong in a way that hid two defects at once: a follow-up naming a different
+    symbol became an amendment whose tickers were not a subset of its target's, so the actor
+    restarted the worker instead of steering it and the revision fence was never reached; and
+    because the follow-up never became a request of its own, it never carried a dependency either,
+    so `RequestUnblocked` appeared twice in a census of forty-five runs.
+
+    Args:
+        text: The burst's whole text.
+
+    Returns:
+        Whether this reply amends rather than follows on.
+    """
+    lowered = text.strip().lower()
+
+    for one_marker in AMEND_MARKERS:
+        if one_marker in lowered:
+            marker_found = True
+
+            return marker_found
+
+    nothing_matched = False
+
+    return nothing_matched
 
 
 def _is_small_talk(text: str) -> bool:

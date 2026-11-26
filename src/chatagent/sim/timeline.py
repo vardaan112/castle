@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from chatagent.domain.requests import CostClass
 from chatagent.sim.rng import Rng
+from chatagent.sim.worker_fake import DURATION_BY_COST_CLASS
 
 __all__ = [
     "CHATTER_LINES",
@@ -93,6 +94,14 @@ EVERY_CRASH_BOUNDARY: tuple[CrashBoundary, ...] = (
 MEMBER_NAMES = ("alice", "bob", "carol", "dave", "erin", "frank")
 
 TICKERS = ("NVDA", "AMD", "AAPL", "MSFT", "QQQ", "SPY")
+
+STEER_THRESHOLD_MS = 5000
+"""How old a run must be before the actor steers rather than restarts, in milliseconds.
+
+It mirrors ``DEFAULT_RESTART_THRESHOLD_S`` in ``actor/decide.py``. The generator needs it to aim an
+amendment at a window the actor will actually steer in, and a timeline that aimed anywhere else
+produced 29 restarts for every steer.
+"""
 
 STOP_PHRASES = ("never mind", "forget it", "cancel that", "stop that one actually")
 
@@ -409,7 +418,12 @@ def _planned_messages(
         replies_to: int | None = None
 
         if needs_a_target and len(answerable) > 0:
-            replies_to = generator.pick(answerable)
+            interrupting = _targets_still_working(planned, class_of, answerable, at_ms)
+
+            if len(interrupting) > 0:
+                replies_to = generator.pick(interrupting)
+            else:
+                replies_to = generator.pick(answerable)
 
         cost_class: CostClass | None = None
 
@@ -491,6 +505,60 @@ def _no_cost_text(generator: Rng, label: MessageLabel) -> str:
         return generator.pick(list(CHATTER_LINES))
 
     return generator.pick(list(PRONOUN_LINES))
+
+
+def _targets_still_working(
+    planned: list[PlannedMessage],
+    class_of: dict[int, CostClass],
+    answerable: list[int],
+    at_ms: int,
+) -> list[int]:
+    """Return the targets whose work an amendment arriving now would actually interrupt.
+
+    Picking a target uniformly from everything answerable was the last reason the revision fence
+    stayed unreachable. An amendment to a request that already finished is applied to a settled
+    request, which steers nothing; the interesting case is an amendment landing while a worker is
+    mid-run, and that only happens if the target is chosen for it.
+
+    The window is the one the actor's own rule needs: the amendment has to arrive **more than**
+    ``STEER_THRESHOLD_MS`` after its target, so the run is old enough to be worth keeping, and
+    **before** the work ends. A deep request, at three minutes, is where that window is wide, which
+    is why aiming at one matters more than scheduling differently.
+
+    The durations are the fake worker's own, imported rather than restated: a second copy here
+    would let the generator aim at a window the worker does not have.
+
+    Args:
+        planned: The messages already planned.
+        class_of: Each planned message's cost class.
+        answerable: The indices an amendment may target.
+        at_ms: When the amendment would arrive.
+
+    Returns:
+        The subset still working, which may be empty.
+    """
+    interrupting: list[int] = []
+
+    for one_index in answerable:
+        one_class = class_of.get(one_index)
+
+        if one_class is None:
+            continue
+
+        target = planned[one_index]
+
+        since_ms = at_ms - target.at_ms
+
+        work_ms = int(1000.0 * DURATION_BY_COST_CLASS[one_class])
+
+        old_enough = since_ms > STEER_THRESHOLD_MS
+
+        still_running = since_ms < work_ms
+
+        if old_enough and still_running:
+            interrupting.append(one_index)
+
+    return interrupting
 
 
 def ticker_in(text: str) -> str:
