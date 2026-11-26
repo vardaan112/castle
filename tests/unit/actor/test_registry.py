@@ -49,7 +49,7 @@ from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.adapters.store_memory import MemoryEventStore
 from chatagent.domain.chat_state import ChatState, empty
 from chatagent.domain.errors import StateError
-from chatagent.domain.events import Event
+from chatagent.domain.events import Event, RequestRequeued
 from chatagent.domain.ids import (
     ChatId,
     MessageId,
@@ -2112,3 +2112,110 @@ async def test_shutting_the_registry_down_closes_the_worker_runner_too() -> None
     await harness.aclose()
 
     assert counting.closes == 1, "the registry came down without closing the worker runner"
+
+
+MID_RUN_SECONDS = 5.0
+"""How far into a deep run the crash happens: past the start, nowhere near the end.
+
+Settling instead would finish the run, and a finished request is not one a crash can interrupt.
+"""
+
+
+async def stored_event_types(harness: "Harness", chat_id: ChatId) -> list[str]:
+    """Return the type name of every event one chat's log holds, oldest first.
+
+    Args:
+        harness: The harness whose store to read.
+        chat_id: The chat to read.
+
+    Returns:
+        The type names, in log order.
+    """
+    stored = await harness.store.read(chat_id)
+
+    names: list[str] = []
+
+    for one_stored in stored:
+        names.append(type(one_stored.event).__name__)
+
+    return names
+
+
+async def test_a_new_registry_requeues_a_request_the_dead_process_was_running() -> None:
+    """Crash recovery end to end: a second registry over the same log finishes the work.
+
+    The first registry is closed while a worker is mid-run, which is what a crash looks like from
+    the log's side: a `WorkerStarted` with nothing after it, and a process that will never report.
+    A second registry folds that log, and the `Recover` its actor queues is what gets the request
+    moving again rather than leaving it RUNNING for ever.
+    """
+    harness = Harness()
+
+    harness.registry.start()
+
+    harness.say(CHAT_A, ALICE, "do a deep dive on NVDA's last quarter")
+
+    await harness.clock.advance(WINDOW_SECONDS)
+
+    await harness.clock.run_until_idle()
+
+    await harness.clock.advance(MID_RUN_SECONDS)
+
+    before = await stored_event_types(harness, CHAT_A)
+
+    assert "WorkerStarted" in before, "the test needs a worker running to interrupt"
+
+    assert "ResultReady" not in before, "a deep run should not have finished yet"
+
+    await harness.registry.aclose()
+
+    second = harness.build_registry()
+
+    harness.registry = second
+
+    second.start()
+
+    harness.say(CHAT_A, ALICE, "still there?")
+
+    await harness.clock.advance(WINDOW_SECONDS)
+
+    await harness.settle()
+
+    after = await stored_event_types(harness, CHAT_A)
+
+    assert "RequestRequeued" in after, "the request the dead process was running was not requeued"
+
+    requeued_reasons: list[str] = []
+
+    stored = await harness.store.read(CHAT_A)
+
+    for one_stored in stored:
+        if isinstance(one_stored.event, RequestRequeued):
+            requeued_reasons.append(one_stored.event.reason)
+
+    assert requeued_reasons == ["crash_recovery"]
+
+    await harness.registry.aclose()
+
+
+async def test_a_registry_over_an_empty_log_recovers_nothing() -> None:
+    """A fresh chat must not pay for a recovery step it has nothing to recover.
+
+    `restore` queues `Recover` only for a log with events in it, so this holds that condition
+    rather than trusting it: a chat whose first message has not arrived has no log at all.
+    """
+    harness = Harness()
+
+    harness.registry.start()
+
+    harness.say(CHAT_A, ALICE, "what's the price of NVDA?")
+
+    await harness.clock.advance(WINDOW_SECONDS)
+
+    await harness.settle()
+
+    types_seen = await stored_event_types(harness, CHAT_A)
+
+    assert "RequestRequeued" not in types_seen, "a fresh chat recovered something"
+
+    await harness.registry.aclose()

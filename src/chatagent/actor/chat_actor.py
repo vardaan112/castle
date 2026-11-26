@@ -59,6 +59,7 @@ from chatagent.actor.inputs import (
     BurstClosed,
     DeliveryFinished,
     IntakeResolved,
+    Recover,
     SlotGranted,
     Tick,
     WorkerErrored,
@@ -494,8 +495,16 @@ class ChatActor:
 
         ``ActorRegistry`` creates an actor for a chat that may already have a log, and an actor
         starting from empty would append under a version the store has moved past. The version
-        comes from the state because both count events applied. Part 9.1 is where recovery grows
-        past rebuilding: re-queuing what was RUNNING and re-sending intended posts are its job.
+        comes from the state because both count events applied.
+
+        A state with any events in it gets a ``Recover`` queued behind it, which is what re-queues
+        a RUNNING request whose process is gone, re-slots what was queued and hands unsettled
+        messages back to the debouncer. An empty chat gets none: recovery over an empty log decides
+        nothing, and queueing it anyway would put a step in front of every new chat to no purpose.
+
+        The recovery is **queued, not run here**, because it is an input like any other. So it is
+        decided by ``decide`` over this same state, after the loop starts, and anything that
+        arrives from the platform meanwhile waits behind it rather than racing it.
 
         Args:
             state: The chat as its own log folds to.
@@ -514,6 +523,11 @@ class ChatActor:
         self._state = state
 
         self._version = state.version
+
+        log_has_events = state.version > NEW_CHAT_VERSION
+
+        if log_has_events:
+            self.submit(Recover())
 
     def submit(self, actor_input: ActorInput) -> None:
         """Put one input on this actor's queue, or drop it once the actor has closed.
