@@ -213,17 +213,22 @@ class Budget:
 
 DEFAULT_BUDGETS: Mapping[CostClass, Budget] = MappingProxyType(
     {
-        "quick": Budget(turns=4, tokens=20_000, wall_s=30.0),
-        "medium": Budget(turns=8, tokens=60_000, wall_s=90.0),
-        "deep": Budget(turns=16, tokens=150_000, wall_s=300.0),
+        "quick": Budget(turns=4, tokens=12_000, wall_s=30.0),
+        "medium": Budget(turns=8, tokens=15_000, wall_s=90.0),
+        "deep": Budget(turns=16, tokens=22_000, wall_s=300.0),
     }
 )
 """What a request of each cost class may spend before the run is given up on.
 
-The spec names no figures, so these are derived and recorded as a deviation. ``deep`` keeps the
-sixteen turns that used to be the hard cap, so nothing is loosened, and the smaller classes step
-down from it. A wall budget sits far above ``status_after_s`` and above the p95 a hedge starts at,
-or it would fire before either could happen.
+The token figures are calibrated from twelve live runs, four per class: the p95 doubled and rounded
+up. ``deep`` keeps the sixteen turns that used to be the hard cap, so nothing is loosened, and the
+turn figures are unchanged because the measured p95 doubled sat below every one of them.
+
+**The wall figures are deliberately not calibrated.** The live runs read from ``FakeMarket``, which
+answers instantly, so their wall time excludes exactly the tool latency a real run spends. Fitting
+a wall budget to them would have cut ``deep`` from 300 seconds to 27. A wall budget also has to sit
+above ``status_after_s`` and above the p95 a hedge starts at, or it fires before either can happen.
+``.reports/budget-calibration.md`` has the numbers and the reasoning.
 """
 
 
