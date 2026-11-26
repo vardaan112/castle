@@ -960,6 +960,42 @@ def test_intake_decided_accepts_a_model_decision_with_a_model_call() -> None:
     assert event.model_call_id == "model-call-1"
 
 
+def test_intake_decided_accepts_a_fallback_that_names_the_call_that_failed() -> None:
+    """A reply that could not be read still leaves a call worth keeping a handle on."""
+    arguments = build_intake_decided_arguments()
+
+    arguments["source"] = "fallback"
+
+    arguments["model_call_id"] = "model-call-1"
+
+    event = IntakeDecided(**arguments)
+
+    assert event.source == "fallback"
+
+    assert event.model_call_id == "model-call-1"
+
+
+def test_intake_decided_accepts_a_fallback_that_names_no_call_at_all() -> None:
+    """The other fallback path spends its retries without ever getting a reply to record.
+
+    Both fallback shapes are legal, and the second is why the rule cannot simply require a call
+    id: the runner falls back once its attempts are exhausted, and there is nothing to point at.
+    A stricter rule would reject that event inside ``decide``, where the only trace is a dropped
+    actor input.
+    """
+    arguments = build_intake_decided_arguments()
+
+    arguments["source"] = "fallback"
+
+    arguments["model_call_id"] = None
+
+    event = IntakeDecided(**arguments)
+
+    assert event.source == "fallback"
+
+    assert event.model_call_id is None
+
+
 def test_intake_decided_rejects_a_rule_decision_with_a_model_call() -> None:
     """A rule decision that names a model call is a contradiction."""
     arguments = build_intake_decided_arguments()

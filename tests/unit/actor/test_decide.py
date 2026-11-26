@@ -218,6 +218,7 @@ def resolved(
         message_ids=(message_id,),
         decision=built_decision,
         model_call_id=make_model_call_id("mc_0001_00000000"),
+        fell_back=False,
     )
 
     return input_value
@@ -360,6 +361,7 @@ def test_a_resolved_intake_records_the_model_as_the_source() -> None:
             message_ids=(make_message_id("msg-1"),),
             decision=decision("new"),
             model_call_id=make_model_call_id("mc_0001_00000000"),
+            fell_back=False,
         ),
     )
 
@@ -382,6 +384,7 @@ def test_a_resolved_intake_naming_no_known_message_decides_nothing() -> None:
             message_ids=(make_message_id("msg-nope"),),
             decision=decision("new"),
             model_call_id=None,
+            fell_back=False,
         ),
     )
 
@@ -456,6 +459,7 @@ def test_a_new_decision_with_a_live_dependency_waits_and_asks_for_nothing() -> N
             message_ids=(make_message_id("msg-1"),),
             decision=decision("new", depends_on=frozenset(["req-first"])),
             model_call_id=None,
+            fell_back=False,
         ),
     )
 
@@ -514,6 +518,7 @@ def test_a_dependency_that_is_not_earlier_is_dropped() -> None:
             message_ids=(make_message_id("msg-0"),),
             decision=decision("new", depends_on=frozenset(["req-later"])),
             model_call_id=None,
+            fell_back=False,
         ),
     )
 
@@ -565,6 +570,7 @@ def test_chatter_is_recorded_once_per_message() -> None:
             message_ids=(make_message_id("msg-0"), make_message_id("msg-1")),
             decision=decision("chatter", question=""),
             model_call_id=None,
+            fell_back=False,
         ),
     )
 
@@ -3463,6 +3469,7 @@ def clarify_of(question_text: str, message_id: str) -> IntakeResolved:
         message_ids=(make_message_id(message_id),),
         decision=Clarify(question_text=question_text),
         model_call_id=make_model_call_id("mc_0001_00000000"),
+        fell_back=False,
     )
 
     return input_value
@@ -3581,6 +3588,7 @@ def test_a_second_question_to_a_member_who_owes_an_answer_is_refused() -> None:
         message_ids=(chat.scenario.message_ids[0],),
         decision=Clarify(question_text=ANOTHER_CLARIFYING_QUESTION),
         model_call_id=make_model_call_id("mc_0001_00000001"),
+        fell_back=False,
     )
 
     step = advance(chat, second)
@@ -3606,6 +3614,7 @@ def test_the_first_question_stands_rather_than_being_replaced() -> None:
         message_ids=(chat.scenario.message_ids[0],),
         decision=Clarify(question_text=ANOTHER_CLARIFYING_QUESTION),
         model_call_id=None,
+        fell_back=False,
     )
 
     advance(chat, second)
@@ -3817,6 +3826,7 @@ def test_an_answer_to_a_question_naming_another_members_request_becomes_a_new_qu
         message_ids=(make_message_id(BOBS_ANSWER_MESSAGE_ID),),
         decision=decision("answer"),
         model_call_id=make_model_call_id("mc_0001_00000000"),
+        fell_back=False,
     )
 
     step = run(state, answered, config=CLARIFY_CONFIG)
@@ -3862,6 +3872,7 @@ def test_an_answer_to_a_question_naming_a_request_this_chat_never_created_become
         message_ids=(make_message_id(BOBS_ANSWER_MESSAGE_ID),),
         decision=decision("answer"),
         model_call_id=make_model_call_id("mc_0001_00000000"),
+        fell_back=False,
     )
 
     step = run(state, answered, config=CLARIFY_CONFIG)
@@ -3903,6 +3914,7 @@ def test_an_answer_to_a_question_naming_the_senders_own_request_is_still_applied
         message_ids=(make_message_id(BOBS_ANSWER_MESSAGE_ID),),
         decision=decision("answer"),
         model_call_id=make_model_call_id("mc_0001_00000000"),
+        fell_back=False,
     )
 
     step = run(state, answered, config=CLARIFY_CONFIG)
@@ -3965,6 +3977,7 @@ def test_the_notice_quotes_the_last_message_of_the_burst_that_was_queried() -> N
         message_ids=scenario.message_ids,
         decision=Clarify(question_text=A_CLARIFYING_QUESTION),
         model_call_id=None,
+        fell_back=False,
     )
 
     asking = advance(chat, both_messages)
@@ -4107,6 +4120,7 @@ def test_a_clarify_naming_no_known_message_asks_nothing() -> None:
         message_ids=(make_message_id(UNKNOWN_MESSAGE_ID),),
         decision=Clarify(question_text=A_CLARIFYING_QUESTION),
         model_call_id=None,
+        fell_back=False,
     )
 
     step = run(scenario.state, unknown, config=CLARIFY_CONFIG)
@@ -4177,6 +4191,7 @@ def test_a_question_expires_once_the_message_that_held_it_has_settled() -> None:
         message_ids=(make_message_id(STOP_MESSAGE_ID),),
         decision=decision("chatter", question=""),
         model_call_id=None,
+        fell_back=False,
     )
 
     step = advance(chat, settling, offset_s=CLARIFY_TIMEOUT_S)
@@ -4245,6 +4260,7 @@ def test_an_expiry_due_in_the_same_step_does_not_swallow_an_arriving_question() 
         message_ids=(make_message_id(ANSWER_MESSAGE_ID),),
         decision=Clarify(question_text=ANOTHER_CLARIFYING_QUESTION),
         model_call_id=None,
+        fell_back=False,
     )
 
     step = advance(chat, settling, offset_s=CLARIFY_TIMEOUT_S)

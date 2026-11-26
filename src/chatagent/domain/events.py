@@ -104,7 +104,7 @@ MIN_CLARIFICATION_QUESTION_LENGTH = 1
 
 MAX_CLARIFICATION_QUESTION_LENGTH = 500
 
-IntakeSource = Literal["rule", "model"]
+IntakeSource = Literal["rule", "model", "fallback"]
 
 AmendMode = Literal["in_place", "steer", "restart"]
 
@@ -260,6 +260,11 @@ class IntakeDecided(EventBase):
     def check_model_call_id_matches_source(self) -> "IntakeDecided":
         """Reject a decision whose recorded model call does not agree with its source.
 
+        A ``fallback`` may carry a call id or not, and both are legal: the runner falls back either
+        because a reply could not be read, which leaves a call to point at, or because its retries
+        ran out before any reply arrived, which leaves none. Requiring one would reject the second
+        path, and forbidding one would throw away the only handle on the reply that failed.
+
         Returns:
             The validated event.
 
@@ -274,6 +279,11 @@ class IntakeDecided(EventBase):
 
                 raise ValueError(missing_message)
 
+            return self
+
+        source_is_fallback = self.source == "fallback"
+
+        if source_is_fallback:
             return self
 
         if self.model_call_id is not None:

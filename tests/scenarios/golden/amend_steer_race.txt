@@ -13,8 +13,10 @@ Read NVDA with get_quote as of 2026-01-01.
 req_0001_00000000 alice seq=0 rev=2 POSTED quick "make that the NVDA close price please"
 
 -- log --
+[09:00:00] IntakeDecided msg_000001 source=model kind=new
 [09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
 [09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
+[09:00:12] IntakeDecided msg_000002 source=model kind=amend
 [09:00:12] RequestAmended req_0001_00000000 rev=2 mode=steer
 [09:00:16] ResultReady req_0001_00000000 rev=1 attempt=1
 [09:00:16] ResultDiscarded req_0001_00000000 rev=1 reason=stale_revision

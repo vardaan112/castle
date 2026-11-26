@@ -55,6 +55,11 @@ class IntakeResolved:
 
     ``decision`` is an ``IntakeOutcome``, because a classifier that could not tell what the burst
     meant answers with a ``Clarify`` instead of a decision, and both arrive by this one input.
+
+    ``fell_back`` is the load-bearing field. A fallback decision is shaped exactly like a
+    low-confidence ``new`` the model chose for itself, so without the flag a member's amendment
+    quietly becoming a new question would leave no trace anyone could read. It is what makes the
+    recorded source ``fallback`` rather than ``model``.
     """
 
     message_ids: tuple[MessageId, ...]
@@ -62,6 +67,8 @@ class IntakeResolved:
     decision: IntakeOutcome
 
     model_call_id: ModelCallId | None
+
+    fell_back: bool
 
 
 @dataclass(frozen=True)

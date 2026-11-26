@@ -627,6 +627,7 @@ def draw_actor_input_for(draw: st.DrawFn, state: ChatState) -> ActorInput:
             message_ids=draw(draw_message_ids_for(state)),
             decision=draw(draw_decision_for(state)),
             model_call_id=None,
+            fell_back=False,
         )
 
     if kind == "slot":

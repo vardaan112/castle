@@ -25,10 +25,15 @@ req_0001_00000003 dave seq=3 rev=1 POSTED medium "how did NVDA do last year? 4"
 req_0001_00000004 erin seq=4 rev=1 POSTED medium "how did NVDA do last year? 5"
 
 -- log --
+[09:00:00] IntakeDecided msg_000001 source=model kind=new
 [09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
+[09:00:00] IntakeDecided msg_000002 source=model kind=new
 [09:00:00] RequestCreated req_0001_00000001 rev=1 state=QUEUED
+[09:00:00] IntakeDecided msg_000003 source=model kind=new
 [09:00:00] RequestCreated req_0001_00000002 rev=1 state=QUEUED
+[09:00:00] IntakeDecided msg_000004 source=model kind=new
 [09:00:00] RequestCreated req_0001_00000003 rev=1 state=QUEUED
+[09:00:00] IntakeDecided msg_000005 source=model kind=new
 [09:00:00] RequestCreated req_0001_00000004 rev=1 state=QUEUED
 [09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
 [09:00:00] WorkerStarted req_0001_00000001 rev=1 attempt=1 worker=wrk_0001_00000001

@@ -43,7 +43,7 @@ INPUT_CLASSES = [
 EXPECTED_FIELDS: list[tuple[type[Any], list[str]]] = [
     (Incoming, ["message"]),
     (BurstClosed, ["user_id", "message_ids"]),
-    (IntakeResolved, ["message_ids", "decision", "model_call_id"]),
+    (IntakeResolved, ["message_ids", "decision", "model_call_id", "fell_back"]),
     (SlotGranted, ["request_id", "worker_id", "hedge"]),
     (
         WorkerReported,
@@ -94,7 +94,10 @@ def one_of_each() -> list[ActorInput]:
         Incoming(message=inbound),
         BurstClosed(user_id=make_user_id("alice"), message_ids=(make_message_id("msg-0"),)),
         IntakeResolved(
-            message_ids=(make_message_id("msg-0"),), decision=decision, model_call_id=None
+            message_ids=(make_message_id("msg-0"),),
+            decision=decision,
+            model_call_id=None,
+            fell_back=False,
         ),
         SlotGranted(
             request_id=make_request_id("req-1"), worker_id=make_worker_id("wrk-1"), hedge=False

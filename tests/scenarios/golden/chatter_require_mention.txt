@@ -11,8 +11,11 @@ scenario: chatter_require_mention
 req_0001_00000000 alice seq=2 rev=1 POSTED quick "@castle what's the price of NVDA"
 
 -- log --
+[09:00:00] IntakeDecided msg_000001 source=rule kind=chatter
 [09:00:00] ChatterIgnored msg_000001
+[09:00:01] IntakeDecided msg_000002 source=rule kind=chatter
 [09:00:01] ChatterIgnored msg_000002
+[09:00:02] IntakeDecided msg_000003 source=model kind=new
 [09:00:02] RequestCreated req_0001_00000000 rev=1 state=QUEUED
 [09:00:02] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
 [09:00:04] ResultReady req_0001_00000000 rev=1 attempt=1

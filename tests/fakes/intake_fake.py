@@ -350,7 +350,7 @@ class FakeIntake:
         model_call_id = self._ids.new_model_call_id()
 
         resolved = IntakeResolved(
-            message_ids=message_ids, decision=decision, model_call_id=model_call_id
+            message_ids=message_ids, decision=decision, model_call_id=model_call_id, fell_back=False
         )
 
         return resolved

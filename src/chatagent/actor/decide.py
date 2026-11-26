@@ -1354,6 +1354,12 @@ def _on_intake_resolved(
     writes this branch as "source model" and leaves ``model_call_id`` nullable, and those two
     cannot both hold.
 
+    A burst the runner fell back on is recorded as ``fallback`` rather than ``model``, because a
+    fallback is shaped exactly like a low-confidence ``new`` and the log is the only place the
+    difference can be read. The flag is read from the input rather than derived from the call id:
+    one fallback path spends its retries without ever getting a reply, so it carries no call id
+    and would otherwise be indistinguishable from a rule decision.
+
     A ``Clarify`` records no ``IntakeDecided``: there is no decision to record, so
     ``ClarificationAsked`` is what the log carries and what settles the burst.
 
@@ -1386,6 +1392,9 @@ def _on_intake_resolved(
 
     if a_model_was_asked:
         source = "model"
+
+    if actor_input.fell_back:
+        source = "fallback"
 
     decided = IntakeDecided(
         event_id=ids.new_event_id(),

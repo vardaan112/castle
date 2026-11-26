@@ -44,6 +44,7 @@ from chatagent.domain.events import (
     ClarificationAsked,
     ClarificationExpired,
     Event,
+    IntakeDecided,
     PostFailed,
     PostIntended,
     PostPart,
@@ -144,6 +145,7 @@ REQUEST_EVENT_TYPES = (
 """The logged event types that name a request, so one check covers every one of them."""
 
 LOGGED_EVENT_TYPES = (
+    "IntakeDecided",
     "RequestCreated",
     "RequestAmended",
     "AmendRejected",
@@ -672,6 +674,11 @@ def _event_detail(event: Event) -> str:
 
         return discarded_detail
 
+    if isinstance(event, IntakeDecided):
+        decided_detail = f"source={event.source} kind={event.decision.kind}"
+
+        return decided_detail
+
     if isinstance(event, RequestAmended):
         amended_detail = f"mode={event.mode}"
 
@@ -776,6 +783,11 @@ def _log_subject(event: Event) -> str:
         asked_user_id = event.user_id
 
         return asked_user_id
+
+    if isinstance(event, IntakeDecided):
+        decided_about = event.message_ids[0]
+
+        return decided_about
 
     if isinstance(event, ChatterIgnored):
         ignored_message_id = event.message_id

@@ -7,4 +7,5 @@ scenario: chatter_model
 
 
 -- log --
+[09:00:00] IntakeDecided msg_000001 source=model kind=chatter
 [09:00:00] ChatterIgnored msg_000001

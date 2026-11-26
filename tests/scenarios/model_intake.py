@@ -20,6 +20,7 @@ from pydantic import JsonValue
 from chatagent.actor.chat_actor import ChatActor, PassThroughDebouncer
 from chatagent.actor.decide import ActorConfig
 from chatagent.actor.inputs import Incoming, IntakeResolved
+from chatagent.actor.intake_adapter import as_actor_input
 from chatagent.actor.slots import SimpleSlotManager
 from chatagent.adapters.clock_fake import FakeClock
 from chatagent.adapters.gateway_memory import MemoryGateway, TranscriptEntry
@@ -388,11 +389,7 @@ class ModelBackedIntake:
 
         self.resolutions.append(resolved)
 
-        actor_input = IntakeResolved(
-            message_ids=resolved.message_ids,
-            decision=resolved.decision,
-            model_call_id=resolved.model_call_id,
-        )
+        actor_input = as_actor_input(resolved)
 
         return actor_input
 

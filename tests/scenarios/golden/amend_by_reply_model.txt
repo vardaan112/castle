@@ -14,8 +14,10 @@ Answer to: do a deep dive on NVDA margins over the last five years (rev 2)
 req_0001_00000000 alice seq=0 rev=2 POSTED deep "do a deep dive on NVDA margins over the last five years"
 
 -- log --
+[09:00:00] IntakeDecided msg_000001 source=model kind=new
 [09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
 [09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
+[09:00:05] IntakeDecided msg_000003 source=model kind=amend
 [09:00:05] RequestAmended req_0001_00000000 rev=2 mode=steer
 [09:00:05] WorkerSteered req_0001_00000000 rev=2 worker=wrk_0001_00000000
 [09:03:00] ResultReady req_0001_00000000 rev=2 attempt=1

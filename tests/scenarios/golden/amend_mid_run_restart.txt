@@ -13,8 +13,10 @@ Answer to: make it the last five years for NVDA instead (rev 2)
 req_0001_00000000 alice seq=0 rev=2 POSTED medium "make it the last five years for NVDA instead"
 
 -- log --
+[09:00:00] IntakeDecided msg_000001 source=model kind=new
 [09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
 [09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
+[09:00:03] IntakeDecided msg_000002 source=model kind=amend
 [09:00:03] RequestAmended req_0001_00000000 rev=2 mode=restart
 [09:00:03] WorkerStarted req_0001_00000000 rev=2 attempt=2 worker=wrk_0001_00000001
 [09:00:23] ResultReady req_0001_00000000 rev=2 attempt=2
