@@ -95,6 +95,7 @@ from chatagent.domain.messages import ChatMessage
 from chatagent.domain.policy import (
     CLARIFY_EXPIRED_TEXT,
     WAKEUP_RESOLUTION,
+    Accept,
     CancelAckPlan,
     ClarifyPlan,
     Discard,
@@ -1652,6 +1653,34 @@ def _on_slot_granted(run: _Run, actor_input: SlotGranted, now: datetime, ids: Id
     _ask_for_a_fast_take(run, actor_input.request_id, target, attempt, request_is_running)
 
 
+def _hedge_siblings_of(target: Request, winner_id: WorkerId) -> tuple[WorkerId, ...]:
+    """Return the request's other live workers, sorted, which is the losers of a hedged race.
+
+    Taken from the state **before** the result is folded, because accepting a result clears the
+    whole worker set: afterwards there is nothing left to name. ``_accept_result``'s own docstring
+    says "the actor cancels whatever hedge sibling is still running", and until now nothing did,
+    so the loser ran to the end and threw its answer away.
+
+    Sorted for the reason ``CancelWorkers`` always sorts: a request's live workers live in a
+    frozenset, and an effect whose order came from set iteration would make two identical runs
+    produce different logs.
+
+    Args:
+        target: The request as it stood before this result.
+        winner_id: The worker whose answer is being accepted, which is not cancelled.
+
+    Returns:
+        The other live workers, oldest id first, and empty when there was no hedge.
+    """
+    others: list[WorkerId] = []
+
+    for one_worker_id in target.active_workers:
+        if one_worker_id != winner_id:
+            others.append(one_worker_id)
+
+    return tuple(sorted(others))
+
+
 def _on_worker_reported(run: _Run, actor_input: WorkerReported, now: datetime, ids: IdGen) -> None:
     """Record a worker's tool calls and its answer, and fence the answer before anything posts.
 
@@ -1708,7 +1737,12 @@ def _on_worker_reported(run: _Run, actor_input: WorkerReported, now: datetime, i
 
     state_before = target.state
 
+    siblings = _hedge_siblings_of(target, actor_input.worker_id)
+
     run.add_event(result)
+
+    if isinstance(classification, Accept) and len(siblings) > 0:
+        run.add_effect(CancelWorkers(request_id=actor_input.request_id, worker_ids=siblings))
 
     if isinstance(classification, Discard):
         discarded = ResultDiscarded(

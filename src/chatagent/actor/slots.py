@@ -39,6 +39,7 @@ from chatagent.ports.clock import Clock, TimerHandle
 from chatagent.ports.ids import IdGen
 
 __all__ = [
+    "DEFAULT_HEDGE_AFTER_S",
     "DEFAULT_MAX_WORKERS_GLOBAL",
     "DEFAULT_MAX_WORKERS_PER_CHAT",
     "NO_DELAY",
@@ -57,6 +58,18 @@ FIRST_TICKET = 0
 NOTHING_HELD = 0
 
 GRANTS_ARE_NOT_HEDGED = False
+
+DEFAULT_HEDGE_AFTER_S = 10.0
+"""How long a quick request may run before a second worker is offered alongside it.
+
+Ten seconds against a quick question's own two: a run that has taken five times what the class
+budgets for is one something has gone wrong with, and a second attempt is cheaper than waiting for
+the first to time out. Below that a hedge would be the common case rather than the exception, and
+every quick question would cost two model calls.
+
+Only quick requests are hedged. A deep run takes minutes by design, so a second one would double
+the cost of the thing most expensive to run, and 7.2's fast take is what covers for the wait there.
+"""
 
 NO_GRANTS_YET = 0
 

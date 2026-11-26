@@ -9,9 +9,10 @@ slots every QUEUED request, so the requeued one is slotted in the same step. Slo
 miss exactly the requests recovery exists for, and the suite would still be green.
 """
 
-from chatagent.actor.effects import Debounce, RequestSlot, StartFastTake
-from chatagent.actor.inputs import FastTakeDelivered, Recover, SlotGranted
+from chatagent.actor.effects import CancelWorkers, Debounce, RequestSlot, StartFastTake
+from chatagent.actor.inputs import FastTakeDelivered, Recover, SlotGranted, WorkerReported
 from chatagent.domain.events import RequestRequeued
+from chatagent.domain.fields import evolve
 from chatagent.domain.ids import make_request_id, make_revision, make_worker_id
 from chatagent.domain.requests import RequestState
 from tests.unit.actor.scenarios import ALICE, chat_with_messages, chat_with_request_in
@@ -186,3 +187,73 @@ def test_a_fast_take_for_a_live_request_is_recorded() -> None:
     )
 
     assert "FastTakeReady" in event_types(step)
+
+
+def test_a_winning_result_cancels_the_hedge_loser() -> None:
+    """`_accept_result`'s docstring promised this and nothing did it.
+
+    Accepting a result clears the whole worker set, so the sibling's own answer is discarded as a
+    `hedge_loser` when it arrives. That is correct but wasteful on its own: the loser runs to the
+    end first. Cancelling it is what makes a hedge cost less than two full runs.
+    """
+    scenario = chat_with_request_in(RequestState.RUNNING, cost_class="quick")
+
+    only_id = sorted(scenario.state.requests)[0]
+
+    only_request = scenario.state.requests[only_id]
+
+    winner = sorted(only_request.active_workers)[0]
+
+    hedged = evolve(
+        only_request,
+        active_workers=frozenset([winner, make_worker_id("wrk-hedge")]),
+    )
+
+    with_a_hedge = evolve(scenario.state, requests={only_id: hedged}, attempts={only_id: 2})
+
+    step = run(
+        with_a_hedge,
+        WorkerReported(
+            request_id=only_id,
+            revision=make_revision(1),
+            worker_id=winner,
+            attempt=1,
+            answer="NVDA closed at 143.85.",
+            model_call_id=None,
+            tool_calls=(),
+        ),
+    )
+
+    cancelled: list[tuple[str, ...]] = []
+
+    for one_effect in step.effects:
+        if isinstance(one_effect, CancelWorkers):
+            cancelled.append(one_effect.worker_ids)
+
+    assert cancelled == [("wrk-hedge",)], f"the loser was not cancelled: {step.effects}"
+
+
+def test_a_lone_worker_is_not_cancelled_by_its_own_result() -> None:
+    """A request with no hedge has no sibling, and cancelling the winner would be absurd."""
+    scenario = chat_with_request_in(RequestState.RUNNING, cost_class="quick")
+
+    only_id = sorted(scenario.state.requests)[0]
+
+    only_request = scenario.state.requests[only_id]
+
+    lone = sorted(only_request.active_workers)[0]
+
+    step = run(
+        scenario.state,
+        WorkerReported(
+            request_id=only_id,
+            revision=make_revision(1),
+            worker_id=lone,
+            attempt=1,
+            answer="NVDA closed at 143.85.",
+            model_call_id=None,
+            tool_calls=(),
+        ),
+    )
+
+    assert "CancelWorkers" not in effect_types(step)
