@@ -331,6 +331,8 @@ class ChatState(BaseModel):
 
     results: dict[RequestIdField, ResultReady]
 
+    fast_takes: dict[RequestIdField, FastTakeReady]
+
     open_questions: dict[UserIdField, OpenQuestion]
 
     pending_posts: dict[PostKeyField, PostIntended]
@@ -472,6 +474,8 @@ class _StateChanges(TypedDict, total=False):
     attempts: dict[RequestId, int]
     started_at: dict[RequestId, UtcDatetime]
     results: dict[RequestId, ResultReady]
+
+    fast_takes: dict[RequestId, FastTakeReady]
     open_questions: dict[UserId, OpenQuestion]
     pending_posts: dict[PostKey, PostIntended]
     confirmed_posts: dict[PostKey, MessageId]
@@ -1295,7 +1299,12 @@ def _changes_for_event(state: ChatState, event: Event) -> _StateChanges:
 
         return no_changes
 
-    if isinstance(event, ToolCalled | ResultDiscarded | FastTakeReady):
+    if isinstance(event, FastTakeReady):
+        fast_take_changes = _fast_take_changes(state, event)
+
+        return fast_take_changes
+
+    if isinstance(event, ToolCalled | ResultDiscarded):
         telemetry_changes: _StateChanges = {}
 
         return telemetry_changes
@@ -1313,6 +1322,30 @@ def _changes_for_event(state: ChatState, event: Event) -> _StateChanges:
     request_changes = _request_event_changes(state, event)
 
     return request_changes
+
+
+def _fast_take_changes(state: ChatState, event: FastTakeReady) -> _StateChanges:
+    """Record one request's cheap first pass, so the policy can decide whether to post it.
+
+    It is kept rather than discarded because the policy is pure: it reads the state and nothing
+    else, so a take the fold threw away is one no post could ever quote. A second take for the same
+    request replaces the first, which is the right answer for a value nobody has posted yet.
+
+    The request's own state is untouched. A fast take is not an attempt and holds no slot, so this
+    is a fact about what can be said rather than about what the request is doing.
+
+    Args:
+        state: The chat as it stands.
+        event: The fast take that arrived.
+
+    Returns:
+        The new fast-take table.
+    """
+    new_fast_takes = _mapping_with(state.fast_takes, event.request_id, event)
+
+    changes: _StateChanges = {"fast_takes": new_fast_takes}
+
+    return changes
 
 
 def _settled_messages_with(
@@ -1402,6 +1435,8 @@ def empty(chat_id: ChatId) -> ChatState:
 
     no_results: dict[RequestId, ResultReady] = {}
 
+    no_fast_takes: dict[RequestId, FastTakeReady] = {}
+
     no_open_questions: dict[UserId, OpenQuestion] = {}
 
     no_pending_posts: dict[PostKey, PostIntended] = {}
@@ -1428,6 +1463,7 @@ def empty(chat_id: ChatId) -> ChatState:
         attempts=no_attempts,
         started_at=no_started_at,
         results=no_results,
+        fast_takes=no_fast_takes,
         open_questions=no_open_questions,
         pending_posts=no_pending_posts,
         confirmed_posts=no_confirmed_posts,

@@ -74,6 +74,7 @@ __all__ = [
     "Classification",
     "Discard",
     "EventIdSource",
+    "FastTakePlan",
     "OutboxConfig",
     "PostPlan",
     "StatusPlan",
@@ -102,6 +103,14 @@ DEFAULT_STATUS_AFTER_SECONDS = 3.0
 DEFAULT_MIN_POST_GAP_MS = 300
 
 DEFAULT_ACK_EMOJI = "\N{EYES}"
+
+FAST_TAKE_PREFIX = "Quick take: "
+"""What a quick take is introduced with, so a reader can tell it from the real answer at a glance.
+
+The prefix is the whole of the promise: everything after it is one cheap pass, not the analysis
+that is still running. Without it a take and an answer look the same in a chat, and a member would
+reasonably think the deep question had been answered in two seconds.
+"""
 
 DEFAULT_CANCEL_ACK_EMOJI = "\N{OK HAND SIGN}"
 
@@ -231,6 +240,20 @@ class StatusPlan(BaseModel):
     text: str = Field(min_length=MIN_TEXT_LENGTH, max_length=MAX_TEXT_LENGTH)
 
 
+class FastTakePlan(BaseModel):
+    """Say something true about a deep request before its real answer is ready."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    request_id: RequestIdField
+
+    revision: RevisionField
+
+    reply_to: MessageIdField
+
+    text: str = Field(min_length=MIN_TEXT_LENGTH, max_length=MAX_TEXT_LENGTH)
+
+
 class ApologyPlan(BaseModel):
     """Tell the chat a request will not be answered, and why."""
 
@@ -264,7 +287,9 @@ class ClarifyPlan(BaseModel):
     text: str = Field(min_length=MIN_TEXT_LENGTH, max_length=MAX_TEXT_LENGTH)
 
 
-type PostPlan = AckPlan | CancelAckPlan | AnswerPlan | StatusPlan | ApologyPlan | ClarifyPlan
+type PostPlan = (
+    AckPlan | CancelAckPlan | AnswerPlan | StatusPlan | FastTakePlan | ApologyPlan | ClarifyPlan
+)
 """One post the release policy has decided on, in the six shapes it can take.
 
 The union carries no discriminator field. These values are never serialised — they are produced by
@@ -1057,6 +1082,76 @@ def _status_line_for(
     return working_line
 
 
+def _fast_take_plans(state: ChatState) -> tuple[FastTakePlan, ...]:
+    """Return one plan per request whose cheap first pass is still worth saying.
+
+    Four things stop one, and each is a way the take has become the wrong thing to post:
+
+    - **the request is over.** A cancelled or failed request gets no posts at all, and a quick take
+      of a question somebody withdrew is the worst of them. `test_plan_never_plans_anything_for_a
+      _cancelled_request` caught this missing, which is what that property is for.
+    - **the revision moved on.** The take answers the question as it was asked, and an amendment
+      makes it an answer to a question nobody is asking. Posting it then is worse than silence.
+    - **the full answer is already decided.** A quick take after the real answer is noise, and the
+      race is real: a deep run can finish while its take is still in flight.
+    - **this take was already posted.** The key is the fence, as it is for every other part.
+
+    It takes no clock and no config, because none of those three is a question about time.
+
+    Args:
+        state: The chat as it stands.
+
+    Returns:
+        One plan per request owed a quick take, in request order.
+    """
+    collected: list[FastTakePlan] = []
+
+    for one_request_id in state.request_order:
+        one_take = state.fast_takes.get(one_request_id)
+
+        if one_take is None:
+            continue
+
+        one_request = state.requests[one_request_id]
+
+        request_has_finished = is_terminal(one_request.state)
+
+        if request_has_finished:
+            continue
+
+        take_is_stale = one_take.revision != one_request.revision
+
+        if take_is_stale:
+            continue
+
+        answer_key = post_key_for(one_request_id, one_request.revision, "full")
+
+        answer_is_decided = _post_key_is_taken(state, answer_key)
+
+        if answer_is_decided:
+            continue
+
+        fast_key = post_key_for(one_request_id, one_request.revision, "fast")
+
+        take_is_decided = _post_key_is_taken(state, fast_key)
+
+        if take_is_decided:
+            continue
+
+        one_plan = FastTakePlan(
+            request_id=one_request_id,
+            revision=one_request.revision,
+            reply_to=one_request.origin_message_id,
+            text=f"{FAST_TAKE_PREFIX}{one_take.text}",
+        )
+
+        collected.append(one_plan)
+
+    fast_take_plans = tuple(collected)
+
+    return fast_take_plans
+
+
 def _status_plans(state: ChatState, now: datetime, config: OutboxConfig) -> tuple[StatusPlan, ...]:
     """Return the status lines owed right now, in ascending seq.
 
@@ -1205,6 +1300,8 @@ def plan(state: ChatState, now: datetime, config: OutboxConfig) -> tuple[PostPla
 
     status_plans = _status_plans(state, now, config)
 
+    fast_take_plans = _fast_take_plans(state)
+
     apology_plans = _apology_plans(state)
 
     collected: list[PostPlan] = []
@@ -1217,6 +1314,9 @@ def plan(state: ChatState, now: datetime, config: OutboxConfig) -> tuple[PostPla
 
     for one_status in status_plans:
         collected.append(one_status)
+
+    for one_fast_take in fast_take_plans:
+        collected.append(one_fast_take)
 
     for one_apology in apology_plans:
         collected.append(one_apology)
@@ -1804,7 +1904,7 @@ def _intend_answer(
 
 
 def _intend_one_message(
-    one_plan: StatusPlan | ApologyPlan,
+    one_plan: StatusPlan | FastTakePlan | ApologyPlan,
     part: PostPart,
     state: ChatState,
     ids: EventIdSource,
@@ -1969,6 +2069,13 @@ def intend(
             status_event = _intend_one_message(one_plan, "status", state, ids, now, causation_id)
 
             intended_events.append(status_event)
+
+            continue
+
+        if isinstance(one_plan, FastTakePlan):
+            fast_event = _intend_one_message(one_plan, "fast", state, ids, now, causation_id)
+
+            intended_events.append(fast_event)
 
             continue
 

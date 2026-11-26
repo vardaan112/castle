@@ -391,6 +391,7 @@ def state_for(case: EvalCase) -> tuple[ChatState, tuple[ChatMessage, ...]]:
         attempts={},
         started_at={},
         results={},
+        fast_takes={},
         open_questions=open_questions,
         pending_posts={},
         confirmed_posts={},

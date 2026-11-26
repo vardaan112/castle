@@ -35,6 +35,7 @@ from chatagent.domain.events import (
     MAX_ANSWER_LENGTH,
     MIN_CHUNK_COUNT,
     FailureReason,
+    FastTakeReady,
     PostIntended,
     PostPart,
     ResultReady,
@@ -55,6 +56,7 @@ from chatagent.domain.policy import (
     APOLOGY_WITH_REASON,
     APOLOGY_WITHOUT_REASON,
     CLARIFY_KEY_PREFIX,
+    FAST_TAKE_PREFIX,
     LINE_BREAK,
     MIN_MAX_POST_CHARS,
     PARAGRAPH_BREAK,
@@ -64,6 +66,7 @@ from chatagent.domain.policy import (
     AnswerPlan,
     ApologyPlan,
     ClarifyPlan,
+    FastTakePlan,
     OutboxConfig,
     StatusPlan,
     clarify_post_key,
@@ -73,6 +76,7 @@ from chatagent.domain.policy import (
 from chatagent.domain.requests import Request, RequestSpec, RequestState
 from tests.builders import (
     make_chat_message,
+    make_fast_take_ready,
     make_outgoing_post,
     make_post_intended,
     make_reaction,
@@ -559,6 +563,7 @@ def scripted_state(
     failed_keys: tuple[str, ...] = (),
     settled_message_ids: tuple[str, ...] = (),
     failure_reasons: tuple[tuple[str, str], ...] = (),
+    fast_takes: tuple[FastTakeReady, ...] = (),
 ) -> ChatState:
     """Return the state these values add up to, with the requests taken as the arrival order.
 
@@ -587,6 +592,11 @@ def scripted_state(
         request_order.append(one_request.request_id)
 
     result_index: dict[str, ResultReady] = {}
+
+    fast_take_index: dict[str, FastTakeReady] = {}
+
+    for one_take in fast_takes:
+        fast_take_index[one_take.request_id] = one_take
 
     for one_result in results:
         result_index[one_result.request_id] = one_result
@@ -623,6 +633,7 @@ def scripted_state(
         requests=request_index,
         request_order=tuple(request_order),
         results=result_index,
+        fast_takes=fast_take_index,
         pending_posts=pending_index,
         confirmed_posts=confirmed_index,
         failed_posts=failed_index,
@@ -644,6 +655,7 @@ def one_request_chat(
     confirmed_keys: tuple[str, ...] = (),
     failed_keys: tuple[str, ...] = (),
     failure_reasons: tuple[tuple[str, str], ...] = (),
+    fast_takes: tuple[FastTakeReady, ...] = (),
 ) -> ChatState:
     """Return the simplest chat there is: one message at seq 0 and the request it created."""
     only_message = message_at(message_id="m-0", seq=0)
@@ -667,9 +679,50 @@ def one_request_chat(
         failed_keys=failed_keys,
         settled_message_ids=("m-0",),
         failure_reasons=failure_reasons,
+        fast_takes=fast_takes,
     )
 
     return built_state
+
+
+def fast_takes_in(plans: tuple[Any, ...]) -> list[FastTakePlan]:
+    """Return every quick take one plan carries.
+
+    Args:
+        plans: What the policy planned.
+
+    Returns:
+        The fast-take plans, in plan order.
+    """
+    collected: list[FastTakePlan] = []
+
+    for one_plan in plans:
+        if isinstance(one_plan, FastTakePlan):
+            collected.append(one_plan)
+
+    return collected
+
+
+def a_fast_take(revision: int = FIRST_REVISION) -> FastTakeReady:
+    """Return a fast take for the one request these tests build.
+
+    Args:
+        revision: The revision it is a take of.
+
+    Returns:
+        The event.
+    """
+    built = make_fast_take_ready(
+        event_id="e-fast",
+        chat_id=CHAT_ID,
+        at=BASE_TIME,
+        causation_id=None,
+        request_id="r-0",
+        revision=revision,
+        text="NVDA is up on the day.",
+    )
+
+    return built
 
 
 def acks_in(plans: tuple[Any, ...]) -> list[AckPlan]:
@@ -2556,3 +2609,86 @@ def test_plan_never_releases_a_clarification_even_with_a_question_open() -> None
         assert not isinstance(one_plan, ClarifyPlan), f"plan released a clarification: {one_plan}"
 
     assert released == ()
+
+
+def test_a_quick_take_is_planned_for_a_running_deep_request() -> None:
+    """The case the whole feature is for: something true to say while a deep run is going."""
+    state = one_request_chat(
+        state=RequestState.RUNNING, cost_class="deep", fast_takes=(a_fast_take(),)
+    )
+
+    plans = plan(state, BASE_TIME, DEFAULT_CONFIG)
+
+    planned = fast_takes_in(plans)
+
+    assert len(planned) == 1
+
+    assert planned[0].text.startswith(FAST_TAKE_PREFIX)
+
+    assert planned[0].reply_to == "m-0"
+
+
+def test_a_quick_take_of_a_superseded_revision_is_not_planned() -> None:
+    """An amendment makes the take an answer to a question nobody is asking."""
+    state = one_request_chat(
+        state=RequestState.RUNNING,
+        revision=2,
+        cost_class="deep",
+        fast_takes=(a_fast_take(revision=1),),
+    )
+
+    plans = plan(state, BASE_TIME, DEFAULT_CONFIG)
+
+    assert fast_takes_in(plans) == []
+
+
+def test_a_quick_take_is_not_planned_once_the_answer_is_decided() -> None:
+    """A quick take after the real answer is noise, and the race is real.
+
+    A deep run can finish while its own take is still in flight, so this is not a hypothetical
+    ordering: it is the one the key has to fence.
+    """
+    answer_key = post_key_for("r-0", FIRST_REVISION, "full")
+
+    state = one_request_chat(
+        state=RequestState.READY,
+        cost_class="deep",
+        fast_takes=(a_fast_take(),),
+        confirmed_keys=(answer_key,),
+    )
+
+    plans = plan(state, BASE_TIME, DEFAULT_CONFIG)
+
+    assert fast_takes_in(plans) == []
+
+
+def test_a_quick_take_is_planned_only_once() -> None:
+    """The key is the fence here as it is for every other part."""
+    fast_key = post_key_for("r-0", FIRST_REVISION, "fast")
+
+    state = one_request_chat(
+        state=RequestState.RUNNING,
+        cost_class="deep",
+        fast_takes=(a_fast_take(),),
+        confirmed_keys=(fast_key,),
+    )
+
+    plans = plan(state, BASE_TIME, DEFAULT_CONFIG)
+
+    assert fast_takes_in(plans) == []
+
+
+@pytest.mark.parametrize("terminal_state", TERMINAL_REQUEST_STATES)
+def test_a_quick_take_is_not_planned_for_a_request_that_is_over(
+    terminal_state: RequestState,
+) -> None:
+    """A quick take of a question somebody withdrew is the worst post there is.
+
+    This was missing in the first version and `test_plan_never_plans_anything_for_a_cancelled
+    _request` caught it, which is what that property exists for.
+    """
+    state = one_request_chat(state=terminal_state, cost_class="deep", fast_takes=(a_fast_take(),))
+
+    plans = plan(state, BASE_TIME, DEFAULT_CONFIG)
+
+    assert fast_takes_in(plans) == []
