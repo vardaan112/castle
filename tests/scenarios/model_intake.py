@@ -45,8 +45,8 @@ from chatagent.ports.model import (
     TextBlock,
     ToolUseBlock,
 )
+from chatagent.sim.invariants import check_invariants
 from chatagent.sim.worker_fake import FakeWorkerRunner, ScriptedFailure
-from tests.scenarios.invariants import check_invariants
 from tests.scenarios.runner import (
     DRAIN_STEP_SECONDS,
     MAX_DRAIN_ROUNDS,

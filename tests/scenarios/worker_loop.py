@@ -43,6 +43,7 @@ from chatagent.ports.model import (
     ToolResultBlock,
     ToolUseBlock,
 )
+from chatagent.sim.invariants import check_invariants
 from chatagent.sim.oracle_intake import OracleIntake
 from chatagent.sim.worker_runner import ModelWorkerRunner
 from chatagent.workers.cache import ToolCache
@@ -50,7 +51,6 @@ from chatagent.workers.tools import TOOL_DEFINITIONS, ToolRunner
 from chatagent.workers.worker import Worker, WorkerConfig
 from tests.builders import make_model_response, make_text_block, make_tool_use_block
 from tests.fakes.market_counting import CountingMarket
-from tests.scenarios.invariants import check_invariants
 from tests.scenarios.runner import (
     DRAIN_STEP_SECONDS,
     MAX_DRAIN_ROUNDS,

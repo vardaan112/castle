@@ -13,8 +13,6 @@ widening of the part brief's wording. ``decide`` is still what rules on the targ
 a follow-up request and cancelled or failed becomes a new question.
 """
 
-from tests.builders import make_intake_decision
-
 from chatagent.actor.inputs import IntakeResolved
 from chatagent.domain.chat_state import ChatState, request_for_platform_message
 from chatagent.domain.decisions import IntakeDecision
@@ -369,7 +367,7 @@ class OracleIntake:
         message_count = len(burst)
 
         if message_count == 0:
-            nothing_to_read = make_intake_decision(
+            nothing_to_read = IntakeDecision(
                 kind=CHATTER_KIND,
                 target_request_id=None,
                 standalone_question=NO_QUESTION,
@@ -392,7 +390,7 @@ class OracleIntake:
         target_id = _reply_target(state, last_message)
 
         if target_id is not None:
-            amendment = make_intake_decision(
+            amendment = IntakeDecision(
                 kind=AMEND_KIND,
                 target_request_id=target_id,
                 standalone_question=text,
@@ -404,7 +402,7 @@ class OracleIntake:
 
             return amendment
 
-        depends_on: frozenset[str] = frozenset()
+        depends_on: frozenset[RequestId] = frozenset()
 
         follows_on = _follows_an_earlier_question(text)
 
@@ -416,7 +414,7 @@ class OracleIntake:
             if earlier_id is not None:
                 depends_on = frozenset([earlier_id])
 
-        question = make_intake_decision(
+        question = IntakeDecision(
             kind=NEW_KIND,
             target_request_id=None,
             standalone_question=text,

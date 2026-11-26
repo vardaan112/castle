@@ -32,9 +32,9 @@ from chatagent.domain.ids import ChatId, MessageId, PostKey, make_chat_id, make_
 from chatagent.domain.policy import OutboxConfig
 from chatagent.intake.debounce import ClockDebouncer
 from chatagent.intake.rules import IntakeConfig
+from chatagent.sim.invariants import check_invariants
 from chatagent.sim.oracle_intake import OracleIntake
 from chatagent.sim.worker_fake import FakeWorkerRunner, ScriptedFailure
-from tests.scenarios.invariants import check_invariants
 from tests.scenarios.runner import (
     DRAIN_STEP_SECONDS,
     MAX_DRAIN_ROUNDS,

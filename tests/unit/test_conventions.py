@@ -3033,3 +3033,43 @@ def test_every_identifier_a_live_ledger_row_names_exists_in_the_tree() -> None:
     )
 
     assert unused_exemptions == [], unused_message
+
+
+def test_nothing_under_src_imports_the_test_tree() -> None:
+    """``src/`` must not depend on ``tests/``, or the installed package is broken.
+
+    This is not a style rule. ``lint-imports`` cannot catch it: every contract in
+    ``pyproject.toml`` is rooted at ``chatagent``, and ``tests`` is not a subpackage of it, so an
+    import reaching out of the distribution is invisible to all eight. It is also invisible to the
+    suite, because pytest puts the repository root on ``sys.path``, so the import resolves in
+    development and fails only once somebody installs the package.
+
+    It really happened: ``sim/oracle_intake.py`` carried ``from tests.builders import
+    make_intake_decision`` after being moved out of ``tests/fakes/``, and
+    ``chatagent.sim.oracle_intake`` could not be imported with only ``src`` on the path. The
+    builder was also loosening a branded type, so the move had hidden a type error too.
+    """
+    source_root = find_source_tree_root()
+
+    offenders: list[str] = []
+
+    for one_path in sorted(source_root.rglob("*.py")):
+        tree = ast.parse(one_path.read_text(encoding="utf-8"))
+
+        for one_node in ast.walk(tree):
+            if isinstance(one_node, ast.ImportFrom):
+                module_name = one_node.module
+
+                if module_name is not None and module_name.split(".")[0] == "tests":
+                    relative = one_path.relative_to(source_root)
+
+                    offenders.append(f"{relative}:{one_node.lineno} imports {module_name}")
+
+            if isinstance(one_node, ast.Import):
+                for one_alias in one_node.names:
+                    if one_alias.name.split(".")[0] == "tests":
+                        relative = one_path.relative_to(source_root)
+
+                        offenders.append(f"{relative}:{one_node.lineno} imports {one_alias.name}")
+
+    assert offenders == [], "src must not import tests: " + "; ".join(offenders)
