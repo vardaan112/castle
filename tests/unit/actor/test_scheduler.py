@@ -9,6 +9,8 @@ is that difference, pinned.
 from datetime import UTC, datetime
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from chatagent.actor.chat_actor import SlotManager
 from chatagent.actor.inputs import ActorInput, SlotGranted
@@ -22,6 +24,7 @@ from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.domain.ids import (
     ChatId,
     RequestId,
+    WorkerId,
     make_chat_id,
     make_request_id,
     make_worker_id,
@@ -781,3 +784,263 @@ async def test_detaching_a_chat_keeps_a_later_chats_queued_request() -> None:
     assert scheduler.waiting_count_for(CHAT_B) == 1, "chat B's queued request was dropped with A's"
 
     assert scheduler.waiting_count_for(CHAT_A) == 0
+
+
+async def test_freeing_several_slots_at_once_grants_several_waiting_requests() -> None:
+    """The pump keeps granting until a cap stops it, which only a multi-slot free can show.
+
+    One release frees one slot and one grant fills it, so a pump that granted exactly once would
+    pass every test that releases one worker at a time - including the generated property runs,
+    where it was measured passing. Detaching a chat gives back everything that chat held at once,
+    and that is the case that tells a loop from a single shot.
+    """
+    scheduler, _clock = build(per_chat=2, globally=2)
+
+    busy = RecordingSink()
+
+    waiting = RecordingSink()
+
+    scheduler.attach(CHAT_A, busy)
+
+    scheduler.attach(CHAT_B, waiting)
+
+    scheduler.request(CHAT_A, request_named("a-one"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("a-two"), QUICK, 0.0)
+
+    assert scheduler.held_count(CHAT_A) == 2, "the global cap was not filled by one chat"
+
+    scheduler.request(CHAT_B, request_named("b-one"), QUICK, 0.0)
+
+    scheduler.request(CHAT_B, request_named("b-two"), QUICK, 0.0)
+
+    assert scheduler.waiting_count_for(CHAT_B) == 2
+
+    scheduler.detach(CHAT_A)
+
+    assert len(waiting.grants()) == 2, "freeing two slots at once granted only one waiting request"
+
+    assert scheduler.waiting_count_for(CHAT_B) == 0
+
+
+PROPERTY_PER_CHAT_CAP = 2
+
+PROPERTY_GLOBAL_CAP = 3
+
+PROPERTY_CHATS = [CHAT_A, CHAT_B, CHAT_C]
+
+PROPERTY_REQUEST_NAMES = ["r0", "r1", "r2", "r3"]
+"""A deliberately small pool, so a repeat for one pair really is drawn.
+
+Part 4.4's harness minted a fresh id for every ask, which left its "a request was granted two
+slots" assertion unable to fail: a duplicate was never generated. Four names across three chats
+means repeats are common, so the assertion below has something to catch.
+"""
+
+SCHEDULER_OPERATIONS = st.lists(
+    st.tuples(
+        st.sampled_from(["request", "release"]),
+        st.sampled_from(PROPERTY_CHATS),
+        st.sampled_from(PROPERTY_REQUEST_NAMES),
+        st.sampled_from([QUICK, MEDIUM, DEEP]),
+    ),
+    min_size=1,
+    max_size=24,
+)
+
+
+class SchedulerWalk:
+    """Plays a generated run of slot traffic and records what the scheduler did at each step."""
+
+    def __init__(self) -> None:
+        """Attach three chats under caps small enough that both bind often."""
+        self.scheduler, self.clock = build(
+            per_chat=PROPERTY_PER_CHAT_CAP, globally=PROPERTY_GLOBAL_CAP
+        )
+
+        self.sinks: dict[ChatId, RecordingSink] = {}
+
+        self.released: set[WorkerId] = set()
+
+        self.snapshots: list[tuple[int, list[int], list[int]]] = []
+
+        self.most_outstanding: dict[tuple[ChatId, RequestId], int] = {}
+
+        for one_chat in PROPERTY_CHATS:
+            one_sink = RecordingSink()
+
+            self.sinks[one_chat] = one_sink
+
+            self.scheduler.attach(one_chat, one_sink)
+
+    def play(self, operations: list[tuple[str, ChatId, str, CostClass]]) -> None:
+        """Run one generated sequence, snapshotting the caps after every step.
+
+        Args:
+            operations: The drawn run.
+        """
+        for one_operation in operations:
+            kind = one_operation[0]
+
+            chat_id = one_operation[1]
+
+            request_name = one_operation[2]
+
+            cost_class = one_operation[3]
+
+            if kind == "request":
+                self.scheduler.request(chat_id, request_named(request_name), cost_class, 0.0)
+
+            if kind == "release":
+                self._release_one_of(chat_id)
+
+            self._record_outstanding()
+
+            self.snapshots.append(self._snapshot())
+
+    def _release_one_of(self, chat_id: ChatId) -> None:
+        """Release the oldest slot this chat still holds, if it holds one.
+
+        Args:
+            chat_id: The chat to release for.
+        """
+        for one_grant in self.sinks[chat_id].grants():
+            if one_grant.worker_id in self.released:
+                continue
+
+            self.released.add(one_grant.worker_id)
+
+            self.scheduler.release(chat_id, one_grant.worker_id)
+
+            return
+
+    def _record_outstanding(self) -> None:
+        """Keep the high-water mark of simultaneously outstanding grants per request."""
+        counted: dict[tuple[ChatId, RequestId], int] = {}
+
+        for one_chat in PROPERTY_CHATS:
+            for one_grant in self.sinks[one_chat].grants():
+                if one_grant.worker_id in self.released:
+                    continue
+
+                pair = (one_chat, one_grant.request_id)
+
+                counted[pair] = counted.get(pair, 0) + 1
+
+        for one_pair in counted:
+            seen_before = self.most_outstanding.get(one_pair, 0)
+
+            if counted[one_pair] > seen_before:
+                self.most_outstanding[one_pair] = counted[one_pair]
+
+    def _snapshot(self) -> tuple[int, list[int], list[int]]:
+        """Return the global held count, the per-chat counts and the per-chat queue lengths.
+
+        The queue lengths are taken here rather than read at assertion time, because a property
+        that compares a historical cap against the final queue is comparing two different moments.
+
+        Returns:
+            The totals the caps are checked against, and what was still waiting.
+        """
+        per_chat: list[int] = []
+
+        waiting: list[int] = []
+
+        total = 0
+
+        for one_chat in PROPERTY_CHATS:
+            counted = self.scheduler.held_count(one_chat)
+
+            per_chat.append(counted)
+
+            waiting.append(self.scheduler.waiting_count_for(one_chat))
+
+            total = total + counted
+
+        return (total, per_chat, waiting)
+
+    def grant_order(self) -> list[tuple[ChatId, RequestId]]:
+        """Return every grant in the order it was handed out.
+
+        Returns:
+            One (chat, request) pair per grant, across every chat.
+        """
+        collected: list[tuple[ChatId, RequestId]] = []
+
+        for one_chat in PROPERTY_CHATS:
+            for one_request_id in self.sinks[one_chat].granted_request_ids():
+                collected.append((one_chat, one_request_id))
+
+        return collected
+
+
+@given(SCHEDULER_OPERATIONS)
+def test_neither_cap_is_exceeded_at_any_step_of_a_generated_run(
+    operations: list[tuple[str, ChatId, str, CostClass]],
+) -> None:
+    """Spec section 8's two caps, after every single step rather than at the end."""
+    walk = SchedulerWalk()
+
+    walk.play(operations)
+
+    for one_total, one_per_chat, _one_waiting in walk.snapshots:
+        assert one_total <= PROPERTY_GLOBAL_CAP, "the global cap was exceeded"
+
+        for one_count in one_per_chat:
+            assert one_count <= PROPERTY_PER_CHAT_CAP, "a per-chat cap was exceeded"
+
+
+@given(SCHEDULER_OPERATIONS)
+def test_no_capacity_is_wasted_while_a_request_waits(
+    operations: list[tuple[str, ChatId, str, CostClass]],
+) -> None:
+    """A queued request and a free slot it could use must never coexist.
+
+    This is the invariant that would catch a pump that stopped early, a rank comparison that never
+    chose anything, or a release that forgot to look again. A weaker property — "one request never
+    holds two slots" — is **false on purpose**: a granted request is no longer pending, so asking
+    again legitimately takes a second slot, which is the room part 7.2's hedge needs. Asserting it
+    would read as correctness and would forbid a feature the spec asks for.
+    """
+    walk = SchedulerWalk()
+
+    walk.play(operations)
+
+    for one_total, one_per_chat, one_waiting in walk.snapshots:
+        global_has_room = one_total < PROPERTY_GLOBAL_CAP
+
+        if not global_has_room:
+            continue
+
+        index = 0
+
+        while index < len(PROPERTY_CHATS):
+            chat_has_room = one_per_chat[index] < PROPERTY_PER_CHAT_CAP
+
+            if chat_has_room:
+                assert one_waiting[index] == 0, (
+                    f"{PROPERTY_CHATS[index]} had a request queued with a slot free for it"
+                )
+
+            index = index + 1
+
+
+@given(SCHEDULER_OPERATIONS)
+def test_the_grant_order_is_the_same_every_time_a_run_is_replayed(
+    operations: list[tuple[str, ChatId, str, CostClass]],
+) -> None:
+    """A simulation can only reproduce a seed if the scheduler is a function of its inputs.
+
+    Aging is **not** exercised here: moving the clock needs an await and every property in this
+    suite is synchronous. What this pins is that nothing else — dict order, id generation, the
+    rotation counter — leaks nondeterminism in. Aging has the rank table and two scenarios instead.
+    """
+    first = SchedulerWalk()
+
+    first.play(operations)
+
+    second = SchedulerWalk()
+
+    second.play(operations)
+
+    assert first.grant_order() == second.grant_order()
