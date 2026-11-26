@@ -463,6 +463,30 @@ class FakeClock:
         """Run everything already due and let the event loop settle, without moving time."""
         await self.advance(ZERO_SECONDS)
 
+    def next_due_at(self) -> datetime | None:
+        """Return when the earliest pending timer is due, or None when none is pending.
+
+        A driver that advances in fixed steps pays a round per step of virtual time, so a worker
+        sleeping three minutes costs a hundred and eighty of them. Advancing straight to the next
+        timer costs one, and skips nothing: the timer that fires is the one that was next either
+        way. It is read-only and moves no time.
+
+        Returns:
+            The earliest due instant, or None.
+        """
+        earliest: datetime | None = None
+
+        for one_timer in self._timers.values():
+            if earliest is None:
+                earliest = one_timer.due_time
+
+                continue
+
+            if one_timer.due_time < earliest:
+                earliest = one_timer.due_time
+
+        return earliest
+
     def _next_due_timer(self, target_time: datetime) -> _FakeTimer | None:
         """Return the next timer to fire inside a window, or None when none is due.
 

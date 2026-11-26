@@ -1353,3 +1353,69 @@ async def test_run_until_idle_fires_what_is_already_due(clock: FakeClock) -> Non
     assert clock.now() == START
 
     assert pending_count_of(clock) == 0
+
+
+@pytest.mark.anyio
+async def test_next_due_at_is_none_when_nothing_is_pending() -> None:
+    """A clock with no timers has nothing to jump to, and must say so rather than guess."""
+    clock = FakeClock(START)
+
+    assert clock.next_due_at() is None
+
+
+@pytest.mark.anyio
+async def test_next_due_at_names_the_only_pending_timer() -> None:
+    """One timer is the earliest timer."""
+    clock = FakeClock(START)
+
+    due = START + timedelta(seconds=30)
+
+    clock.call_at(due, lambda: None)
+
+    assert clock.next_due_at() == due
+
+
+@pytest.mark.anyio
+async def test_next_due_at_finds_the_earliest_whichever_order_they_were_set() -> None:
+    """The earliest timer has to win even when it was registered last.
+
+    This is the whole point of the method: a driver jumps to it to avoid stepping through virtual
+    seconds, and jumping past a timer would fire things out of order.
+    """
+    later = START + timedelta(seconds=90)
+
+    sooner = START + timedelta(seconds=5)
+
+    registered_late = FakeClock(START)
+
+    registered_late.call_at(later, lambda: None)
+
+    registered_late.call_at(sooner, lambda: None)
+
+    assert registered_late.next_due_at() == sooner
+
+    registered_early = FakeClock(START)
+
+    registered_early.call_at(sooner, lambda: None)
+
+    registered_early.call_at(later, lambda: None)
+
+    assert registered_early.next_due_at() == sooner
+
+
+@pytest.mark.anyio
+async def test_next_due_at_forgets_a_cancelled_timer() -> None:
+    """A cancelled timer must not hold a driver at an instant nothing will happen at."""
+    clock = FakeClock(START)
+
+    sooner = START + timedelta(seconds=5)
+
+    later = START + timedelta(seconds=50)
+
+    handle = clock.call_at(sooner, lambda: None)
+
+    clock.call_at(later, lambda: None)
+
+    handle.cancel()
+
+    assert clock.next_due_at() == later
