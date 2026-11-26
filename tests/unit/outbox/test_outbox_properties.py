@@ -116,7 +116,43 @@ from tests.outbox_spines import (
 )
 
 ANSWER_PARTS = ["full", "fast"]
-"""The parts that carry a request's answer, which is what properties 2, 4, 6 and 7 are about."""
+"""The parts that say something about a request's own answer: the answer, and the take before it.
+
+Properties 2 and 6 use this. A take carries a revision, so the fence applies to it exactly as it
+applies to an answer, and a take must still come after the ack.
+"""
+
+ORDERED_ANSWER_PARTS = ["full"]
+"""The parts whose **order** against other requests is a rule. Only the answer itself.
+
+Properties 4 and 7 use this, and the distinction is what `make deep` found at 2,000 examples after
+200 had passed for weeks. A quick take is not an answer: it states no figure, it reads no market,
+and the full answer supersedes it. Two rules follow.
+
+Property 4 says an answer waits for its dependencies. A take must not: it exists to go out while
+the real work is still running, so holding it behind a dependency chain would make it arrive with
+the answer it was meant to precede, which the worker's own fast-take docstring calls worthless.
+The deep run posted `r-18:1:fast` while `r-18`'s dependency `r-2` was still QUEUED.
+
+Property 7 says each requester's answers keep their `seq` order. A take and its answer are two
+posts for *one* request, so including takes compared a request against itself: the deep run failed
+on "alice was answered about request r-3 at seq 0 after request r-3 at seq 0", which is `0 > 0`.
+"""
+
+
+def intention_is_an_ordered_answer(intention: PostIntended) -> bool:
+    """Report whether one intended post is subject to the ordering rules.
+
+    Args:
+        intention: The post to judge.
+
+    Returns:
+        True for a request's answer, false for the take that precedes it.
+    """
+    part_is_ordered = intention.part in ORDERED_ANSWER_PARTS
+
+    return part_is_ordered
+
 
 ACK_PART = "ack"
 
@@ -1097,7 +1133,7 @@ async def test_property_4_an_answer_waits_for_every_dependency_to_finish(
 
     for one_step in run.steps:
         for one_intention in one_step.intentions:
-            if not intention_is_an_answer(one_intention):
+            if not intention_is_an_ordered_answer(one_intention):
                 continue
 
             request_id = one_intention.request_id
@@ -1348,7 +1384,7 @@ def check_each_requesters_answers_keep_their_order(run: HarnessRun) -> None:
         last_request: dict[str, str] = {}
 
         for _position, one_intention in posts_in_transcript(run, one_step):
-            if not intention_is_an_answer(one_intention):
+            if not intention_is_an_ordered_answer(one_intention):
                 continue
 
             if one_intention.chunk_index != FIRST_CHUNK_INDEX:
