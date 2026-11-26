@@ -7,10 +7,10 @@ after the fact.
 
 ``EventBase`` holds those four fields and is deliberately not a member of the union: it has no
 ``type`` field, so it cannot be parsed as an ``Event`` and cannot be appended. Only the
-twenty-two concrete subclasses below are, each declaring ``type`` as a one-value ``Literal``
+twenty-three concrete subclasses below are, each declaring ``type`` as a one-value ``Literal``
 equal to its own class
 name. That literal is the discriminator, so ``parse_event`` reads the ``type`` key first and
-validates against exactly one class instead of trying all twenty-two and reporting the union's
+validates against exactly one class instead of trying all twenty-three and reporting the union's
 errors together.
 
 The validators here check one event against itself, never against history. That a result arrives
@@ -46,6 +46,7 @@ __all__ = [
     "FIRST_CHUNK_INDEX",
     "MAX_ANSWER_LENGTH",
     "MAX_CLARIFICATION_QUESTION_LENGTH",
+    "MAX_FAST_TAKE_LENGTH",
     "MAX_TOOL_NAME_LENGTH",
     "MIN_ANSWER_LENGTH",
     "MIN_ATTEMPT",
@@ -64,6 +65,7 @@ __all__ = [
     "Event",
     "EventBase",
     "FailureReason",
+    "FastTakeReady",
     "IntakeDecided",
     "IntakeSource",
     "MessageReceived",
@@ -99,6 +101,14 @@ MAX_TOOL_NAME_LENGTH = 64
 MIN_ANSWER_LENGTH = 1
 
 MAX_ANSWER_LENGTH = 20000
+
+MAX_FAST_TAKE_LENGTH = 1000
+"""How long a quick take may be, which is far shorter than an answer on purpose.
+
+The whole point is that it is cheap and arrives early. One that ran to the length of a real answer
+would cost what the answer costs and say it worse, so the limit is part of the design rather than a
+safety margin: the model is asked for 120 tokens and this is the ceiling that keeps it honest.
+"""
 
 MIN_CLARIFICATION_QUESTION_LENGTH = 1
 
@@ -591,6 +601,31 @@ class ResultReady(EventBase):
     model_call_id: ModelCallIdField | None
 
 
+class FastTakeReady(EventBase):
+    """A cheap first pass came back for a deep request, so something can be said before the answer.
+
+    A deep question takes minutes and a member who asked one is left wondering whether anything is
+    happening. This is one short model call, made alongside the real work rather than instead of
+    it, so there is something true to post in the meantime.
+
+    It carries ``revision`` because the request can be amended while the fast take is in flight,
+    and a quick take of a question nobody is asking any more is worse than silence. It is the
+    policy's job to check that, not this event's.
+
+    It changes no request state. The fast take is not an attempt and does not hold a slot: a
+    request with one is still RUNNING its real worker, and a request whose fast take arrives after
+    the full answer is a request that simply has nothing more to say.
+    """
+
+    type: Literal["FastTakeReady"] = "FastTakeReady"
+
+    request_id: RequestIdField
+
+    revision: RevisionField
+
+    text: str = Field(min_length=MIN_ANSWER_LENGTH, max_length=MAX_FAST_TAKE_LENGTH)
+
+
 class ResultDiscarded(EventBase):
     """The outbox threw a result away rather than post it, and says why and whose it was.
 
@@ -900,6 +935,7 @@ Event = Annotated[
     | WorkerFailed
     | ToolCalled
     | ResultReady
+    | FastTakeReady
     | ResultDiscarded
     | PostIntended
     | PostConfirmed

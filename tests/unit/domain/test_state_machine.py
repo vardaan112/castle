@@ -14,7 +14,7 @@ There are two matrices rather than one because a cell's answer is no longer a fu
 ``(state, event type)`` alone. Three of the event types are reports from a worker, and whether the
 request is *tracking* that worker decides the answer: an untracked report changes nothing in all
 seven states, while the same event from a tracked worker is a move in RUNNING and refused
-everywhere else. ``IDLE_MATRIX`` is the whole seven-by-twenty-two grid for a request tracking
+everywhere else. ``IDLE_MATRIX`` is the whole seven-by-twenty-three grid for a request tracking
 nothing, which is the shape every created request and every finished request has.
 ``BUSY_MATRIX`` is the four live states for a request tracking the one worker the canonical
 events come from.
@@ -50,6 +50,7 @@ from chatagent.domain.events import (
     ClarificationAsked,
     ClarificationExpired,
     Event,
+    FastTakeReady,
     IntakeDecided,
     MessageReceived,
     PostConfirmed,
@@ -87,6 +88,7 @@ from tests.builders import (
     make_clarification_answered,
     make_clarification_asked,
     make_clarification_expired,
+    make_fast_take_ready,
     make_intake_decided,
     make_intake_decision,
     make_message_received,
@@ -143,6 +145,9 @@ TERMINAL_STATES: list[RequestState] = [
     RequestState.FAILED,
 ]
 
+EXPECTED_EVENT_TYPE_COUNT = 23
+"""How many concrete event classes the union holds, which part 7.2 took from 22 to 23."""
+
 EXPECTED_EVENT_TYPE_NAMES: list[str] = [
     "MessageReceived",
     "BurstCollected",
@@ -158,6 +163,7 @@ EXPECTED_EVENT_TYPE_NAMES: list[str] = [
     "WorkerFailed",
     "ToolCalled",
     "ResultReady",
+    "FastTakeReady",
     "ResultDiscarded",
     "PostIntended",
     "PostConfirmed",
@@ -180,7 +186,7 @@ EXPECTED_CHAT_EVENT_NAMES: list[str] = [
     "ClarificationExpired",
 ]
 
-EXPECTED_TELEMETRY_EVENT_NAMES: list[str] = ["ToolCalled", "ResultDiscarded"]
+EXPECTED_TELEMETRY_EVENT_NAMES: list[str] = ["ToolCalled", "ResultDiscarded", "FastTakeReady"]
 
 EXPECTED_WORKER_REPORT_EVENT_NAMES: list[str] = ["ResultReady", "WorkerFailed", "WorkerSteered"]
 
@@ -317,6 +323,7 @@ IDLE_MATRIX_BY_EVENT_TYPE: dict[str, dict[RequestState, Expected]] = {
     "ClarificationAnswered": expectation_for_every_state(VALUE_ERROR),
     "ClarificationExpired": expectation_for_every_state(VALUE_ERROR),
     "ToolCalled": expectation_for_every_state(UNCHANGED),
+    "FastTakeReady": expectation_for_every_state(UNCHANGED),
     "ResultDiscarded": expectation_for_every_state(UNCHANGED),
     "RequestCreated": expectation_for_every_state(ILLEGAL),
     "WorkerSteered": expectation_for_every_state(UNCHANGED),
@@ -398,6 +405,7 @@ BUSY_MATRIX_BY_EVENT_TYPE: dict[str, dict[RequestState, Expected]] = {
     "ClarificationAnswered": expectation_for_live_states(VALUE_ERROR),
     "ClarificationExpired": expectation_for_live_states(VALUE_ERROR),
     "ToolCalled": expectation_for_live_states(UNCHANGED),
+    "FastTakeReady": expectation_for_live_states(UNCHANGED),
     "ResultDiscarded": expectation_for_live_states(UNCHANGED),
     "RequestCreated": expectation_for_live_states(ILLEGAL),
     "WorkerStarted": expectation_for_live_states(ILLEGAL),
@@ -986,6 +994,20 @@ def build_worker_failed(request: Request) -> WorkerFailed:
     return event
 
 
+def build_fast_take_ready(request: Request) -> FastTakeReady:
+    """Return a FastTakeReady for the request, at the revision it currently stands at."""
+    arguments = build_base_arguments(request)
+
+    event = make_fast_take_ready(
+        **arguments,
+        request_id=request.request_id,
+        revision=request.revision,
+        text="Quick take: NVDA is up on the day.",
+    )
+
+    return event
+
+
 def build_tool_called(request: Request) -> ToolCalled:
     """Return a ToolCalled for the request."""
     arguments = build_base_arguments(request)
@@ -1203,6 +1225,7 @@ CANONICAL_BUILDERS: dict[str, CanonicalBuilder] = {
     "WorkerSteered": build_worker_steered,
     "WorkerFailed": build_worker_failed,
     "ToolCalled": build_tool_called,
+    "FastTakeReady": build_fast_take_ready,
     "ResultReady": build_result_ready,
     "ResultDiscarded": build_result_discarded,
     "PostIntended": build_post_intended,
@@ -1329,7 +1352,7 @@ def test_terminal_and_non_terminal_state_lists_partition_every_state() -> None:
 
 
 def test_event_type_list_in_this_file_matches_the_event_union() -> None:
-    """The twenty-two event names this file reasons about are the union's own membership."""
+    """The event names this file reasons about are the union's own membership."""
     published_names = list(EVENT_TYPE_NAMES)
 
     sorted_published = sorted(published_names)
@@ -1338,7 +1361,7 @@ def test_event_type_list_in_this_file_matches_the_event_union() -> None:
 
     assert sorted_published == sorted_expected
 
-    assert len(EXPECTED_EVENT_TYPE_NAMES) == 22
+    assert len(EXPECTED_EVENT_TYPE_NAMES) == EXPECTED_EVENT_TYPE_COUNT
 
 
 def test_non_full_post_parts_are_every_part_the_union_allows_except_full() -> None:
@@ -1371,8 +1394,13 @@ def test_chat_events_are_exactly_the_nine_chat_level_types() -> None:
     assert isinstance(CHAT_EVENTS, frozenset)
 
 
-def test_telemetry_events_are_exactly_tool_called_and_result_discarded() -> None:
-    """TELEMETRY_EVENTS holds only the two types that never change a request."""
+def test_telemetry_events_are_the_three_that_change_no_request_state() -> None:
+    """TELEMETRY_EVENTS holds only the types that name a request and never change it.
+
+    It was two until part 7.2 added `FastTakeReady`, which names a request and changes nothing
+    about it: a fast take is not an attempt, holds no slot, and leaves the request RUNNING its real
+    worker. What it changes is what the chat can be told meanwhile.
+    """
     expected_telemetry_events = frozenset(EXPECTED_TELEMETRY_EVENT_NAMES)
 
     assert expected_telemetry_events == TELEMETRY_EVENTS
@@ -1381,7 +1409,7 @@ def test_telemetry_events_are_exactly_tool_called_and_result_discarded() -> None
 
 
 def test_request_events_are_every_type_that_is_not_chat_level() -> None:
-    """REQUEST_EVENTS and CHAT_EVENTS partition the twenty-two types between them."""
+    """REQUEST_EVENTS and CHAT_EVENTS partition every event type between them."""
     all_type_names = frozenset(EXPECTED_EVENT_TYPE_NAMES)
 
     overlapping_names = REQUEST_EVENTS & CHAT_EVENTS
@@ -1412,7 +1440,9 @@ def test_both_matrices_cover_every_pair_they_claim_to() -> None:
 
     assert sorted(idle_keys - idle_cases) == []
 
-    assert len(IDLE_MATRIX) == 154
+    expected_pairs = len(ALL_STATES) * EXPECTED_EVENT_TYPE_COUNT
+
+    assert len(IDLE_MATRIX) == expected_pairs
 
     busy_keys = set(BUSY_MATRIX.keys())
 
@@ -1422,7 +1452,9 @@ def test_both_matrices_cover_every_pair_they_claim_to() -> None:
 
     assert sorted(busy_keys - busy_cases) == []
 
-    assert len(BUSY_MATRIX) == 88
+    expected_busy_pairs = len(NON_TERMINAL_STATES) * EXPECTED_EVENT_TYPE_COUNT
+
+    assert len(BUSY_MATRIX) == expected_busy_pairs
 
 
 def test_transitions_covers_exactly_the_legal_pairs() -> None:
@@ -1532,7 +1564,7 @@ def assert_cell_is_decided(
 def test_every_pair_is_decided_for_a_request_with_no_worker(
     state: RequestState, event_type: str
 ) -> None:
-    """Each of the 154 pairs produces the exact request the idle table says, or an error."""
+    """Each pair in the idle table produces the exact request it says, or an error."""
     expectation = IDLE_MATRIX[(state, event_type)]
 
     request = build_request_in(state)
@@ -2042,6 +2074,7 @@ MISROUTED_EVENT_TYPES: list[str] = [
     "WorkerFailed",
     "ToolCalled",
     "ResultReady",
+    "FastTakeReady",
     "ResultDiscarded",
     "PostIntended",
 ]
@@ -2685,6 +2718,7 @@ def test_illegal_transition_is_constructible_from_its_three_fields() -> None:
 
 BASE_TOKENS: list[str] = [
     "tool_called",
+    "fast_take_ready",
     "result_discarded",
     "post_partial",
     "untracked_result_ready",

@@ -43,6 +43,7 @@ from chatagent.domain.events import (
     ClarificationAsked,
     ClarificationExpired,
     Event,
+    FastTakeReady,
     IntakeDecided,
     MessageReceived,
     PostConfirmed,
@@ -83,6 +84,7 @@ from tests.builders import (
     make_clarification_answered,
     make_clarification_asked,
     make_clarification_expired,
+    make_fast_take_ready,
     make_intake_decided,
     make_intake_decision,
     make_message_received,
@@ -184,6 +186,7 @@ EXPECTED_CHAT_STEP_TOKENS: list[str] = [
 
 EXPECTED_REQUEST_STEP_TOKENS: list[str] = [
     "tool_called",
+    "fast_take_ready",
     "result_discarded",
     "post_partial",
     "untracked_result_ready",
@@ -682,6 +685,24 @@ def build_tool_called(index: int, request_id: str = FIRST_REQUEST_ID) -> ToolCal
         args_hash="abc123",
         cache_hit=False,
         as_of_bucket=0,
+    )
+
+    return event
+
+
+def build_fast_take_ready(
+    index: int,
+    request_id: str = FIRST_REQUEST_ID,
+    revision: int = 1,
+) -> FastTakeReady:
+    """Return the event that carries a cheap first pass back for a deep request."""
+    arguments = build_base(index)
+
+    event = make_fast_take_ready(
+        **arguments,
+        request_id=request_id,
+        revision=revision,
+        text="Quick take: NVDA is up on the day.",
     )
 
     return event
@@ -1938,6 +1959,11 @@ def build_version_only_event(type_name: str, index: int) -> Event:
         discarded = build_result_discarded(index)
 
         return discarded
+
+    if type_name == "FastTakeReady":
+        fast_take = build_fast_take_ready(index)
+
+        return fast_take
 
     unknown_message = f"this file has no version-only builder for {type_name}"
 

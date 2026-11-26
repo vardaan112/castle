@@ -43,6 +43,8 @@ from chatagent.domain.decisions import (
 )
 from chatagent.domain.events import (
     FIRST_CHUNK_INDEX,
+    MAX_FAST_TAKE_LENGTH,
+    MIN_ANSWER_LENGTH,
     MIN_CHUNK_COUNT,
     AmendMode,
     AmendRejected,
@@ -54,6 +56,7 @@ from chatagent.domain.events import (
     DiscardReason,
     Event,
     FailureReason,
+    FastTakeReady,
     IntakeDecided,
     IntakeSource,
     MessageReceived,
@@ -137,6 +140,7 @@ from tests.builders import (
     make_clarification_answered,
     make_clarification_asked,
     make_clarification_expired,
+    make_fast_take_ready,
     make_inbound_message,
     make_intake_decided,
     make_intake_decision,
@@ -1036,6 +1040,30 @@ def draw_tool_called(draw: st.DrawFn) -> ToolCalled:
 
 
 @st.composite
+def draw_fast_take_ready(draw: st.DrawFn) -> FastTakeReady:
+    """Draw a FastTakeReady carrying the revision it is a take of and its short text."""
+    base_values = draw(EVENT_BASE_VALUES)
+
+    request_id = draw(REQUEST_IDS)
+
+    revision = draw(REVISIONS)
+
+    text = draw(st.text(min_size=MIN_ANSWER_LENGTH, max_size=MAX_FAST_TAKE_LENGTH))
+
+    event = make_fast_take_ready(
+        event_id=base_values.event_id,
+        chat_id=base_values.chat_id,
+        at=base_values.at,
+        causation_id=base_values.causation_id,
+        request_id=request_id,
+        revision=revision,
+        text=text,
+    )
+
+    return event
+
+
+@st.composite
 def draw_result_ready(draw: st.DrawFn) -> ResultReady:
     """Draw a ResultReady carrying the answer and, when there was one, the model call."""
     base_values = draw(EVENT_BASE_VALUES)
@@ -1337,6 +1365,12 @@ TOOL_CALLED_EVENTS: SearchStrategy[ToolCalled] = draw_tool_called()
 
 RESULT_READY_EVENTS: SearchStrategy[ResultReady] = draw_result_ready()
 
+FAST_TAKE_TEXTS: SearchStrategy[str] = st.text(
+    min_size=MIN_ANSWER_LENGTH, max_size=MAX_FAST_TAKE_LENGTH
+)
+
+FAST_TAKE_READY_EVENTS: SearchStrategy[FastTakeReady] = draw_fast_take_ready()
+
 RESULT_DISCARDED_EVENTS: SearchStrategy[ResultDiscarded] = draw_result_discarded()
 
 POST_INTENDED_EVENTS: SearchStrategy[PostIntended] = draw_post_intended()
@@ -1368,6 +1402,7 @@ ALL_EVENT_STRATEGIES: list[SearchStrategy[Event]] = [
     WORKER_FAILED_EVENTS,
     TOOL_CALLED_EVENTS,
     RESULT_READY_EVENTS,
+    FAST_TAKE_READY_EVENTS,
     RESULT_DISCARDED_EVENTS,
     POST_INTENDED_EVENTS,
     POST_CONFIRMED_EVENTS,

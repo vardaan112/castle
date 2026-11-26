@@ -93,6 +93,7 @@ from tests.builders import (
     make_clarification_answered,
     make_clarification_asked,
     make_clarification_expired,
+    make_fast_take_ready,
     make_intake_decided,
     make_intake_decision,
     make_message_received,
@@ -146,11 +147,18 @@ MAX_SIMPLE_ID_LENGTH = 8
 
 TOOL_NAME_VALUES = ["price", "fundamentals", "news", "portfolio"]
 
+FAST_TAKE_TEXT_VALUES = [
+    "Quick take: NVDA is up on the day.",
+    "Quick take: looking at the last quarter now.",
+]
+
 PARTIAL_POST_PART_VALUES = ["ack", "cancel_ack", "status", "fast", "clarify", "apology"]
 
 TERMINAL_WALK_STATES = [RequestState.POSTED, RequestState.CANCELLED, RequestState.FAILED]
 
 TOOL_CALLED = "tool_called"
+
+FAST_TAKE_READY = "fast_take_ready"
 
 RESULT_DISCARDED = "result_discarded"
 
@@ -196,6 +204,7 @@ POST_NEXT_CHUNK = "post_next_chunk"
 
 UNCHANGED_STEP_TOKENS = [
     TOOL_CALLED,
+    FAST_TAKE_READY,
     RESULT_DISCARDED,
     POST_PARTIAL,
     UNTRACKED_RESULT_READY,
@@ -222,6 +231,8 @@ SIMPLE_IDS: SearchStrategy[str] = st.text(
 ATTEMPT_NUMBERS: SearchStrategy[int] = st.integers(min_value=1, max_value=3)
 
 HISTORY_TOOL_NAMES: SearchStrategy[str] = st.sampled_from(TOOL_NAME_VALUES)
+
+FAST_TAKE_TEXTS: SearchStrategy[str] = st.sampled_from(FAST_TAKE_TEXT_VALUES)
 
 PARTIAL_POST_PARTS: SearchStrategy[str] = st.sampled_from(PARTIAL_POST_PART_VALUES)
 
@@ -344,7 +355,7 @@ def legal_step_tokens(walk: WalkState) -> list[str]:
     Returns:
         Every step the walk may take next, as the token names this module defines.
     """
-    tokens = [TOOL_CALLED, RESULT_DISCARDED, POST_PARTIAL]
+    tokens = [TOOL_CALLED, FAST_TAKE_READY, RESULT_DISCARDED, POST_PARTIAL]
 
     tokens.append(UNTRACKED_RESULT_READY)
 
@@ -505,6 +516,16 @@ def draw_unchanged_step(
         )
 
         return tool_event
+
+    if token == FAST_TAKE_READY:
+        fast_take_event = make_fast_take_ready(
+            **arguments,
+            request_id=context.request_id,
+            revision=walk.revision,
+            text=draw(FAST_TAKE_TEXTS),
+        )
+
+        return fast_take_event
 
     if token == RESULT_DISCARDED:
         discard_reason = draw(DISCARD_REASONS)
@@ -1609,6 +1630,7 @@ CHAT_REQUEST_STEP_WEIGHTS: dict[str, int] = {
     AMEND_RESTART: 1,
     CANCEL: 1,
     TOOL_CALLED: 1,
+    FAST_TAKE_READY: 1,
     RESULT_DISCARDED: 1,
     POST_PARTIAL: 2,
     UNTRACKED_RESULT_READY: 1,

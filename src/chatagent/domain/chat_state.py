@@ -93,6 +93,7 @@ from chatagent.domain.events import (
     ClarificationExpired,
     Event,
     FailureReason,
+    FastTakeReady,
     IntakeDecided,
     MessageReceived,
     PostConfirmed,
@@ -1294,7 +1295,7 @@ def _changes_for_event(state: ChatState, event: Event) -> _StateChanges:
 
         return no_changes
 
-    if isinstance(event, ToolCalled | ResultDiscarded):
+    if isinstance(event, ToolCalled | ResultDiscarded | FastTakeReady):
         telemetry_changes: _StateChanges = {}
 
         return telemetry_changes

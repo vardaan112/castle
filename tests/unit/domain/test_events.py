@@ -22,6 +22,7 @@ from chatagent.domain.events import (
     ClarificationAsked,
     ClarificationExpired,
     Event,
+    FastTakeReady,
     IntakeDecided,
     MessageReceived,
     PostConfirmed,
@@ -58,6 +59,9 @@ EXPIRES_AT = datetime(2026, 11, 21, 12, 5, tzinfo=UTC)
 
 ONE_MICROSECOND = timedelta(microseconds=1)
 
+EXPECTED_EVENT_TYPE_COUNT = 23
+"""How many concrete event classes the union holds, which part 7.2 took from 22 to 23."""
+
 EXPECTED_EVENT_TYPE_NAMES = [
     "MessageReceived",
     "BurstCollected",
@@ -73,6 +77,7 @@ EXPECTED_EVENT_TYPE_NAMES = [
     "WorkerFailed",
     "ToolCalled",
     "ResultReady",
+    "FastTakeReady",
     "ResultDiscarded",
     "PostIntended",
     "PostConfirmed",
@@ -485,6 +490,21 @@ def build_tool_called_arguments() -> dict[str, Any]:
     return arguments
 
 
+def build_fast_take_ready_arguments() -> dict[str, Any]:
+    """Return a valid keyword argument set for FastTakeReady."""
+    arguments = build_base_event_arguments()
+
+    arguments["type"] = "FastTakeReady"
+
+    arguments["request_id"] = "request-1"
+
+    arguments["revision"] = 1
+
+    arguments["text"] = "Quick take: NVDA is up on the day."
+
+    return arguments
+
+
 def build_result_ready_arguments() -> dict[str, Any]:
     """Return a valid keyword argument set for ResultReady."""
     arguments = build_base_event_arguments()
@@ -639,6 +659,7 @@ EVENT_CASES: list[tuple[type[BaseModel], ArgumentBuilder]] = [
     (WorkerFailed, build_worker_failed_arguments),
     (ToolCalled, build_tool_called_arguments),
     (ResultReady, build_result_ready_arguments),
+    (FastTakeReady, build_fast_take_ready_arguments),
     (ResultDiscarded, build_result_discarded_arguments),
     (PostIntended, build_post_intended_arguments),
     (PostConfirmed, build_post_confirmed_arguments),
@@ -701,7 +722,7 @@ def test_event_union_holds_exactly_the_expected_types() -> None:
 
     assert extra_names == []
 
-    assert len(published_names) == 22
+    assert len(published_names) == EXPECTED_EVENT_TYPE_COUNT
 
 
 def test_event_type_names_match_the_union_members() -> None:

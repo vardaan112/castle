@@ -108,7 +108,7 @@ from tests.unit.test_conventions import collect_model_classes
 
 DISCRIMINATOR_FIELD = "type"
 
-EXPECTED_EVENT_TYPE_COUNT = 22
+EXPECTED_EVENT_TYPE_COUNT = 23
 
 ValueBuilder = Callable[..., Any]
 

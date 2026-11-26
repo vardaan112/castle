@@ -54,6 +54,7 @@ from chatagent.domain.events import (
     ClarificationAsked,
     ClarificationExpired,
     Event,
+    FastTakeReady,
     IntakeDecided,
     MessageReceived,
     PostConfirmed,
@@ -771,6 +772,32 @@ def make_result_ready(
     return event
 
 
+def make_fast_take_ready(
+    *,
+    event_id: str,
+    chat_id: str,
+    at: datetime,
+    causation_id: str | None,
+    request_id: str,
+    revision: int,
+    text: str,
+) -> FastTakeReady:
+    """Return the event that carries a cheap first pass back for a deep request."""
+    arguments: dict[str, Any] = {
+        "event_id": event_id,
+        "chat_id": chat_id,
+        "at": at,
+        "causation_id": causation_id,
+        "request_id": request_id,
+        "revision": revision,
+        "text": text,
+    }
+
+    event = FastTakeReady(**arguments)
+
+    return event
+
+
 def make_result_discarded(
     *,
     event_id: str,
@@ -996,6 +1023,7 @@ EVENT_BUILDERS: dict[str, EventBuilder] = {
     "WorkerFailed": make_worker_failed,
     "ToolCalled": make_tool_called,
     "ResultReady": make_result_ready,
+    "FastTakeReady": make_fast_take_ready,
     "ResultDiscarded": make_result_discarded,
     "PostIntended": make_post_intended,
     "PostConfirmed": make_post_confirmed,

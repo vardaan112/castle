@@ -42,7 +42,7 @@ from tests.histories import (
     LegalHistory,
 )
 
-EXPECTED_EVENT_TYPE_COUNT = 22
+EXPECTED_EVENT_TYPE_COUNT = 23
 
 EXPECTED_STATE_COUNT = 7
 

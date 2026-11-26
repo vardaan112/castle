@@ -63,6 +63,7 @@ from chatagent.domain.events import (
     FIRST_CHUNK_INDEX,
     AmendRejected,
     Event,
+    FastTakeReady,
     PostIntended,
     RequestAmended,
     RequestCancelled,
@@ -117,6 +118,7 @@ REQUEST_EVENTS: frozenset[str] = frozenset(
         "WorkerFailed",
         "ToolCalled",
         "ResultReady",
+        "FastTakeReady",
         "ResultDiscarded",
         "PostIntended",
     ]
@@ -126,8 +128,15 @@ TELEMETRY_EVENTS: frozenset[str] = frozenset(
     [
         "ToolCalled",
         "ResultDiscarded",
+        "FastTakeReady",
     ]
 )
+"""Events that name a request and change nothing about its state.
+
+A fast take is one of them. It is not an attempt, it holds no slot, and a request with one is
+still RUNNING its real worker, so there is no transition for it to make. What it changes is what
+the chat can be told meanwhile, which is the policy's business rather than the state machine's.
+"""
 
 _NO_WORKERS: frozenset[WorkerId] = frozenset()
 
@@ -162,6 +171,7 @@ def _addressed_request_id(event: Event) -> RequestId | None:
         | WorkerFailed
         | ToolCalled
         | ResultReady
+        | FastTakeReady
         | ResultDiscarded
         | PostIntended,
     ):
