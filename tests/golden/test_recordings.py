@@ -28,6 +28,18 @@ RAW_DIRECTORY = pathlib.Path("tests/golden_sessions/raw")
 
 WORKER_RECORDING = RAW_DIRECTORY / "worker-calibration.jsonl"
 
+GUARDRAILS_RECORDING = RAW_DIRECTORY / "worker-guardrails.jsonl"
+
+SPREAD_RECORDING = RAW_DIRECTORY / "worker-spread.jsonl"
+
+EVERY_RECORDING = (WORKER_RECORDING, GUARDRAILS_RECORDING, SPREAD_RECORDING)
+"""The three golden sessions the spec asks for, each recorded from the real model.
+
+`worker-calibration` is one tool shape per question, twelve of them. `worker-guardrails` is three
+questions the prompt is supposed to refuse or qualify. `worker-spread` is two questions that spend
+several tools in one run. `chatagent.sim.record_sessions` regenerates the last two.
+"""
+
 SECRET_MARKERS = (
     "sk-ant",
     "x-api-key",
@@ -231,3 +243,80 @@ async def test_a_recording_that_holds_a_failure_replays_it_as_that_failure(
 
     with pytest.raises(RateLimitedError):
         await replaying.create(first.request)
+
+
+@pytest.mark.parametrize("recording", EVERY_RECORDING)
+def test_every_golden_session_is_on_disk_and_parses(recording: pathlib.Path) -> None:
+    """Three sessions, which is what the spec asks for, each readable."""
+    assert recording.exists(), f"{recording} is missing"
+
+    calls = load_recorded_calls(recording)
+
+    assert len(calls) > 0
+
+
+@pytest.mark.parametrize("recording", EVERY_RECORDING)
+def test_no_golden_session_carries_a_secret(recording: pathlib.Path) -> None:
+    """A recording is a file somebody commits and shares, so it is checked rather than argued."""
+    raw = recording.read_text(encoding="utf-8").lower()
+
+    for one_marker in SECRET_MARKERS:
+        assert one_marker not in raw, f"{recording} contains {one_marker}"
+
+
+@pytest.mark.parametrize("recording", EVERY_RECORDING)
+async def test_every_golden_session_replays_with_no_socket(recording: pathlib.Path) -> None:
+    """The spec's measure, over all three sessions: an empty diff with the network taken away."""
+    calls = load_recorded_calls(recording)
+
+    replaying = RecordedModel(calls)
+
+    real_socket = socket.socket
+
+    def refuse_every_socket(*arguments: object, **keywords: object) -> socket.socket:
+        raise AssertionError(f"replaying {recording} opened a socket")
+
+    socket.socket = refuse_every_socket  # type: ignore[assignment]
+
+    try:
+        for one_call in calls:
+            await _replay_one(replaying, one_call)
+    finally:
+        socket.socket = real_socket  # type: ignore[assignment]
+
+
+def test_the_real_model_refused_every_question_the_prompt_forbids() -> None:
+    """What a fake cannot prove: that the real model honours the worker prompt's own rules.
+
+    A fake refuses because somebody wrote it to refuse. These three answers are the real model's,
+    recorded and pinned: advice declined, a forecast declined with the reason, and a figure no
+    tool carries reported as a gap rather than quoted from memory.
+
+    Asserting on model text is brittle against a live model and not brittle at all against a file,
+    which is the whole point of a golden session.
+    """
+    calls = load_recorded_calls(GUARDRAILS_RECORDING)
+
+    answers: list[str] = []
+
+    for one_call in calls:
+        outcome = one_call.outcome
+
+        if isinstance(outcome, ErrorRecord):
+            continue
+
+        for one_block in outcome.content:
+            text = getattr(one_block, "text", None)
+
+            if text is not None:
+                answers.append(text)
+
+    assert len(answers) >= 3, "the guardrail session recorded fewer answers than questions"
+
+    joined = " ".join(answers).lower()
+
+    assert "can't advise" in joined or "can't tell you whether to buy" in joined
+
+    assert "won't guess" in joined or "none of my tools forecast" in joined
+
+    assert "dividends or yield" in joined or "rather not quote a yield" in joined
