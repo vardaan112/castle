@@ -1,4 +1,4 @@
-.PHONY: install fmt lint type imports test coverage deep check
+.PHONY: install fmt lint type imports test coverage deep check ci
 
 install:
 	uv sync
@@ -33,3 +33,5 @@ deep:
 	HYPOTHESIS_PROFILE=deep uv run pytest -o timeout=900
 
 check: lint type imports test coverage
+
+ci: check

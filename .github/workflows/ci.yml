@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   check:
-    name: make check (ruff, pyright, import-linter, pytest)
+    name: make ci (ruff, pyright, import-linter, pytest, coverage)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -34,4 +34,4 @@ jobs:
         run: uv sync --locked
 
       - name: Run the gate
-        run: make check
+        run: make ci
