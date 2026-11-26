@@ -1082,6 +1082,8 @@ class ToolRunner:
             return rendered
 
         try:
+            as_of_bucket = bucket_index(ctx.as_of, definition.bucket_seconds)
+
             cached = await ctx.cache.get_or_fetch(
                 tool=definition.name,
                 args=args,
@@ -1101,7 +1103,7 @@ class ToolRunner:
             tool=definition.name,
             args_hash=args_hash,
             cache_hit=cached.cache_hit,
-            as_of_bucket=bucket_index(ctx.as_of, definition.bucket_seconds),
+            as_of_bucket=as_of_bucket,
         )
 
         outcome = ToolOutcome(result=result, record=record)

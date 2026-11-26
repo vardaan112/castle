@@ -420,6 +420,47 @@ ANNOTATIONS_ALLOWED_BEYOND_THE_CONFIRMED_SUBSET: frozenset[str] = frozenset()
 """Keywords this schema emits that part 5.1's confirmed subset does not name."""
 
 
+STRUCTURAL_KEYWORDS = frozenset({"$ref", "$defs", "anyOf", "allOf", "oneOf", "not"})
+"""Keywords that carry a schema's shape, so dropping one changes what it means."""
+
+
+@pytest.mark.parametrize("name", EXPECTED_TOOL_NAMES)
+def test_no_generated_schema_carries_a_keyword_the_prune_would_gut(name: str) -> None:
+    """The prune drops what is outside the subset, which is safe only while nothing structural is.
+
+    Every tool input today is a flat model of annotated strings, so pydantic emits none of these.
+    An optional field, an enum or a nested model would emit `$ref`, `anyOf` or `$defs`, and the
+    prune would drop them and leave a schema that validates nothing - the keyword allow-list test
+    cannot notice, because fewer keywords always passes it. This is the guard that notices.
+    """
+    schema = spec_named(name).input_schema
+
+    found: list[str] = []
+
+    collect_tool_schema_keywords(schema, name, found)
+
+    for one_keyword in found:
+        assert one_keyword not in STRUCTURAL_KEYWORDS, (
+            f"{name} emits {one_keyword!r}, which the prune drops rather than renders; the schema "
+            f"the model is offered would no longer mean what the input model means"
+        )
+
+
+def test_every_tool_declares_a_positive_cache_bucket() -> None:
+    """A zero width would raise inside the turn rather than return an error result.
+
+    The bucket is computed from the tool's own width, and `bucket_index` refuses a non-positive
+    one. `NEVER_CACHED` is zero and is the documented value for a tool that is never cached, so a
+    future tool following the checklist could set a zero *bucket* by analogy with its TTL. The
+    computation sits inside the arm that turns a failure into an error result, so the blast radius
+    is one call rather than the batch; this keeps it from arising at all.
+    """
+    for one_definition in TOOL_DEFINITIONS:
+        assert one_definition.bucket_seconds > 0.0, (
+            f"{one_definition.name} has a non-positive cache bucket"
+        )
+
+
 PRUNING_CASES: list[tuple[str, JsonValue, JsonValue]] = [
     (
         "a title is dropped from the object and from every property",
