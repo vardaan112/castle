@@ -16,6 +16,7 @@ cannot be replayed is a bug report nobody can act on, which is why every source 
 here is derived from the seed.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -32,7 +33,8 @@ from chatagent.domain.ids import ChatId, MessageId, make_chat_id, make_user_id
 from chatagent.domain.policy import OutboxConfig
 from chatagent.intake.debounce import ClockDebouncer
 from chatagent.intake.rules import IntakeConfig
-from chatagent.sim.invariants import check_invariants
+from chatagent.ports.event_store import StoredEvent
+from chatagent.sim.invariants import StepWatcher
 from chatagent.sim.oracle_intake import OracleIntake
 from chatagent.sim.rng import Rng
 from chatagent.sim.timeline import Profile, Timeline, generate
@@ -59,6 +61,9 @@ A run that will not settle is a defect, not a reason to spin: the limit turns a 
 failure with a seed, which is the difference between a report and a timeout. It counts timers
 rather than seconds, because the clock jumps straight to the next one.
 """
+
+ENDS_A_WORKER = ("ResultReady", "WorkerFailed", "ResultDiscarded")
+"""The events that take a worker off the live count, for the overlap measure."""
 
 NOISE_STREAM_OFFSET = 0x9E3779B97F4A7C15
 """What the noise generator's seed is mixed with, so noise and the timeline never share a stream.
@@ -110,6 +115,8 @@ class SeedRun:
     steps: int
 
     event_count: int
+
+    peak_concurrent_workers: int
 
     states: dict[ChatId, ChatState] = field(default_factory=dict[ChatId, ChatState])
 
@@ -202,8 +209,13 @@ async def _first_broken_invariant(
     store: MemoryEventStore,
     registry: ActorRegistry,
     chat_ids: dict[str, ChatId],
+    watchers: dict[ChatId, StepWatcher],
 ) -> tuple[ChatId, str] | None:
     """Return the first chat whose invariants do not hold, and what broke.
+
+    Each chat keeps a watcher across the whole run, so an event is applied once rather than once
+    per step. Rebuilding the fold every step was measured at 962 ms per seed, 96% of a profiled
+    simulation, because one step folded the log five times over.
 
     An actor that has already failed is skipped: its log stops mid-step by design, so checking a
     half-written chat would report the stop rather than the cause.
@@ -212,6 +224,7 @@ async def _first_broken_invariant(
         store: The log to read.
         registry: The actors, for their folded state and their failures.
         chat_ids: Every chat the timeline names.
+        watchers: One carried watcher per chat.
 
     Returns:
         The chat and the message, or None when everything holds.
@@ -235,9 +248,121 @@ async def _first_broken_invariant(
             events.append(one_stored.event)
 
         try:
-            check_invariants(one_chat_id, tuple(events), one_actor.state)
+            watchers[one_chat_id].observe(tuple(events), one_actor.state)
         except AssertionError as broken:
             return (one_chat_id, str(broken))
+
+    return None
+
+
+def _peak_workers_in(stored: Sequence[StoredEvent]) -> int:
+    """Return the most workers one chat ever had running at once.
+
+    This is reported so a run can be held to actually overlapping work. A simulation of a parallel
+    agent that never ran two things at once would pass every invariant and mean nothing, which is
+    not a hypothetical: an earlier driver did exactly that.
+
+    Args:
+        stored: One chat's log, in version order.
+
+    Returns:
+        The peak.
+    """
+    live = 0
+
+    peak = 0
+
+    for one_stored in stored:
+        name = type(one_stored.event).__name__
+
+        if name == "WorkerStarted":
+            live = live + 1
+
+            if live > peak:
+                peak = live
+
+        worker_ended = name in ENDS_A_WORKER
+
+        if worker_ended and live > 0:
+            live = live - 1
+
+    return peak
+
+
+async def _drain_and_finish(
+    clock: FakeClock,
+    registry: ActorRegistry,
+    store: MemoryEventStore,
+    chat_ids: dict[str, ChatId],
+    watchers: dict[ChatId, StepWatcher],
+    seed: int,
+    profile: Profile,
+    noise: float,
+    steps: int,
+) -> SeedFailure | None:
+    """Let the run finish, then check the invariants that need a drained chat.
+
+    Args:
+        clock: The clock to advance.
+        registry: The actors to wait for.
+        store: The log to read.
+        chat_ids: Every chat the timeline names.
+        watchers: The carried watchers.
+        seed: For the failure.
+        profile: For the failure.
+        noise: For the failure.
+        steps: How many messages were delivered.
+
+    Returns:
+        The failure, or None when everything holds.
+    """
+    settled = await _settle(clock, registry)
+
+    first_chat = chat_ids[sorted(chat_ids)[0]]
+
+    if not settled:
+        unsettled = SeedFailure(
+            seed=seed,
+            profile=profile,
+            noise=noise,
+            step=steps,
+            chat_id=first_chat,
+            detail=f"the run would not drain inside {DRAIN_ROUND_LIMIT} timers",
+        )
+
+        return unsettled
+
+    for one_name in sorted(chat_ids):
+        one_chat_id = chat_ids[one_name]
+
+        one_actor = registry.actor_for(one_chat_id)
+
+        if one_actor is None:
+            continue
+
+        if one_actor.failure is not None:
+            continue
+
+        stored = await store.read(one_chat_id)
+
+        events: list[Event] = []
+
+        for one_stored in stored:
+            events.append(one_stored.event)
+
+        try:
+            watchers[one_chat_id].finish(tuple(events), one_actor.state)
+        except AssertionError as broken:
+            at_the_end = SeedFailure(
+                seed=seed,
+                profile=profile,
+                noise=noise,
+                step=steps,
+                chat_id=one_chat_id,
+                detail=str(broken),
+            )
+
+            return at_the_end
 
     return None
 
@@ -296,6 +421,11 @@ async def run_seed(seed: int, profile: Profile, noise: float = NO_NOISE) -> Seed
 
     sent_ids: dict[int, MessageId] = {}
 
+    watchers: dict[ChatId, StepWatcher] = {}
+
+    for one_name in sorted(chat_ids):
+        watchers[chat_ids[one_name]] = StepWatcher(chat_ids[one_name])
+
     try:
         for one_planned in timeline.messages:
             target_time = SIM_START + timedelta(milliseconds=one_planned.at_ms)
@@ -319,23 +449,11 @@ async def run_seed(seed: int, profile: Profile, noise: float = NO_NOISE) -> Seed
 
             sent_ids[one_planned.index] = delivered.message_id
 
-            settled = await _settle(clock, registry)
+            await clock.run_until_idle()
 
             steps = steps + 1
 
-            if not settled:
-                failure = SeedFailure(
-                    seed=seed,
-                    profile=profile,
-                    noise=noise,
-                    step=steps,
-                    chat_id=chat_ids[one_planned.chat],
-                    detail=f"the run would not settle inside {DRAIN_ROUND_LIMIT} rounds",
-                )
-
-                break
-
-            broken = await _first_broken_invariant(store, registry, chat_ids)
+            broken = await _first_broken_invariant(store, registry, chat_ids, watchers)
 
             if broken is not None:
                 broken_chat, detail = broken
@@ -350,6 +468,11 @@ async def run_seed(seed: int, profile: Profile, noise: float = NO_NOISE) -> Seed
                 )
 
                 break
+
+        if failure is None:
+            failure = await _drain_and_finish(
+                clock, registry, store, chat_ids, watchers, seed, profile, noise, steps
+            )
     finally:
         await registry.aclose()
 
@@ -359,12 +482,19 @@ async def run_seed(seed: int, profile: Profile, noise: float = NO_NOISE) -> Seed
 
     event_count = 0
 
+    peak_workers = 0
+
     for one_name in sorted(chat_ids):
         one_chat_id = chat_ids[one_name]
 
         stored = await store.read(one_chat_id)
 
         event_count = event_count + len(stored)
+
+        one_peak = _peak_workers_in(stored)
+
+        if one_peak > peak_workers:
+            peak_workers = one_peak
 
         one_actor = registry.actor_for(one_chat_id)
 
@@ -378,6 +508,7 @@ async def run_seed(seed: int, profile: Profile, noise: float = NO_NOISE) -> Seed
         timeline=timeline,
         steps=steps,
         event_count=event_count,
+        peak_concurrent_workers=peak_workers,
         states=states,
         failure=failure,
     )

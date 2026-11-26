@@ -39,6 +39,7 @@ from chatagent.domain.requests import RequestState, is_terminal
 __all__ = [
     "ANSWERING_PARTS",
     "MAX_RUNNING_PER_CHAT",
+    "StepWatcher",
     "check_acks_are_in_seq_order",
     "check_answer_revisions",
     "check_chatter_is_silent",
@@ -465,3 +466,185 @@ def check_invariants(chat_id: ChatId, events: tuple[Event, ...], state: ChatStat
     check_chatter_is_silent(state, events)
 
     check_no_post_was_refused_and_confirmed(events)
+
+
+class StepWatcher:
+    """Checks every invariant after every step, applying each event exactly once.
+
+    ``check_invariants`` is written for a finished run: four of its checks walk the log rebuilding
+    the intermediate state they need, and a fifth folds it whole. Calling it after every step
+    therefore folds the log five times per step, which is quadratic in the log and was measured at
+    962 ms per seed, 96% of a profiled simulation.
+
+    This carries the fold forward instead. Each event is applied once over the whole run, so the
+    expensive part is linear, and the fold-reproduction check becomes a comparison against a state
+    this object already holds rather than a rebuild.
+
+    The cheap checks are still run over the whole log each step. They are scans with no ``apply``
+    in them, measured together at under a fifth of a millisecond on a 246-event log, so making
+    them incremental would be work spent where there is nothing to win.
+
+    ``observe`` is safe to call at any moment, including with work in flight. That is deliberate and
+    it is the reason the simulation is worth running: an earlier version of the driver settled each
+    message to complete quiet before checking, which looked tidy and meant **no two requests ever
+    overlapped**. Measured, peak concurrent workers over a whole chaotic run was one. The one
+    invariant that genuinely needs a drained chat lives in ``finish``.
+    """
+
+    def __init__(self, chat_id: ChatId) -> None:
+        """Start watching one chat from its empty state.
+
+        Args:
+            chat_id: The chat whose log this will follow.
+        """
+        self._chat_id = chat_id
+
+        self._state = empty(chat_id)
+
+        self._cursor = 0
+
+        self._highest_acked_seq: int | None = None
+
+    @property
+    def events_seen(self) -> int:
+        """How many events this watcher has already applied.
+
+        Returns:
+            The cursor.
+        """
+        return self._cursor
+
+    def observe(
+        self, events: tuple[Event, ...], state: ChatState, cap: int = MAX_RUNNING_PER_CHAT
+    ) -> None:
+        """Check every invariant over a log that has grown since the last call.
+
+        Args:
+            events: The whole log, in version order. Only what is new is applied.
+            state: The state the actor holds now, which the carried fold must equal.
+            cap: The per-chat running limit to hold the chat to.
+
+        Raises:
+            AssertionError: Naming the invariant that failed and what it saw.
+            ValueError: If the log got shorter, which an append-only store cannot do.
+        """
+        log_shrank = len(events) < self._cursor
+
+        if log_shrank:
+            shrink_message = (
+                f"the log went from {self._cursor} events to {len(events)}: "
+                f"an appended log cannot shrink, so this watcher is reading another chat's log"
+            )
+
+            raise ValueError(shrink_message)
+
+        for one_index in range(self._cursor, len(events)):
+            one_event = events[one_index]
+
+            self._check_before_applying(one_event)
+
+            self._state = self._state.apply(one_event)
+
+            self._check_after_applying(cap)
+
+        self._cursor = len(events)
+
+        check_no_key_twice(events)
+
+        check_nothing_follows_a_cancel(events)
+
+        check_chatter_is_silent(state, events)
+
+        check_no_post_was_refused_and_confirmed(events)
+
+        assert canonical_json(self._state) == canonical_json(state), (
+            f"invariant 7: folding {self._chat_id}'s log gave a different state from the actor's"
+        )
+
+    def finish(self, events: tuple[Event, ...], state: ChatState) -> None:
+        """Check the invariants that only hold once a chat has nothing left to do.
+
+        ``check_every_question_ended`` asserts that every message was decided and every request
+        reached an end. That is false while work is in flight, and work being in flight is the
+        whole point of the simulation, so it cannot be checked per step. It is checked here, after
+        the run has drained.
+
+        Args:
+            events: The whole log, in version order.
+            state: The state the actor ended with.
+
+        Raises:
+            AssertionError: Naming the invariant that failed.
+        """
+        self.observe(events, state)
+
+        check_every_question_ended(state)
+
+    def _check_before_applying(self, event: Event) -> None:
+        """Check the invariants that read the state as it stood before one event.
+
+        Args:
+            event: The event about to be applied.
+
+        Raises:
+            AssertionError: Naming the invariant that failed.
+        """
+        if _is_an_answer(event):
+            assert isinstance(event, PostIntended)
+
+            request_id = event.request_id
+
+            assert request_id is not None, "invariant 2: a full answer named no request"
+
+            current = self._state.requests[request_id].revision
+
+            assert event.revision == current, (
+                f"invariant 2: the answer for {request_id} was decided at revision "
+                f"{event.revision} while the request stood at {current}"
+            )
+
+            request = self._state.requests[request_id]
+
+            for one_dependency_id in request.depends_on:
+                dependency = self._state.requests[one_dependency_id]
+
+                assert is_terminal(dependency.state), (
+                    f"invariant 4: {request_id} was answered while its dependency "
+                    f"{one_dependency_id} was still {dependency.state.value}"
+                )
+
+        if _is_an_ack(event):
+            assert isinstance(event, PostIntended)
+
+            ack_request_id = event.request_id
+
+            assert ack_request_id is not None, "invariant 5: an ack named no request"
+
+            seq = self._state.requests[ack_request_id].seq
+
+            if self._highest_acked_seq is not None:
+                assert seq > self._highest_acked_seq, (
+                    f"invariant 5: {ack_request_id} at seq {seq} was acked after seq "
+                    f"{self._highest_acked_seq}"
+                )
+
+            self._highest_acked_seq = seq
+
+    def _check_after_applying(self, cap: int) -> None:
+        """Check the invariants that read the state as it stands after one event.
+
+        Args:
+            cap: The per-chat running limit.
+
+        Raises:
+            AssertionError: If the cap was exceeded.
+        """
+        running_count = NOTHING
+
+        for one_request_id in self._state.requests:
+            if self._state.requests[one_request_id].state == RequestState.RUNNING:
+                running_count = running_count + 1
+
+        assert running_count <= cap, (
+            f"invariant 8: {running_count} requests were RUNNING at once, over the cap of {cap}"
+        )

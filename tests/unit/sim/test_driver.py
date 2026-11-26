@@ -120,3 +120,24 @@ def test_the_repro_command_names_every_input_a_run_depends_on() -> None:
     assert "calm" in command
 
     assert "0.25" in command
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("profile", list(EVERY_PROFILE))
+async def test_the_run_really_overlaps_work(profile: Profile) -> None:
+    """The simulation has to run questions at the same time, or it tests nothing that matters.
+
+    An earlier driver settled each message to complete quiet before checking, which looked tidy
+    and meant no two requests ever overlapped: peak concurrent workers over a whole chaotic run
+    was one. Two hundred and one green seeds were therefore testing none of what this system is
+    for, and a planted bug that dropped the per-chat cap was caught by none of sixty seeds.
+
+    This is the test that would have caught that, so it asserts on overlap rather than on a score.
+    """
+    run = await run_seed(SOME_SEED, profile)
+
+    assert run.failure is None, f"{run.failure}"
+
+    assert run.peak_concurrent_workers > 1, (
+        f"{profile} never ran two workers at once, so the run is serial"
+    )
