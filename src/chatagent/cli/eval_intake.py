@@ -12,16 +12,84 @@ This module holds the case shape and the loader. The cases themselves are data, 
 
 import json
 import pathlib
+from datetime import UTC, datetime, timedelta
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from chatagent.domain.requests import CostClass
+from chatagent.domain.chat_state import ChatState, OpenQuestion
+from chatagent.domain.ids import (
+    MessageId,
+    RequestId,
+    UserId,
+    make_chat_id,
+    make_message_id,
+    make_request_id,
+    make_revision,
+    make_seq,
+    make_user_id,
+)
+from chatagent.domain.messages import ChatMessage
+from chatagent.domain.requests import CostClass, Request, RequestSpec, RequestState
+from chatagent.intake.classifier import (
+    KIND_VALUES,
+    Clarify,
+    ClassifierConfig,
+    IntakeOutcome,
+    build_classify_request,
+    parse_classify_response,
+    validate,
+)
+from chatagent.intake.rules import IntakeConfig, RuleDecided, apply_rules
+from chatagent.ports.model import ModelClient
 
-__all__ = ["EvalCase", "EvalExpectation", "EvalMessage", "EvalRequest", "load_cases"]
+__all__ = [
+    "CLARIFY_KIND",
+    "EXPECTABLE_KINDS",
+    "EvalCase",
+    "EvalExpectation",
+    "EvalMessage",
+    "EvalOpenQuestion",
+    "EvalRequest",
+    "ScoredCase",
+    "load_cases",
+    "render_report",
+    "score_one",
+    "state_for",
+]
 
 CASES_PATH = pathlib.Path("tests/intake_eval/cases.jsonl")
 
+EVAL_CHAT_ID = make_chat_id("eval-chat")
+
+EVAL_INSTANT = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+"""One instant for every case, so a score is a function of the cases and nothing else."""
+
+OPEN_QUESTION_TTL_SECONDS = 600.0
+"""How long a case's open question has left to run, which is long enough never to be the reason."""
+
 MIN_TEXT = 1
+
+CLARIFY_KIND = "clarify"
+"""What a clarification scores as.
+
+``validate`` returns ``IntakeDecision | Clarify``, so a question put back to the sender is one of
+the real answers intake can give, and a set that could not expect it would mark the system wrong
+for doing the best available thing with a burst nobody can resolve.
+"""
+
+EXPECTABLE_KINDS = (*KIND_VALUES, CLARIFY_KIND)
+"""Every answer a case may expect: the five kinds, plus a clarification."""
+
+TARGET_BEARING_KINDS = ("amend", "cancel")
+"""The kinds whose ``target_request_id`` the actor actually reads.
+
+``decide.py`` reads a decision's target on its amend arm and its cancel arm, and nowhere else. On a
+``new``, ``answer`` or ``chatter`` decision the field is inert, and it is not always empty: a reply
+makes ``_resolved_target`` substitute its hint for ``none``, so a follow-up that replies to a
+request comes back carrying that request as a target it does not target. Scoring that as a miss
+would be measuring a promise the system does not make, and scoring it as a hit would be asserting
+one. It is reported and not counted, and `KNOWN_LIMITS.md` carries the trap.
+"""
 
 
 class EvalMessage(BaseModel):
@@ -54,6 +122,19 @@ class EvalRequest(BaseModel):
     cost_class: CostClass
 
 
+class EvalOpenQuestion(BaseModel):
+    """A clarification one member has been asked and has not answered yet.
+
+    Without this, an ``answer`` case is unsatisfiable: the kind means answering an open question,
+    and a chat with none has nothing to answer. The live run is what showed that — six of eight
+    misses were ``answer`` cases whose state had an empty question table.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    asked_of: str = Field(min_length=MIN_TEXT)
+
+
 class EvalExpectation(BaseModel):
     """What a person decided the right answer is."""
 
@@ -78,6 +159,8 @@ class EvalCase(BaseModel):
     prior_messages: tuple[EvalMessage, ...]
 
     live_requests: tuple[EvalRequest, ...]
+
+    open_question: EvalOpenQuestion | None = None
 
     burst: tuple[EvalMessage, ...] = Field(min_length=1)
 
@@ -119,3 +202,464 @@ def load_cases(path: pathlib.Path = CASES_PATH) -> tuple[EvalCase, ...]:
         loaded.append(one_case)
 
     return tuple(loaded)
+
+
+def _one_message(
+    written: EvalMessage,
+    seq: int,
+    origin_of: dict[str, MessageId],
+) -> ChatMessage:
+    """Return one case message as a domain message.
+
+    A case says ``reply_to: "req-nvda"``, naming the **request** being replied to, because that is
+    what a person reads a case by. The domain's reply points at a *message*, and the rules resolve
+    it through the request's origin message, so the two are joined here rather than in the data.
+
+    Args:
+        written: What the case says.
+        seq: Its arrival position.
+        origin_of: Each live request's origin message, keyed by request id.
+
+    Returns:
+        The message.
+    """
+    replied_to: MessageId | None = None
+
+    if written.reply_to is not None:
+        replied_to = origin_of[written.reply_to]
+
+    built = ChatMessage(
+        message_id=make_message_id(f"msg-{seq}"),
+        chat_id=EVAL_CHAT_ID,
+        sender=make_user_id(written.sender),
+        text=written.text,
+        reply_to=replied_to,
+        received_at=EVAL_INSTANT,
+        seq=make_seq(seq),
+    )
+
+    return built
+
+
+def state_for(case: EvalCase) -> tuple[ChatState, tuple[ChatMessage, ...]]:
+    """Return the chat as it stands when one case's burst arrives, and that burst.
+
+    The state is built rather than folded. A fold would need an event per message and per request,
+    and the eval judges what the classifier is *shown*: the recent messages and the live request
+    table. Building it directly keeps the case file readable as the source of truth.
+
+    Each live request gets a real origin message, in the chat's history, sent by its requester and
+    carrying its question. That is not decoration. The rules resolve a reply through the origin
+    message, so a request whose origin is missing is a request no reply can reach, and the seven
+    cases that reply to one would all have quietly tested nothing.
+
+    Args:
+        case: The case to set up.
+
+    Returns:
+        The state and the burst.
+    """
+    messages: dict[MessageId, ChatMessage] = {}
+
+    requests: dict[RequestId, Request] = {}
+
+    order: list[RequestId] = []
+
+    origin_of: dict[str, MessageId] = {}
+
+    seq = 0
+
+    position = 0
+
+    for one_written in case.live_requests:
+        origin_id = make_message_id(f"origin-{position}")
+
+        origin_message = ChatMessage(
+            message_id=origin_id,
+            chat_id=EVAL_CHAT_ID,
+            sender=make_user_id(one_written.requester),
+            text=one_written.question,
+            reply_to=None,
+            received_at=EVAL_INSTANT,
+            seq=make_seq(seq),
+        )
+
+        messages[origin_id] = origin_message
+
+        origin_of[one_written.id] = origin_id
+
+        one_request = Request(
+            request_id=make_request_id(one_written.id),
+            chat_id=EVAL_CHAT_ID,
+            requester=make_user_id(one_written.requester),
+            origin_message_id=origin_id,
+            seq=make_seq(position),
+            revision=make_revision(1),
+            spec=RequestSpec(
+                question=one_written.question,
+                tickers=one_written.tickers,
+                as_of=EVAL_INSTANT,
+                cost_class=one_written.cost_class,
+            ),
+            state=RequestState(one_written.state),
+            depends_on=frozenset(),
+            replaces=None,
+            posted_revision=None,
+        )
+
+        requests[one_request.request_id] = one_request
+
+        order.append(one_request.request_id)
+
+        position = position + 1
+
+        seq = seq + 1
+
+    for one_prior in case.prior_messages:
+        prior_message = _one_message(one_prior, seq, origin_of)
+
+        messages[prior_message.message_id] = prior_message
+
+        seq = seq + 1
+
+    burst: list[ChatMessage] = []
+
+    for one_burst in case.burst:
+        burst_message = _one_message(one_burst, seq, origin_of)
+
+        messages[burst_message.message_id] = burst_message
+
+        burst.append(burst_message)
+
+        seq = seq + 1
+
+    open_questions: dict[UserId, OpenQuestion] = {}
+
+    if case.open_question is not None:
+        asked_of = make_user_id(case.open_question.asked_of)
+
+        burst_ids: set[MessageId] = set()
+
+        for one_burst_message in burst:
+            burst_ids.add(one_burst_message.message_id)
+
+        their_messages: list[MessageId] = []
+
+        for one_id in messages:
+            message_is_in_the_burst = one_id in burst_ids
+
+            if message_is_in_the_burst:
+                continue
+
+            if messages[one_id].sender == asked_of:
+                their_messages.append(one_id)
+
+        if len(their_messages) == 0:
+            no_message = f"{case.id} opens a question with {asked_of}, who said nothing before it"
+
+            raise ValueError(no_message)
+
+        expires_at = EVAL_INSTANT + timedelta(seconds=OPEN_QUESTION_TTL_SECONDS)
+
+        open_questions[asked_of] = OpenQuestion(
+            request_id=None,
+            message_ids=tuple(their_messages),
+            asked_at=EVAL_INSTANT,
+            expires_at=expires_at,
+        )
+
+    built = ChatState(
+        chat_id=EVAL_CHAT_ID,
+        version=0,
+        next_seq=make_seq(seq),
+        messages=messages,
+        requests=requests,
+        request_order=tuple(order),
+        attempts={},
+        started_at={},
+        results={},
+        open_questions=open_questions,
+        pending_posts={},
+        confirmed_posts={},
+        post_requests={},
+        bot_messages={},
+        settled_messages=frozenset(),
+        failure_reasons={},
+        failed_posts={},
+    )
+
+    return (built, tuple(burst))
+
+
+class ScoredCase(BaseModel):
+    """What one case's classification came out as, next to what a person said it should be."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    case_id: str
+
+    expected_kind: str
+
+    expected_target: str | None
+
+    actual_kind: str
+
+    actual_target: str | None
+
+    kind_matched: bool
+
+    target_matched: bool
+
+    decided_by: str
+
+    model_calls: int
+
+
+def _outcome_kind(outcome: IntakeOutcome) -> tuple[str, str | None]:
+    """Return one outcome's kind and target, with a clarification counted as its own kind.
+
+    A clarification is not one of the five kinds, and folding it into "chatter" would hide the
+    commonest way intake declines to guess. It is reported as ``clarify`` so a confusion table
+    shows it as the distinct answer it is.
+
+    Args:
+        outcome: What intake concluded.
+
+    Returns:
+        The kind and the target it names.
+    """
+    if isinstance(outcome, Clarify):
+        return (CLARIFY_KIND, None)
+
+    return (outcome.kind, outcome.target_request_id)
+
+
+async def score_one(
+    case: EvalCase,
+    model: ModelClient,
+    config: ClassifierConfig,
+) -> ScoredCase:
+    """Return one case's score, going through the rules first and the model only if they defer.
+
+    The rules are not bypassed. A burst the rules decide is a burst the model never sees in
+    production, so scoring it through the model would measure something the system does not do.
+
+    Args:
+        case: The labelled burst.
+        model: Where a classification comes from when the rules defer.
+        config: The classifier's tunables.
+
+    Returns:
+        The score.
+    """
+    state, burst = state_for(case)
+
+    rule_outcome = apply_rules(state, burst, IntakeConfig())
+
+    calls = 0
+
+    if isinstance(rule_outcome, RuleDecided):
+        decided_by = "rule"
+
+        actual_kind, actual_target = _outcome_kind(rule_outcome.decision)
+
+    else:
+        decided_by = "model"
+
+        request = build_classify_request(state, burst, config)
+
+        response = await model.create(request)
+
+        calls = 1
+
+        raw = parse_classify_response(response)
+
+        outcome = validate(raw, state, burst, rule_outcome.target_hint)
+
+        actual_kind, actual_target = _outcome_kind(outcome)
+
+    kind_matched = actual_kind == case.expected.kind
+
+    target_is_meaningful = case.expected.kind in TARGET_BEARING_KINDS
+
+    target_matched = True
+
+    if target_is_meaningful:
+        target_matched = actual_target == case.expected.target_request_id
+
+    scored = ScoredCase(
+        case_id=case.id,
+        expected_kind=case.expected.kind,
+        expected_target=case.expected.target_request_id,
+        actual_kind=actual_kind,
+        actual_target=actual_target,
+        kind_matched=kind_matched,
+        target_matched=target_matched,
+        decided_by=decided_by,
+        model_calls=calls,
+    )
+
+    return scored
+
+
+def render_report(scored: tuple[ScoredCase, ...], cases: tuple[EvalCase, ...], label: str) -> str:
+    """Return the eval report, with every miss printed next to the reason its case exists.
+
+    Args:
+        scored: Every case's score.
+        cases: The cases, for their reasons.
+        label: What this run was, which goes in the heading.
+
+    Returns:
+        The report, as markdown.
+    """
+    why_of: dict[str, str] = {}
+
+    for one_case in cases:
+        why_of[one_case.id] = one_case.why
+
+    total = len(scored)
+
+    kind_hits = 0
+
+    target_hits = 0
+
+    calls = 0
+
+    by_rule = 0
+
+    per_kind_total: dict[str, int] = {}
+
+    per_kind_hits: dict[str, int] = {}
+
+    confusion: dict[tuple[str, str], int] = {}
+
+    misses: list[ScoredCase] = []
+
+    for one in scored:
+        if one.kind_matched:
+            kind_hits = kind_hits + 1
+
+        if one.target_matched:
+            target_hits = target_hits + 1
+
+        calls = calls + one.model_calls
+
+        if one.decided_by == "rule":
+            by_rule = by_rule + 1
+
+        per_kind_total[one.expected_kind] = per_kind_total.get(one.expected_kind, 0) + 1
+
+        if one.kind_matched:
+            per_kind_hits[one.expected_kind] = per_kind_hits.get(one.expected_kind, 0) + 1
+
+        pair = (one.expected_kind, one.actual_kind)
+
+        confusion[pair] = confusion.get(pair, 0) + 1
+
+        if not one.kind_matched or not one.target_matched:
+            misses.append(one)
+
+    lines: list[str] = []
+
+    lines.append(f"# Intake eval \u2014 {label}")
+
+    lines.append("")
+
+    lines.append(f"- Cases: {total}")
+
+    lines.append(f"- Kind correct: {kind_hits}/{total} ({_percent(kind_hits, total)})")
+
+    lines.append(
+        f"- Target correct, over the kinds that carry one: {target_hits}/{total} "
+        f"({_percent(target_hits, total)})"
+    )
+
+    lines.append(f"- Decided by the rules, with no model call: {by_rule}/{total}")
+
+    lines.append(f"- Model calls spent: {calls}")
+
+    lines.append("")
+
+    lines.append("## Per expected kind")
+
+    lines.append("")
+
+    lines.append("| kind | correct | of | % |")
+
+    lines.append("| --- | --- | --- | --- |")
+
+    for one_kind in sorted(per_kind_total):
+        hits = per_kind_hits.get(one_kind, 0)
+
+        of = per_kind_total[one_kind]
+
+        lines.append(f"| {one_kind} | {hits} | {of} | {_percent(hits, of)} |")
+
+    lines.append("")
+
+    lines.append("## Confusion, expected against actual")
+
+    lines.append("")
+
+    lines.append("| expected | actual | cases |")
+
+    lines.append("| --- | --- | --- |")
+
+    for one_pair in sorted(confusion):
+        expected_kind, actual_kind = one_pair
+
+        marker = ""
+
+        if expected_kind != actual_kind:
+            marker = " \u2190"
+
+        lines.append(f"| {expected_kind} | {actual_kind}{marker} | {confusion[one_pair]} |")
+
+    lines.append("")
+
+    lines.append("## Misses")
+
+    lines.append("")
+
+    if len(misses) == 0:
+        lines.append("None.")
+
+    for one_miss in misses:
+        lines.append(f"### {one_miss.case_id}")
+
+        lines.append("")
+
+        lines.append(f"- Why the case exists: {why_of[one_miss.case_id]}")
+
+        lines.append(
+            f"- Expected `{one_miss.expected_kind}` target `{one_miss.expected_target}`, "
+            f"got `{one_miss.actual_kind}` target `{one_miss.actual_target}`, "
+            f"decided by the {one_miss.decided_by}s."
+        )
+
+        lines.append("")
+
+    report = "\n".join(lines) + "\n"
+
+    return report
+
+
+def _percent(part: int, whole: int) -> str:
+    """Return one share as a percentage, to one decimal.
+
+    Args:
+        part: The numerator.
+        whole: The denominator, which may be nought.
+
+    Returns:
+        The percentage, or a dash when there is nothing to divide.
+    """
+    if whole == 0:
+        return "-"
+
+    share = 100.0 * part / whole
+
+    rendered = f"{share:.1f}%"
+
+    return rendered

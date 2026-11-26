@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from chatagent.cli.eval_intake import EvalCase, load_cases
+from chatagent.cli.eval_intake import EXPECTABLE_KINDS, EvalCase, load_cases
 from chatagent.intake.classifier import KIND_VALUES
 
 EXPECTED_CASE_COUNT = 60
@@ -47,10 +47,13 @@ def test_every_case_explains_why_it_exists() -> None:
 
 
 def test_every_expected_kind_is_one_the_classifier_can_answer() -> None:
-    """A case expecting a kind the schema does not allow could never pass."""
+    """A case expecting an answer intake cannot give could never pass.
+
+    A clarification counts: ``validate`` can return one, so a case may expect one.
+    """
     for one_case in every_case():
-        assert one_case.expected.kind in KIND_VALUES, (
-            f"{one_case.id} expects {one_case.expected.kind!r}, which is not a kind"
+        assert one_case.expected.kind in EXPECTABLE_KINDS, (
+            f"{one_case.id} expects {one_case.expected.kind!r}, which intake cannot answer"
         )
 
 
@@ -61,7 +64,9 @@ def test_all_five_kinds_are_covered() -> None:
     for one_case in every_case():
         kinds_seen.add(one_case.expected.kind)
 
-    assert kinds_seen == set(KIND_VALUES), f"never expected: {set(KIND_VALUES) - kinds_seen}"
+    never_expected = set(KIND_VALUES) - kinds_seen
+
+    assert never_expected == set(), f"never expected: {never_expected}"
 
 
 def test_a_target_is_always_one_of_the_live_requests() -> None:
