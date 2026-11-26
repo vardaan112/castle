@@ -1,0 +1,211 @@
+"""Crash seeds: kill the process mid-step on a real file, rebuild from it, and check.
+
+The store is SQLite on a temp file rather than in memory, because the whole claim is that the log
+survives the process. An in-memory store would make a crash test that proves nothing: the state
+would come back because it never left.
+
+Two of the four boundaries are produced here. `before_append` raises instead of appending, so a
+step's events never land; `after_append` appends and then raises, so they land and none of their
+effects run. Those are the two sides of the only durable write the actor makes, and both come from
+replacing the store rather than from a hook in production code.
+
+What is asserted is what a crash can break that nothing else can, and nothing weaker: no
+`post_key` confirmed twice, the log at least as long as it was, and no invariant broken by
+recovery. Ack order is counted separately and `ACK_ORDER_MARKER` says why.
+"""
+
+import asyncio
+import os
+import pathlib
+
+import pytest
+
+from chatagent.sim.crash import CrashOutcome, run_crash_seed
+from chatagent.sim.timeline import EVERY_PROFILE, Profile
+
+GATE_CRASH_SEEDS = 60
+
+DEEP_CRASH_SEEDS = 500
+
+SEED_COUNT_VARIABLE = "CASTLE_CRASH_SEEDS"
+
+FIRST_SEED = 1
+
+BOUNDARIES_HERE = ("before_append", "after_append")
+
+
+def crash_seeds_to_run() -> int:
+    """Return how many crash seeds this run should cover.
+
+    Returns:
+        The count, from the environment or the gate's default.
+
+    Raises:
+        ValueError: If the variable is not a positive count, so a typo fails loudly rather than
+            quietly running one seed and reporting a pass.
+    """
+    written = os.environ.get(SEED_COUNT_VARIABLE, "")
+
+    if written == "":
+        return GATE_CRASH_SEEDS
+
+    count = int(written)
+
+    if count < 1:
+        bad_message = f"{SEED_COUNT_VARIABLE} must be a positive count, got {written!r}"
+
+        raise ValueError(bad_message)
+
+    return count
+
+
+def profile_for(seed: int) -> Profile:
+    """Return the profile one seed runs under, rotating through all three.
+
+    Args:
+        seed: The seed.
+
+    Returns:
+        The profile.
+    """
+    chosen = EVERY_PROFILE[seed % len(EVERY_PROFILE)]
+
+    return chosen
+
+
+def boundary_for(seed: int) -> str:
+    """Return the boundary one seed dies at, alternating between the two the store can produce.
+
+    Args:
+        seed: The seed.
+
+    Returns:
+        The boundary.
+    """
+    chosen = BOUNDARIES_HERE[seed % len(BOUNDARIES_HERE)]
+
+    return chosen
+
+
+@pytest.fixture(scope="module")
+def crash_directory(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
+    """Return one directory for the whole block's sqlite files.
+
+    Args:
+        tmp_path_factory: Pytest's module-scoped temp directory factory.
+
+    Returns:
+        The directory.
+    """
+    made = tmp_path_factory.mktemp("crash-seeds")
+
+    return made
+
+
+@pytest.fixture(scope="module")
+def crash_outcomes(crash_directory: pathlib.Path) -> tuple[CrashOutcome, ...]:
+    """Run the block of crash seeds **once** and share the outcomes with every test here.
+
+    Each assertion below reads the same run rather than repeating it. Four tests each calling the
+    driver meant 240 crash runs for 60 seeds' worth of information, and took the gate from 101 to
+    119 seconds against a 120-second budget.
+
+    Args:
+        crash_directory: Where the seeds' files go.
+
+    Returns:
+        Every outcome.
+    """
+    collected = asyncio.run(every_crash_outcome(crash_directory))
+
+    return collected
+
+
+def test_no_crash_seed_posts_a_key_twice(crash_outcomes: tuple[CrashOutcome, ...]) -> None:
+    """The failure a crash is most likely to cause, and the one the outbox exists to prevent.
+
+    A crash between `PostIntended` and `PostConfirmed` leaves a post the log says was intended and
+    cannot say was sent. The retry after recovery has to reach the **same** post rather than a
+    second one, and a member seeing one answer twice is the visible form of getting that wrong.
+    """
+    doubled: list[str] = []
+
+    for one in crash_outcomes:
+        if one.post_keys_posted != one.distinct_post_keys:
+            doubled.append(f"{one.boundary} seed {one.seed}: {one.post_keys_posted} posts")
+
+    assert doubled == [], "; ".join(doubled)
+
+
+def test_the_log_survives_every_crash(crash_outcomes: tuple[CrashOutcome, ...]) -> None:
+    """What "the log survived the process" means in a form that can fail.
+
+    The file after recovery holds at least what it held before: a crash may lose the step that was
+    in flight, which is the point of `before_append`, but it may never lose what was already
+    written.
+    """
+    shrunk: list[str] = []
+
+    for one in crash_outcomes:
+        if not one.states_match:
+            shrunk.append(
+                f"{one.boundary} seed {one.seed}: {one.version_before} -> {one.version_after}"
+            )
+
+    assert shrunk == [], "; ".join(shrunk)
+
+
+def test_recovery_breaks_no_invariant(crash_outcomes: tuple[CrashOutcome, ...]) -> None:
+    """Every invariant but the ack order holds over a log that spans two processes."""
+    broken: list[str] = []
+
+    for one in crash_outcomes:
+        if one.failure is not None:
+            broken.append(f"{one.boundary} seed {one.seed}: {one.failure}")
+
+    assert broken == [], "\n  ".join(broken)
+
+
+def test_the_crashes_really_happen(crash_outcomes: tuple[CrashOutcome, ...]) -> None:
+    """A crash suite where nothing crashed would pass every assertion above and mean nothing.
+
+    The chosen append is picked from the seed, so a short run can finish before reaching it. What
+    this holds is that a useful share of seeds really died, not that every one did.
+    """
+    crashed = 0
+
+    for one in crash_outcomes:
+        if one.crashed:
+            crashed = crashed + 1
+
+    assert crashed > 0, "no seed crashed, so this suite tested recovery from nothing"
+
+    enough = len(crash_outcomes) // 4
+
+    assert crashed >= enough, f"only {crashed} of {len(crash_outcomes)} seeds crashed"
+
+
+async def every_crash_outcome(directory: pathlib.Path) -> tuple[CrashOutcome, ...]:
+    """Run the block of crash seeds and return what each left behind.
+
+    Args:
+        directory: Where the seeds' files go, one file per seed.
+
+    Returns:
+        Every outcome.
+    """
+    collected: list[CrashOutcome] = []
+
+    for one_offset in range(crash_seeds_to_run()):
+        one_seed = FIRST_SEED + one_offset
+
+        one_outcome = await run_crash_seed(
+            one_seed,
+            profile_for(one_seed),
+            boundary_for(one_seed),  # pyright: ignore[reportArgumentType]
+            directory,
+        )
+
+        collected.append(one_outcome)
+
+    return tuple(collected)

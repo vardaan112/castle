@@ -33,7 +33,7 @@ from chatagent.domain.ids import ChatId, MessageId, make_chat_id, make_user_id
 from chatagent.domain.policy import OutboxConfig
 from chatagent.intake.debounce import ClockDebouncer
 from chatagent.intake.rules import IntakeConfig
-from chatagent.ports.event_store import StoredEvent
+from chatagent.ports.event_store import EventStore, StoredEvent
 from chatagent.sim.invariants import StepWatcher
 from chatagent.sim.oracle_intake import OracleIntake
 from chatagent.sim.rng import Rng
@@ -45,8 +45,10 @@ __all__ = [
     "SIM_START",
     "SeedFailure",
     "SeedRun",
+    "chat_ids_of",
     "repro_command",
     "run_seed",
+    "settle_until_quiet",
 ]
 
 SIM_START = datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
@@ -205,7 +207,7 @@ def _worker_failures_of(timeline: Timeline) -> dict[str, tuple[ScriptedFailure, 
     return built
 
 
-def _chat_ids_of(timeline: Timeline) -> dict[str, ChatId]:
+def chat_ids_of(timeline: Timeline) -> dict[str, ChatId]:
     """Return a chat id for every chat the timeline names.
 
     Args:
@@ -222,7 +224,7 @@ def _chat_ids_of(timeline: Timeline) -> dict[str, ChatId]:
     return mapped
 
 
-async def _settle(clock: FakeClock, registry: ActorRegistry) -> bool:
+async def settle_until_quiet(clock: FakeClock, registry: ActorRegistry) -> bool:
     """Advance time until every chat has nothing left to do.
 
     Args:
@@ -272,7 +274,7 @@ async def _settle(clock: FakeClock, registry: ActorRegistry) -> bool:
 
 
 async def _first_broken_invariant(
-    store: MemoryEventStore,
+    store: EventStore,
     registry: ActorRegistry,
     chat_ids: dict[str, ChatId],
     watchers: dict[ChatId, StepWatcher],
@@ -358,7 +360,7 @@ def _peak_workers_in(stored: Sequence[StoredEvent]) -> int:
 async def _drain_and_finish(
     clock: FakeClock,
     registry: ActorRegistry,
-    store: MemoryEventStore,
+    store: EventStore,
     chat_ids: dict[str, ChatId],
     watchers: dict[ChatId, StepWatcher],
     seed: int,
@@ -382,7 +384,7 @@ async def _drain_and_finish(
     Returns:
         The failure, or None when everything holds.
     """
-    settled = await _settle(clock, registry)
+    settled = await settle_until_quiet(clock, registry)
 
     first_chat = chat_ids[sorted(chat_ids)[0]]
 
@@ -433,28 +435,47 @@ async def _drain_and_finish(
     return None
 
 
-async def run_seed(seed: int, profile: Profile, noise: float = NO_NOISE) -> SeedRun:
+async def run_seed(
+    seed: int,
+    profile: Profile,
+    noise: float = NO_NOISE,
+    store: EventStore | None = None,
+    ids_seed: int | None = None,
+) -> SeedRun:
     """Run one seed to the end, checking every invariant after every message.
 
     Args:
         seed: Which run to generate and replay.
         profile: How busy the chat is.
         noise: The share of bursts the classifier gets wrong.
+        store: The log to append to, or None for a fresh in-memory one. The crash driver passes a
+            store over a real file, and one that stops working at a chosen append, which is how a
+            crash is produced without a hook in production code.
+        ids_seed: What to seed the id generator with, or None to use ``seed``. A restarted process
+            mints fresh ids, so the half of a crash run that comes after the crash needs its own
+            stream: reusing the first half's would mint event ids the log already holds, and the
+            store would refuse them as the duplicates they are.
 
     Returns:
         What the seed left behind, including the first invariant that broke.
     """
     timeline = generate(seed, profile)
 
-    chat_ids = _chat_ids_of(timeline)
+    chat_ids = chat_ids_of(timeline)
 
     clock = FakeClock(SIM_START)
 
     gateway = MemoryGateway(clock)
 
-    store = MemoryEventStore()
+    if store is None:
+        store = MemoryEventStore()
 
-    ids = SeededIdGen(seed)
+    id_stream = seed
+
+    if ids_seed is not None:
+        id_stream = ids_seed
+
+    ids = SeededIdGen(id_stream)
 
     noise_rng: Rng | None = None
 

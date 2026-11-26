@@ -37,4 +37,4 @@ check: lint type imports test coverage
 ci: check
 
 sim:
-	CASTLE_SIM_SEEDS=2000 uv run pytest tests/sim/ -q --no-cov -p no:randomly
+	CASTLE_SIM_SEEDS=2000 CASTLE_CRASH_SEEDS=500 uv run pytest tests/sim/ -q --no-cov -p no:randomly

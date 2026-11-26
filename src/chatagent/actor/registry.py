@@ -448,6 +448,30 @@ class ActorRegistry:
 
         self._collaborators.debouncer.detach(chat_id)
 
+    async def recover_every_chat(self) -> int:
+        """Build an actor for every chat the store already holds, so each one recovers.
+
+        Without this, a new registry after a crash recovers a chat only when somebody speaks in it
+        again: actors are built on the way to routing a message, so a chat whose request was
+        RUNNING when the process died would sit in RUNNING until the next thing anybody said. The
+        work was already paid for and nobody is coming to claim it.
+
+        Each actor is built the same way routing builds one, so ``restore`` queues the ``Recover``
+        and the loop carries it out. Calling this twice is harmless: a chat that already has an
+        actor keeps it.
+
+        Returns:
+            How many actors exist after this, which is how many chats the store knows.
+        """
+        known = await self._store.chats()
+
+        for one_chat_id in sorted(known):
+            await self._actor_for_routing(one_chat_id)
+
+        recovered = len(self._actors)
+
+        return recovered
+
     async def _actor_for_routing(self, chat_id: ChatId) -> ChatActor:
         """Return the actor that owns one chat, building and starting it the first time.
 
