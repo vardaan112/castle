@@ -14,13 +14,23 @@ import pytest
 
 from chatagent.actor.chat_actor import (
     ChatActor,
+    ChatContext,
     Debouncer,
     InputSink,
     IntakeRunner,
     SlotManager,
+    SteerSink,
 )
 from chatagent.actor.decide import ActorConfig
-from chatagent.actor.inputs import ActorInput, BurstClosed, Incoming, IntakeResolved
+from chatagent.actor.effects import StartWorker, SteerWorker
+from chatagent.actor.inputs import (
+    ActorInput,
+    BurstClosed,
+    Incoming,
+    IntakeResolved,
+    WorkerErrored,
+    WorkerReported,
+)
 from chatagent.actor.registry import (
     ActorRegistry,
     ChatCollaborators,
@@ -90,6 +100,49 @@ MAX_DRAIN_ROUNDS = 400
 NOTHING_PENDING = 0
 
 ONLY_THE_WORKER = 1
+
+
+class CountingWorkers:
+    """A worker runner that wraps a real one and counts the shutdowns it is asked for."""
+
+    def __init__(self, inner: FakeWorkerRunner) -> None:
+        """Wrap a runner that answers every run this one is asked for.
+
+        Args:
+            inner: The runner doing the work.
+        """
+        self._inner = inner
+
+        self.closes = 0
+
+    async def run(self, start: StartWorker, context: ChatContext) -> WorkerReported | WorkerErrored:
+        """Run one worker through the wrapped runner.
+
+        Args:
+            start: The run to make.
+            context: What the chat looks like around the request.
+
+        Returns:
+            Whatever the wrapped runner reported.
+        """
+        reported = await self._inner.run(start, context)
+
+        return reported
+
+    def steer(self, steer: SteerWorker, applied: SteerSink) -> None:
+        """Hand a steer to the wrapped runner.
+
+        Args:
+            steer: The amendment to hand over.
+            applied: Called when a run really takes it.
+        """
+        self._inner.steer(steer, applied)
+
+    async def aclose(self) -> None:
+        """Count the shutdown the registry asked for."""
+        self.closes = self.closes + 1
+
+        await self._inner.aclose()
 
 
 class ExplodingIntakeError(Exception):
@@ -1997,3 +2050,31 @@ async def test_restoring_an_actor_that_is_already_running_is_refused() -> None:
     assert actor.version > NEW_CHAT_VERSION, "the state it had was left alone"
 
     await harness.aclose()
+
+
+async def test_shutting_the_registry_down_closes_the_worker_runner_too() -> None:
+    """A runner's tool cache outlives the requests that filled it, so somebody must close it.
+
+    The cache's key names the tool, the arguments and the bucket and not the chat, so one cache
+    serves every chat and a per-chat teardown must not cancel its fetches. That leaves the
+    registry's own shutdown as the only safe place, and this is the test that it really reaches
+    there: before it, the method existed with no caller anywhere under ``src/``.
+    """
+    harness = Harness()
+
+    counting = CountingWorkers(harness.workers)
+
+    harness.collaborators = ChatCollaborators(
+        intake=harness.fake_intake,
+        workers=counting,
+        slots=harness.slots,
+        debouncer=harness.debouncer,
+    )
+
+    harness.registry = harness.build_registry()
+
+    assert counting.closes == 0
+
+    await harness.aclose()
+
+    assert counting.closes == 1, "the registry came down without closing the worker runner"

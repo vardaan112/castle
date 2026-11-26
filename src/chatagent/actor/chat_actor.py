@@ -192,6 +192,16 @@ class WorkerRunner(Protocol):
         """
         ...
 
+    async def aclose(self) -> None:
+        """Stop work nobody is waiting for any more, once the whole process is coming down.
+
+        This is deliberately **not** per chat. A runner's tool cache is one object across every
+        chat, because its key names the tool, the arguments and the bucket and not the chat, so a
+        teardown of one chat that cancelled in-flight fetches would cancel another chat's work.
+        Only the registry's own shutdown may call this.
+        """
+        ...
+
 
 @runtime_checkable
 class Debouncer(Protocol):

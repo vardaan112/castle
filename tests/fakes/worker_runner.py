@@ -95,6 +95,10 @@ class ModelWorkerRunner:
 
         return errored
 
+    async def aclose(self) -> None:
+        """Cancel the fetches the shared cache still has running."""
+        await self._worker.aclose()
+
     def steer(self, steer: SteerWorker, applied: SteerSink) -> None:
         """Put one amendment in every named run's queue, for its next tool boundary.
 

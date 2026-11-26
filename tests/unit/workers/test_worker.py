@@ -39,7 +39,15 @@ from chatagent.ports.model import (
     ToolResultBlock,
 )
 from chatagent.workers.cache import ToolCache
-from chatagent.workers.tools import TOOL_DEFINITIONS, TOOL_SPECS, ToolOutcome, ToolRunner
+from chatagent.workers.tools import (
+    QUOTE_BUCKET_SECONDS,
+    QUOTE_TTL_SECONDS,
+    TOOL_DEFINITIONS,
+    TOOL_SPECS,
+    QuoteInput,
+    ToolOutcome,
+    ToolRunner,
+)
 from chatagent.workers.worker import (
     CONTEXT_HEADING,
     DEFAULT_BUDGETS,
@@ -1558,3 +1566,43 @@ async def test_the_runner_reports_a_failure_in_the_actors_own_shape() -> None:
     assert errored.retry_after == 3.0
 
     assert errored.attempt == 1
+
+
+async def test_closing_a_worker_cancels_the_fetches_its_cache_still_has_running() -> None:
+    """The registry's shutdown reaches the cache through here, and nowhere else does.
+
+    A fetch outlives the caller that started it on purpose, so one request's cancellation cannot
+    take another request's wait down with it. That leaves the last fetch of a closing process
+    running with nobody to read it. Before this, ``cancel_in_flight`` had no caller anywhere under
+    ``src/`` at all, which an audit recorded as a limit accepted on the strength of an exit nothing
+    wired.
+    """
+    parts = parts_for((), 0.0)
+
+    async def never_finishes() -> str:
+        await parts.clock.sleep(A_LONG_FETCH)
+
+        return "too late"
+
+    waiting = asyncio.ensure_future(
+        parts.cache.get_or_fetch(
+            tool="get_quote",
+            args=QuoteInput(ticker="NVDA"),
+            as_of=CLOCK_START,
+            ttl_seconds=QUOTE_TTL_SECONDS,
+            bucket_seconds=QUOTE_BUCKET_SECONDS,
+            fetch=never_finishes,
+        )
+    )
+
+    await parts.clock.run_until_idle()
+
+    asked_count = await parts.worker.aclose()
+
+    assert asked_count == 1, "the worker closed without asking its cache to stop"
+
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+
+A_LONG_FETCH = 3600.0

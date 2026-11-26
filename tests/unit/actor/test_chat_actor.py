@@ -390,6 +390,9 @@ class CrashingWorkers:
 
         return await self._inner.run(start, context)
 
+    async def aclose(self) -> None:
+        """Hold nothing to cancel."""
+
     def steer(self, steer: SteerWorker, applied: SteerSink) -> None:
         """Pass a steer on to the runner underneath, which is what the protocol asks for.
 
@@ -1742,6 +1745,9 @@ class SlowToDieWorkers:
             raise
 
         raise AssertionError("this worker is only ever cancelled")
+
+    async def aclose(self) -> None:
+        """Hold nothing to cancel."""
 
     def steer(self, steer: SteerWorker, applied: SteerSink) -> None:
         """Ignore a steer: this worker is only ever cancelled, so it reads nothing.

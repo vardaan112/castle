@@ -201,6 +201,9 @@ class FakeWorkerRunner:
 
         return reported
 
+    async def aclose(self) -> None:
+        """Hold nothing to cancel: this runner has no cache."""
+
     def steer(self, steer: SteerWorker, applied: SteerSink) -> None:
         """Take one amendment into every named run that is still spending its time.
 

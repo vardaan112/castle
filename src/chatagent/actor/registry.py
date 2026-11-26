@@ -343,6 +343,8 @@ class ActorRegistry:
 
         await self._close_one_collaborator(self._collaborators.slots.aclose())
 
+        await self._close_one_collaborator(self._collaborators.workers.aclose())
+
     async def _route_forever(self, stream: AsyncIterator[InboundMessage]) -> None:
         """Route every message the platform delivers until this task is cancelled.
 

@@ -795,6 +795,22 @@ class Worker:
 
         self._steer_queues: dict[WorkerId, SteerQueue] = {}
 
+    async def aclose(self) -> int:
+        """Cancel every fetch still running, for a process that is coming down.
+
+        A fetch deliberately outlives the caller that started it, so one request's cancellation
+        cannot take another request's wait down with it. That leaves the last fetch of a closing
+        process running with nobody to read it, which is what this is for. It is **not** safe per
+        chat: the cache's key names the tool, the arguments and the bucket, not the chat, so one
+        object serves every chat and cancelling here would reach another chat's work.
+
+        Returns:
+            How many fetches were asked to stop.
+        """
+        asked_count = self._cache.cancel_in_flight()
+
+        return asked_count
+
     def steer(self, worker_id: WorkerId, spec: RequestSpec, revision: Revision) -> bool:
         """Hand an amendment to a running worker, for its next tool boundary.
 
