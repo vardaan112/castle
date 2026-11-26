@@ -20,6 +20,7 @@ from chatagent.domain.requests import CostClass, RequestSpec
 
 __all__ = [
     "NO_DELAY",
+    "AckMessage",
     "CancelWorkers",
     "Debounce",
     "Deliver",
@@ -122,6 +123,22 @@ class SteerWorker:
 
 
 @dataclass(frozen=True)
+class AckMessage:
+    """Tell the platform one inbound message is durably recorded and may be forgotten.
+
+    It is an effect rather than something the actor does inline, so it runs **after** the append
+    like every other effect. That ordering is the whole safety argument for at-least-once
+    delivery: a crash between the append and the ack redelivers a message the log already holds,
+    and ingest drops it by id, while a crash between an ack and the append would lose it.
+
+    A duplicate is acked too. A redelivered message the chat already holds is dropped by the fold,
+    and if that drop skipped the ack the message would be handed back on every restart for ever.
+    """
+
+    message_id: MessageId
+
+
+@dataclass(frozen=True)
 class Deliver:
     """Send the posts the log now says are pending, one at a time, until they are gone.
 
@@ -145,6 +162,7 @@ type Effect = (
     | CancelWorkers
     | SteerWorker
     | Deliver
+    | AckMessage
     | WakeAt
 )
 """One thing the actor should do after this step's events are appended.

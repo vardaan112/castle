@@ -6,6 +6,7 @@ import pytest
 
 from chatagent.actor.effects import (
     NO_DELAY,
+    AckMessage,
     CancelWorkers,
     Debounce,
     Deliver,
@@ -27,6 +28,7 @@ from tests.builders import make_chat_message, make_request_spec
 NOW = datetime(2026, 6, 1, tzinfo=UTC)
 
 EFFECT_CLASSES = [
+    AckMessage,
     Debounce,
     RunIntakeModel,
     RequestSlot,
@@ -38,6 +40,7 @@ EFFECT_CLASSES = [
 ]
 
 EXPECTED_FIELDS: list[tuple[type[Any], list[str]]] = [
+    (AckMessage, ["message_id"]),
     (Debounce, ["message"]),
     (RunIntakeModel, ["message_ids", "target_hint"]),
     (RequestSlot, ["request_id", "cost_class", "delay_s"]),
@@ -69,6 +72,7 @@ def one_of_each() -> list[Effect]:
     )
 
     every_effect: list[Effect] = [
+        AckMessage(message_id=make_message_id("msg-0")),
         Debounce(message=message),
         RunIntakeModel(message_ids=(make_message_id("msg-0"),), target_hint=None),
         RequestSlot(request_id=make_request_id("req-1"), cost_class="quick"),
@@ -132,7 +136,7 @@ def test_a_slot_defaults_to_no_delay() -> None:
 
 
 def test_the_union_names_every_effect_class_and_nothing_else() -> None:
-    """A ninth effect nobody added to the union would be one the actor never runs."""
+    """An effect nobody added to the union would be one the actor never runs."""
     union_members = list(get_args(Effect.__value__))
 
     assert sorted(one.__name__ for one in union_members) == sorted(

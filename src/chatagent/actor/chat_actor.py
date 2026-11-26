@@ -43,6 +43,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from chatagent.actor.decide import ActorConfig, Step, decide
 from chatagent.actor.effects import (
+    AckMessage,
     CancelWorkers,
     Debounce,
     Deliver,
@@ -442,6 +443,8 @@ class ChatActor:
         self._worker_tasks: dict[WorkerId, asyncio.Task[None]] = {}
 
         self._intake_tasks: dict[tuple[MessageId, ...], asyncio.Task[None]] = {}
+
+        self._ack_tasks: set[asyncio.Task[None]] = set()
 
         self._delivery_task: asyncio.Task[None] | None = None
 
@@ -939,7 +942,31 @@ class ChatActor:
 
             return
 
+        if isinstance(effect, AckMessage):
+            self._start_ack(effect)
+
+            return
+
         self._set_the_wake(effect)
+
+    def _start_ack(self, effect: AckMessage) -> None:
+        """Tell the platform one message is recorded, in a task of its own.
+
+        It runs detached rather than awaited because an ack is the one call whose failure costs
+        nothing: delivery is at least once, so a lost ack means the message is handed back after a
+        restart and dropped by id. Blocking the actor's step on it would make a slow platform slow
+        the chat, to protect against a duplicate the system already absorbs.
+
+        Args:
+            effect: The message to ack.
+        """
+        coroutine = self._gateway.ack(effect.message_id)
+
+        task = asyncio.create_task(coroutine)
+
+        self._ack_tasks.add(task)
+
+        task.add_done_callback(self._ack_tasks.discard)
 
     def _start_intake(self, effect: RunIntakeModel) -> None:
         """Run the classifier over one burst as a supervised task.

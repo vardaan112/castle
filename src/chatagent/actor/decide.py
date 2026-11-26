@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 
 from chatagent.actor.effects import (
     NO_DELAY,
+    AckMessage,
     CancelWorkers,
     Debounce,
     Deliver,
@@ -1252,6 +1253,10 @@ def _on_incoming(run: _Run, actor_input: Incoming, now: datetime, ids: IdGen) ->
     refuses the second as the duplicate it is, so the duplicate is answered here instead of
     becoming an append that cannot be made.
 
+    **The duplicate is still acked.** Delivery is at least once, so a redelivered message the log
+    already holds is the ordinary case after a crash; a drop that skipped the ack would leave the
+    gateway handing that message back on every restart for ever.
+
     Args:
         run: The step being decided.
         actor_input: The delivered message.
@@ -1263,6 +1268,8 @@ def _on_incoming(run: _Run, actor_input: Incoming, now: datetime, ids: IdGen) ->
     message_is_known = inbound.message_id in run.state.messages
 
     if message_is_known:
+        run.add_effect(AckMessage(message_id=inbound.message_id))
+
         return
 
     stamped = ChatMessage(
@@ -1284,6 +1291,8 @@ def _on_incoming(run: _Run, actor_input: Incoming, now: datetime, ids: IdGen) ->
     )
 
     run.add_event(received)
+
+    run.add_effect(AckMessage(message_id=inbound.message_id))
 
     run.add_effect(Debounce(message=stamped))
 

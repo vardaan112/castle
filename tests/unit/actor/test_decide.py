@@ -18,6 +18,7 @@ from chatagent.actor.decide import (
     decide,
 )
 from chatagent.actor.effects import (
+    AckMessage,
     CancelWorkers,
     Debounce,
     Deliver,
@@ -265,7 +266,7 @@ def test_an_incoming_message_asks_for_its_senders_window() -> None:
 
     step = run(scenario.state, Incoming(message=inbound))
 
-    assert effect_types(step) == ["Debounce"]
+    assert effect_types(step) == ["AckMessage", "Debounce"]
 
 
 def test_a_message_delivered_twice_is_received_once() -> None:
@@ -285,7 +286,63 @@ def test_a_message_delivered_twice_is_received_once() -> None:
 
     assert event_types(step) == []
 
-    assert effect_types(step) == []
+    assert effect_types(step) == ["AckMessage"], (
+        "a duplicate must still be acked, or the gateway hands it back on every restart for ever"
+    )
+
+
+def test_a_duplicate_is_acked_for_the_message_it_duplicates() -> None:
+    """The ack has to name the redelivered id, not some other message of the chat.
+
+    Acking the wrong id would leave the real duplicate unacked and forget a message that was
+    never redelivered, so the fault would be two mistakes rather than one.
+    """
+    scenario = chat_with_messages(2, ALICE)
+
+    inbound = make_inbound_message(
+        message_id="msg-1",
+        chat_id=CHAT_ID,
+        sender=ALICE,
+        text="how did NVDA do?",
+        reply_to=None,
+        received_at=START,
+    )
+
+    step = run(scenario.state, Incoming(message=inbound))
+
+    acks: list[str] = []
+
+    for one_effect in step.effects:
+        if isinstance(one_effect, AckMessage):
+            acks.append(one_effect.message_id)
+
+    assert acks == ["msg-1"]
+
+
+def test_a_new_message_is_acked_as_well_as_recorded() -> None:
+    """The ordinary case: the ack is an effect, so it runs after the append rather than before.
+
+    That ordering is the whole safety argument for at-least-once delivery. Acking first would turn
+    a crash in the gap into a lost question instead of a duplicate the fold drops.
+    """
+    scenario = chat_with_messages(0, ALICE)
+
+    inbound = make_inbound_message(
+        message_id="msg-fresh",
+        chat_id=CHAT_ID,
+        sender=ALICE,
+        text="what's the price of NVDA?",
+        reply_to=None,
+        received_at=START,
+    )
+
+    step = run(scenario.state, Incoming(message=inbound))
+
+    assert event_types(step) == ["MessageReceived"]
+
+    assert "AckMessage" in effect_types(step)
+
+    assert "Debounce" in effect_types(step)
 
 
 def test_a_closed_burst_is_collected_then_sent_to_the_model() -> None:
