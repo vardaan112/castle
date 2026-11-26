@@ -165,12 +165,32 @@ LOGGED_EVENT_TYPES = (
 )
 """The event types the log section shows: every decision the chat itself cannot show.
 
-Messages, bursts, intake decisions and the three post events are left out. The first three are
-already visible as chat lines and the post events are visible as the posts they produced, so
-listing them would bury the one line a reader is looking for.
+What is left out is named in ``UNLOGGED_EVENT_TYPES`` rather than described here, because this
+docstring described it wrongly for two parts: it said intake decisions and all three post events
+were left out, while ``IntakeDecided`` and ``PostFailed`` have been in this list throughout, and
+it was silent about ``FastTakeReady`` and ``ToolCalled``.
 
 The three clarification events are in because the chat shows only their posts: a question and the
 notice that drops it look alike from the transcript, and an answer has no post at all.
+"""
+
+UNLOGGED_EVENT_TYPES = (
+    "MessageReceived",
+    "BurstCollected",
+    "PostIntended",
+    "PostConfirmed",
+    "FastTakeReady",
+    "ToolCalled",
+)
+"""The event types the log section deliberately omits, each because it is already on the page.
+
+A message and a burst are the chat lines above. ``PostIntended`` and ``PostConfirmed`` are the
+posts themselves, and ``PostFailed`` is logged because a post that never arrived leaves no line to
+read. ``FastTakeReady`` is the ``:fast`` post. ``ToolCalled`` has the tools section of its own.
+
+This exists to be checked against the event union rather than to be read: an event type in neither
+tuple is one a golden would never show, and the test that holds the two tuples to the union is what
+makes a new event type a decision instead of an omission.
 """
 
 

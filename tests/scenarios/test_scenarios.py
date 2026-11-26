@@ -50,8 +50,10 @@ from tests.builders import (
 )
 from tests.scenarios import runner
 from tests.scenarios.runner import (
+    LOGGED_EVENT_TYPES,
     SCENARIO_CHAT,
     SCENARIO_START,
+    UNLOGGED_EVENT_TYPES,
     ScenarioRun,
     check_golden,
     golden_path,
@@ -76,6 +78,7 @@ from tests.scenarios.test_steering_scenarios import (
 from tests.scenarios.test_worker_scenarios import (
     EVERY_SCENARIO as EVERY_WORKER_SCENARIO,
 )
+from tests.unit.domain.test_events import union_member_names_of_event
 
 NVDA_PRICE = "what's the price of NVDA?"
 
@@ -1182,3 +1185,28 @@ async def test_a_plain_question_depends_on_nothing() -> None:
     second_id = request_from(run, "q2")
 
     assert run.state.requests[second_id].depends_on == frozenset()
+
+
+def test_every_event_type_is_either_logged_or_deliberately_not() -> None:
+    """A new event type must be a decision about the goldens, not an omission from them.
+
+    The log section is curated, which is right: a golden that showed every event would bury the one
+    line a reader came for. But a curated list with nothing holding it to the union is a list that
+    silently stops covering the union, and this repo guards every other enumeration that way.
+    """
+    union_names = sorted(union_member_names_of_event())
+
+    accounted: list[str] = []
+
+    for one_name in LOGGED_EVENT_TYPES:
+        accounted.append(one_name)
+
+    for one_name in UNLOGGED_EVENT_TYPES:
+        accounted.append(one_name)
+
+    assert sorted(accounted) == union_names, (
+        "an event type is in neither LOGGED_EVENT_TYPES nor UNLOGGED_EVENT_TYPES, "
+        "so no golden would ever show it and nothing said that was meant"
+    )
+
+    assert len(accounted) == len(set(accounted)), "an event type is in both tuples"
