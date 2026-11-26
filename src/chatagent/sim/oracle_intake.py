@@ -13,13 +13,18 @@ widening of the part brief's wording. ``decide`` is still what rules on the targ
 a follow-up request and cancelled or failed becomes a new question.
 """
 
+from collections.abc import Mapping
+
 from chatagent.actor.inputs import IntakeResolved
 from chatagent.domain.chat_state import ChatState, request_for_platform_message
 from chatagent.domain.decisions import IntakeDecision
+from chatagent.domain.fields import evolve
 from chatagent.domain.ids import MessageId, RequestId, Seq, UserId
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import MAX_TICKERS, CostClass, Ticker
 from chatagent.ports.ids import IdGen
+from chatagent.sim.rng import Rng
+from chatagent.sim.timeline import CHATTER_LINES, PRONOUN_LINES
 
 __all__ = [
     "AND_PREFIX",
@@ -28,6 +33,8 @@ __all__ = [
     "KNOWN_TICKERS",
     "QUICK_PHRASES",
     "OracleIntake",
+    "applicable_to",
+    "perturbed",
 ]
 
 KNOWN_TICKERS: tuple[Ticker, ...] = ("NVDA", "AMD", "AAPL", "MSFT", "QQQ", "SPY", "TSM", "INTC")
@@ -57,6 +64,17 @@ QUICK_COST: CostClass = "quick"
 MEDIUM_COST: CostClass = "medium"
 
 NO_QUESTION = ""
+
+NO_NOISE = 0.0
+
+ALL_NOISE = 1.0
+
+NEXT_COST_CLASS: Mapping[CostClass, CostClass] = {
+    "quick": "medium",
+    "medium": "deep",
+    "deep": "quick",
+}
+"""What a misread cost class becomes, so a wrong budget and a wrong duration both get exercised."""
 
 
 def _burst_text(burst: tuple[ChatMessage, ...]) -> str:
@@ -311,15 +329,43 @@ def _burst_of(state: ChatState, message_ids: tuple[MessageId, ...]) -> tuple[Cha
 class OracleIntake:
     """Classifies a burst by three rules, so a scenario's outcome is predictable by reading it."""
 
-    def __init__(self, ids: IdGen) -> None:
+    def __init__(self, ids: IdGen, noise: float = NO_NOISE, rng: Rng | None = None) -> None:
         """Start a classifier that mints a call id for every decision it makes.
 
         Args:
             ids: Where each decision's model call id comes from.
+            noise: The share of bursts to misclassify, from nought to one. A real classifier is
+                wrong sometimes, and every invariant has to hold anyway, so a simulation that
+                could only run a perfect classifier would be testing the easy half.
+            rng: Where a misclassification's choices come from, required once noise is above
+                nought so that a failing seed can be replayed exactly.
+
+        Raises:
+            ValueError: If noise is outside nought to one, or is above nought with no generator.
         """
+        noise_is_out_of_range = noise < NO_NOISE or noise > ALL_NOISE
+
+        if noise_is_out_of_range:
+            range_message = f"noise must be between {NO_NOISE} and {ALL_NOISE}, got {noise}"
+
+            raise ValueError(range_message)
+
+        noise_without_a_generator = noise > NO_NOISE and rng is None
+
+        if noise_without_a_generator:
+            unseeded_message = "noise needs a seeded Rng, or a failing seed could not be replayed"
+
+            raise ValueError(unseeded_message)
+
         self._ids = ids
 
+        self._noise = noise
+
+        self._rng = rng
+
         self.decisions: list[IntakeDecision] = []
+
+        self.misclassified: list[tuple[IntakeDecision, IntakeDecision]] = []
 
     async def run(
         self,
@@ -342,7 +388,9 @@ class OracleIntake:
         """
         burst = _burst_of(state, message_ids)
 
-        decision = self._decide_about(state, burst)
+        truth = self._decide_about(state, burst)
+
+        decision = self._with_noise(truth, burst)
 
         self.decisions.append(decision)
 
@@ -353,6 +401,44 @@ class OracleIntake:
         )
 
         return resolved
+
+    def _with_noise(self, truth: IntakeDecision, burst: tuple[ChatMessage, ...]) -> IntakeDecision:
+        """Return the decision a noisy classifier would give instead, or the true one.
+
+        Every perturbation below is a decision the system must cope with, not one it may reject:
+        each is structurally valid, so what is being tested is the actor's handling of a wrong
+        answer rather than its handling of a malformed one. A classifier that invented an illegal
+        decision would be a different fault, and the actor's own guards already cover it.
+
+        Args:
+            truth: What this burst really is.
+            burst: The messages, for text a perturbation may need.
+
+        Returns:
+            The decision to act on.
+        """
+        if self._rng is None:
+            return truth
+
+        misclassify = self._rng.chance(self._noise)
+
+        if not misclassify:
+            return truth
+
+        choices = applicable_to(truth)
+
+        nothing_applies = len(choices) == 0
+
+        if nothing_applies:
+            return truth
+
+        chosen = self._rng.pick(choices)
+
+        wrong = perturbed(truth, chosen, burst)
+
+        self.misclassified.append((truth, wrong))
+
+        return wrong
 
     def _decide_about(self, state: ChatState, burst: tuple[ChatMessage, ...]) -> IntakeDecision:
         """Return what this burst is about.
@@ -380,6 +466,21 @@ class OracleIntake:
             return nothing_to_read
 
         text = _burst_text(burst)
+
+        burst_is_small_talk = _is_small_talk(text)
+
+        if burst_is_small_talk:
+            small_talk = IntakeDecision(
+                kind=CHATTER_KIND,
+                target_request_id=None,
+                standalone_question=NO_QUESTION,
+                tickers=(),
+                depends_on=frozenset(),
+                cost_class=MEDIUM_COST,
+                confidence=HIGH_CONFIDENCE,
+            )
+
+            return small_talk
 
         tickers = tickers_in(text)
 
@@ -425,3 +526,140 @@ class OracleIntake:
         )
 
         return question
+
+
+def applicable_to(truth: IntakeDecision) -> list[str]:
+    """Return the misreadings that would really change one decision.
+
+    Choosing from all four regardless of the decision made ``noise`` mean less than it said: half
+    of every draw was a no-op, because losing a target that is already absent and ignoring a burst
+    that is already chatter both leave the decision alone. Measured over forty seeds of the busy
+    profile, 48% of perturbations changed nothing, so a nominal noise of one in ten misclassified
+    about one in twenty. Choosing only from what applies makes the number honest.
+
+    Args:
+        truth: What the burst really is.
+
+    Returns:
+        The names of the misreadings that would change it, which may be empty.
+    """
+    applicable: list[str] = ["wrong_cost"]
+
+    burst_is_already_chatter = truth.kind == CHATTER_KIND
+
+    if burst_is_already_chatter:
+        applicable.append("invent_work")
+
+    if not burst_is_already_chatter:
+        applicable.append("ignore")
+
+    has_a_target = truth.target_request_id is not None
+
+    if has_a_target:
+        applicable.append("lose_target")
+
+    return applicable
+
+
+def _is_small_talk(text: str) -> bool:
+    """Return whether a burst is talk rather than work.
+
+    Without this the oracle called every non-empty burst work, so a timeline's chatter and its
+    pronoun-only lines all became requests. That cost the simulation two of its seven labels and
+    left ``check_chatter_is_silent`` with nothing to check, since nothing was ever silent.
+
+    The lines come from ``timeline`` rather than being restated, because the module's whole premise
+    is that a classifier reading the words and one reading the label agree by construction. A
+    second copy here would be a second thing to keep in step.
+
+    A pronoun-only line counts as talk: on its own it resolves to nothing, and the real classifier
+    answers one with a clarification rather than a request. The simulation has no clarification to
+    give, so silence is the closest honest answer.
+
+    Args:
+        text: The burst's whole text.
+
+    Returns:
+        Whether this is small talk.
+    """
+    trimmed = text.strip().lower()
+
+    for one_line in CHATTER_LINES:
+        if trimmed == one_line:
+            chatter_matched = True
+
+            return chatter_matched
+
+    for one_line in PRONOUN_LINES:
+        if trimmed == one_line:
+            pronoun_matched = True
+
+            return pronoun_matched
+
+    nothing_matched = False
+
+    return nothing_matched
+
+
+def perturbed(truth: IntakeDecision, how: str, burst: tuple[ChatMessage, ...]) -> IntakeDecision:
+    """Return one named misreading of a decision.
+
+    Args:
+        truth: What the burst really is.
+        how: Which misreading to apply.
+        burst: The messages, for text that a perturbation needs.
+
+    Returns:
+        The wrong decision, which is still a valid one.
+    """
+    if how == "ignore":
+        ignored = IntakeDecision(
+            kind=CHATTER_KIND,
+            target_request_id=None,
+            standalone_question=NO_QUESTION,
+            tickers=(),
+            depends_on=frozenset(),
+            cost_class=truth.cost_class,
+            confidence=HIGH_CONFIDENCE,
+        )
+
+        return ignored
+
+    if how == "wrong_cost":
+        misjudged = evolve(truth, cost_class=NEXT_COST_CLASS[truth.cost_class])
+
+        return misjudged
+
+    if how == "lose_target":
+        target_is_already_absent = truth.target_request_id is None
+
+        if target_is_already_absent:
+            return truth
+
+        kind_needs_a_question = truth.kind in ("amend", "cancel")
+
+        if kind_needs_a_question and truth.standalone_question == NO_QUESTION:
+            return truth
+
+        unmoored = evolve(truth, kind=NEW_KIND, target_request_id=None)
+
+        return unmoored
+
+    text = _burst_text(burst)
+
+    text_is_unusable = len(text) == 0
+
+    if text_is_unusable:
+        return truth
+
+    invented = IntakeDecision(
+        kind=NEW_KIND,
+        target_request_id=None,
+        standalone_question=text,
+        tickers=truth.tickers,
+        depends_on=frozenset(),
+        cost_class=truth.cost_class,
+        confidence=HIGH_CONFIDENCE,
+    )
+
+    return invented

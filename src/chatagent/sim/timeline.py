@@ -25,7 +25,9 @@ from chatagent.domain.requests import CostClass
 from chatagent.sim.rng import Rng
 
 __all__ = [
+    "CHATTER_LINES",
     "EVERY_PROFILE",
+    "PRONOUN_LINES",
     "FailureKind",
     "MessageLabel",
     "PlannedCrash",
