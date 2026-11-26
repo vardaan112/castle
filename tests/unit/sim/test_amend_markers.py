@@ -11,8 +11,16 @@ years for NVDA instead") read as follow-ups and broke a test that had nothing to
 simulation.
 """
 
+from chatagent.domain.requests import CostClass
 from chatagent.sim.oracle_intake import AMEND_MARKERS, applicable_to
-from chatagent.sim.timeline import EVERY_PROFILE, generate
+from chatagent.sim.timeline import (
+    EVERY_PROFILE,
+    STEER_THRESHOLD_MS,
+    PlannedMessage,
+    generate,
+    late_in_the_work,
+)
+from chatagent.sim.worker_fake import DURATION_BY_COST_CLASS, STEER_BOUNDARIES
 
 AMEND_LABELS = ("amend_narrowing", "amend_broadening")
 
@@ -114,3 +122,150 @@ def test_the_noise_still_offers_something_for_every_decision() -> None:
     )
 
     assert len(applicable_to(follow_on)) > 0
+
+
+def test_some_amendments_arrive_late_in_their_target_work() -> None:
+    """A late amendment is the only way a steer is ever refused.
+
+    A refused steer is the only way a stale answer exists, and a stale answer is the only thing the
+    revision fence has to catch. Measured before the generator could place one: `steers_refused`
+    was 0 across 60 simulation runs and `ResultDiscarded` was 0 across 45.
+
+    The schedule alone never produced one. Gaps between messages run to a few seconds while a deep
+    request runs for three minutes, so every amendment to a deep request landed in its first chunk,
+    and a quick request's last chunk is half a second in, far below the five seconds a run must be
+    old before the actor steers at all.
+    """
+    late = 0
+
+    for one_profile in EVERY_PROFILE:
+        for one_seed in range(1, SEEDS_CHECKED + 1):
+            one_timeline = generate(one_seed, one_profile)
+
+            by_index: dict[int, PlannedMessage] = {}
+
+            for one_message in one_timeline.messages:
+                by_index[one_message.index] = one_message
+
+            for one_message in one_timeline.messages:
+                if one_message.replies_to is None:
+                    continue
+
+                if one_message.label not in AMEND_LABELS:
+                    continue
+
+                target = by_index.get(one_message.replies_to)
+
+                if target is None or target.cost_class is None:
+                    continue
+
+                work_ms = int(1000.0 * DURATION_BY_COST_CLASS[target.cost_class])
+
+                since_ms = one_message.at_ms - target.at_ms
+
+                opens_at = (work_ms * (STEER_BOUNDARIES - 1)) // STEER_BOUNDARIES
+
+                in_the_last_chunk = opens_at <= since_ms < work_ms
+
+                old_enough = since_ms > STEER_THRESHOLD_MS
+
+                if in_the_last_chunk and old_enough:
+                    late = late + 1
+
+    assert late > 0, "no amendment arrives late enough to have its steer refused"
+
+
+def test_not_every_amendment_arrives_late() -> None:
+    """The ordinary case, where a steer is applied, has to stay the common one.
+
+    An amendment that always arrived late would be as unrepresentative as one that never did.
+    """
+    early = 0
+
+    for one_profile in EVERY_PROFILE:
+        for one_seed in range(1, SEEDS_CHECKED + 1):
+            one_timeline = generate(one_seed, one_profile)
+
+            by_index: dict[int, PlannedMessage] = {}
+
+            for one_message in one_timeline.messages:
+                by_index[one_message.index] = one_message
+
+            for one_message in one_timeline.messages:
+                if one_message.replies_to is None:
+                    continue
+
+                if one_message.label not in AMEND_LABELS:
+                    continue
+
+                target = by_index.get(one_message.replies_to)
+
+                if target is None:
+                    continue
+
+                if one_message.at_ms - target.at_ms < 2000:
+                    early = early + 1
+
+    assert early > 0, "every amendment was moved late, which is not a traffic model"
+
+
+def a_planned_question(index: int, at_ms: int, cost: CostClass) -> PlannedMessage:
+    """Return one planned question, for driving the late-arrival rule directly.
+
+    Args:
+        index: Its position.
+        at_ms: When it arrives.
+        cost: Its cost class.
+
+    Returns:
+        The message.
+    """
+    built = PlannedMessage(
+        index=index,
+        at_ms=at_ms,
+        chat="chat-1",
+        sender="alice",
+        text="how has NVDA done over the last year?",
+        label="question",
+        cost_class=cost,
+        replies_to=None,
+        duration_ms=1000,
+        continues_a_burst=False,
+    )
+
+    return built
+
+
+def test_a_quick_target_has_no_late_window() -> None:
+    """A quick run's last chunk opens half a second in, below the five the actor needs.
+
+    This is the guard that keeps the rule from producing an amendment whose steer is refused for
+    the wrong reason: a run too young to be steered at all is restarted, not refused.
+    """
+    planned = [a_planned_question(0, 0, "quick")]
+
+    assert late_in_the_work(planned, {0: "quick"}, 0, 0) is None
+
+
+def test_the_late_window_is_never_earlier_than_the_message_would_be() -> None:
+    """Moving a message backwards would break the ordering the whole timeline rests on."""
+    planned = [a_planned_question(0, 0, "medium")]
+
+    far_later = 10_000_000
+
+    assert late_in_the_work(planned, {0: "medium"}, 0, far_later) is None
+
+
+def test_a_medium_target_gives_an_instant_inside_its_last_chunk() -> None:
+    """The case the rule exists for."""
+    planned = [a_planned_question(0, 0, "medium")]
+
+    landing = late_in_the_work(planned, {0: "medium"}, 0, 0)
+
+    assert landing is not None
+
+    work_ms = int(1000.0 * DURATION_BY_COST_CLASS["medium"])
+
+    opens_at = (work_ms * (STEER_BOUNDARIES - 1)) // STEER_BOUNDARIES
+
+    assert opens_at <= landing < work_ms

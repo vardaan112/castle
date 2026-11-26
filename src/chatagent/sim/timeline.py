@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from chatagent.domain.requests import CostClass
 from chatagent.sim.rng import Rng
-from chatagent.sim.worker_fake import DURATION_BY_COST_CLASS
+from chatagent.sim.worker_fake import DURATION_BY_COST_CLASS, STEER_BOUNDARIES
 
 __all__ = [
     "CHATTER_LINES",
@@ -37,6 +37,7 @@ __all__ = [
     "Profile",
     "Timeline",
     "generate",
+    "late_in_the_work",
     "ticker_in",
 ]
 
@@ -94,6 +95,13 @@ EVERY_CRASH_BOUNDARY: tuple[CrashBoundary, ...] = (
 MEMBER_NAMES = ("alice", "bob", "carol", "dave", "erin", "frank")
 
 TICKERS = ("NVDA", "AMD", "AAPL", "MSFT", "QQQ", "SPY")
+
+LATE_AMENDMENT_SHARE = 0.4
+"""How often an amendment is moved to arrive inside its target's last chunk.
+
+Not all of them: an amendment that always arrived late would be as unrepresentative as one that
+never did, and the ordinary case, where a steer is applied, has to stay the common one.
+"""
 
 STEER_THRESHOLD_MS = 5000
 """How old a run must be before the actor steers rather than restarts, in milliseconds.
@@ -425,6 +433,14 @@ def _planned_messages(
             else:
                 replies_to = generator.pick(answerable)
 
+            amends = label in ("amend_narrowing", "amend_broadening")
+
+            if amends and generator.chance(LATE_AMENDMENT_SHARE):
+                late_at = late_in_the_work(planned, class_of, replies_to, at_ms)
+
+                if late_at is not None:
+                    at_ms = late_at
+
         cost_class: CostClass | None = None
 
         duration_ms: int | None = None
@@ -507,6 +523,70 @@ def _no_cost_text(generator: Rng, label: MessageLabel) -> str:
     return generator.pick(list(PRONOUN_LINES))
 
 
+def late_in_the_work(
+    planned: list[PlannedMessage],
+    class_of: dict[int, CostClass],
+    target_index: int,
+    earliest_ms: int,
+) -> int | None:
+    """Return an instant inside the last chunk of a target's work, or None when there is none.
+
+    Some amendments have to arrive **late**: a steer is only refused once a worker is past its last
+    tool boundary, and that refusal is the only way a stale answer exists for the revision fence to
+    catch. Measured before this existed, `steers_refused` was 0 across 60 runs, so the fence and
+    the cancelled-answer guard were both unreachable.
+
+    The schedule alone never produced one. Gaps between messages run to a few seconds while a deep
+    request runs for three minutes, so every amendment to a deep request landed in its first chunk;
+    and a quick request's last chunk is half a second in, far below the five seconds a run must be
+    old before the actor steers at all. Medium requests were the only overlap, with four cases in
+    120 timelines.
+
+    So this moves one message rather than hoping. It never moves a message earlier, which would
+    break the ordering the whole timeline is built on, and it returns None when the window has
+    already passed.
+
+    The landing point is half way into the last chunk rather than a fixed margin past its start, so
+    it cannot overshoot the end of the work whatever the durations become. A fixed margin needed a
+    guard against overshooting that no duration in this build could reach, which is dead code
+    pretending to be a safety net.
+
+    ``class_of`` is indexed rather than looked up with a default, because only a question or a
+    follow-up is ever answerable and both always carry a cost class. A ``None`` branch here was
+    unreachable for the same reason.
+
+    Args:
+        planned: The messages already planned.
+        class_of: Each planned message's cost class.
+        target_index: The request being amended, which is always answerable.
+        earliest_ms: The instant the amendment would otherwise arrive, which it may not precede.
+
+    Returns:
+        An instant in the target's final chunk, or None when there is no reachable window.
+    """
+    one_class = class_of[target_index]
+
+    target = planned[target_index]
+
+    work_ms = int(1000.0 * DURATION_BY_COST_CLASS[one_class])
+
+    chunk_ms = work_ms // STEER_BOUNDARIES
+
+    last_chunk_opens = target.at_ms + chunk_ms * (STEER_BOUNDARIES - 1)
+
+    run_is_old_enough = last_chunk_opens - target.at_ms > STEER_THRESHOLD_MS
+
+    if not run_is_old_enough:
+        return None
+
+    landing_ms = last_chunk_opens + chunk_ms // 2
+
+    if landing_ms < earliest_ms:
+        return None
+
+    return landing_ms
+
+
 def _targets_still_working(
     planned: list[PlannedMessage],
     class_of: dict[int, CostClass],
@@ -540,10 +620,7 @@ def _targets_still_working(
     interrupting: list[int] = []
 
     for one_index in answerable:
-        one_class = class_of.get(one_index)
-
-        if one_class is None:
-            continue
+        one_class = class_of[one_index]
 
         target = planned[one_index]
 
