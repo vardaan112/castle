@@ -34,6 +34,14 @@ CHAT_A: ChatId = make_chat_id(CHAT_A_NAME)
 
 CHAT_B: ChatId = make_chat_id(CHAT_B_NAME)
 
+CHAT_C_NAME = "chat-gamma"
+
+CHAT_D_NAME = "chat-delta"
+
+CHAT_C: ChatId = make_chat_id(CHAT_C_NAME)
+
+CHAT_D: ChatId = make_chat_id(CHAT_D_NAME)
+
 NVDA_PRICE = "what's the price of NVDA?"
 
 AMD_PRICE = "what's the price of AMD?"
@@ -114,7 +122,47 @@ than one asking four times, because one sender's four lines inside the window wo
 and so one question.
 """
 
+DEEP_THEN_THREE_QUICK = MultiScenario(
+    name="deep_then_three_quick",
+    steps=(
+        At(t_seconds=0.0, chat=CHAT_A_NAME, user="alice", text=NVDA_PRICE, label="holder"),
+        At(t_seconds=0.0, chat=CHAT_A_NAME, user="bob", text=DEEP_AMD, label="deep"),
+        At(t_seconds=0.1, chat=CHAT_A_NAME, user="carol", text=TSM_PRICE, label="q1"),
+        At(t_seconds=0.2, chat=CHAT_A_NAME, user="dave", text=AAPL_PRICE, label="q2"),
+        At(t_seconds=0.3, chat=CHAT_A_NAME, user="erin", text=MSFT_PRICE, label="q3"),
+    ),
+    max_workers_global=1,
+)
+"""One slot, one deep question and three quick ones queued behind a running request.
+
+Shortest job first is what lets the three quick questions overtake the deep one. The deep one runs
+last rather than never, which is what aging is for: with the gate's twenty-second window and
+two-second answers it does not age far enough to overtake, so this scenario shows the ordering and
+not the aging. The unit table covers the aging arithmetic.
+"""
+
+STARVATION_GONE = MultiScenario(
+    name="starvation_gone",
+    steps=(
+        At(t_seconds=0.0, chat=CHAT_A_NAME, user="alice", text=NVDA_PRICE, label="a-running"),
+        At(t_seconds=0.1, chat=CHAT_A_NAME, user="bob", text=AMD_PRICE, label="a-waiting"),
+        At(t_seconds=1.0, chat=CHAT_B_NAME, user="carol", text=TSM_PRICE, label="new-1"),
+        At(t_seconds=1.1, chat=CHAT_C_NAME, user="dave", text=AAPL_PRICE, label="new-2"),
+        At(t_seconds=1.2, chat=CHAT_D_NAME, user="erin", text=MSFT_PRICE, label="new-3"),
+    ),
+    max_workers_global=1,
+)
+"""Part 4.4's starvation, which this scheduler does not have.
+
+The old manager sorted a chat that had never been granted ahead of every chat that had, so the
+established chat's second question waited behind all three newcomers and would have waited behind
+any number of them. A newcomer now joins the rotation at the back, so the established chat is
+served first and the bound is three rather than unbounded.
+"""
+
 EVERY_SCENARIO = (
+    DEEP_THEN_THREE_QUICK,
+    STARVATION_GONE,
     BURST_MERGE,
     BURST_REPLY_CLOSES_IMMEDIATELY,
     BURST_TWO_USERS_NEVER_MERGE,
@@ -416,3 +464,69 @@ async def test_the_global_cap_is_shared_in_turn_not_first_come_first_served() ->
     for one_chat in run.chats:
         for one_request_id in one_chat.state.request_order:
             assert one_chat.state.requests[one_request_id].state == RequestState.POSTED
+
+
+async def test_three_quick_questions_overtake_a_waiting_deep_one() -> None:
+    """Shortest job first, seen from the chat: the cheap questions do not wait behind the dear one.
+
+    The deep question arrives second of five and starts last of five. That is the ordering rule
+    doing something a reader can see, rather than a rank arithmetic assertion.
+    """
+    run = await play(DEEP_THEN_THREE_QUICK)
+
+    holder = request_from(run, CHAT_A, "holder")
+
+    deep = request_from(run, CHAT_A, "deep")
+
+    first_quick = request_from(run, CHAT_A, "q1")
+
+    second_quick = request_from(run, CHAT_A, "q2")
+
+    third_quick = request_from(run, CHAT_A, "q3")
+
+    started_holder = started_at_seconds(run, CHAT_A, holder)
+
+    started_deep = started_at_seconds(run, CHAT_A, deep)
+
+    started_first = started_at_seconds(run, CHAT_A, first_quick)
+
+    started_second = started_at_seconds(run, CHAT_A, second_quick)
+
+    started_third = started_at_seconds(run, CHAT_A, third_quick)
+
+    assert started_holder < started_first, "the request already running was displaced"
+
+    assert started_first < started_deep, "the first quick question waited behind the deep one"
+
+    assert started_second < started_deep
+
+    assert started_third < started_deep, "the deep question was not passed by all three"
+
+
+async def test_an_established_chat_is_served_before_three_newcomers() -> None:
+    """Part 4.4's limit, inverted and bounded.
+
+    The established chat's second question arrives before any newcomer and is granted before any
+    of them, so the bound on its wait is the slot in front of it rather than the length of the
+    stream. Under the old rule it ran fourth of four.
+    """
+    run = await play(STARVATION_GONE)
+
+    established = request_from(run, CHAT_A, "a-waiting")
+
+    started_established = started_at_seconds(run, CHAT_A, established)
+
+    newcomers = [
+        (CHAT_B, "new-1"),
+        (CHAT_C, "new-2"),
+        (CHAT_D, "new-3"),
+    ]
+
+    for one_chat, one_label in newcomers:
+        one_request = request_from(run, one_chat, one_label)
+
+        started_newcomer = started_at_seconds(run, one_chat, one_request)
+
+        assert started_established < started_newcomer, (
+            f"{one_label} was served before the established chat's waiting question"
+        )

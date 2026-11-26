@@ -1,0 +1,71 @@
+scenario: starvation_gone / chat-alpha
+
+-- chat --
+[09:00:00] msg_000001 alice: what's the price of NVDA?
+[09:00:00] msg_000002 bob: what's the price of AMD?
+[09:00:00] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
+[09:00:00] msg_000002 bot [req_0001_00000001:1:ack] reacted 👀
+[09:00:02] msg_000006 bot [req_0001_00000000:1:full] (reply to msg_000001 "what's the price of NVDA?"): Answer to: what's the price of NVDA? (rev 1)
+[09:00:04] msg_000007 bot [req_0001_00000001:1:full] (reply to msg_000002 "what's the price of AMD?"): Answer to: what's the price of AMD? (rev 1)
+
+-- requests --
+req_0001_00000000 alice seq=0 rev=1 POSTED quick "what's the price of NVDA?"
+req_0001_00000001 bob seq=1 rev=1 POSTED quick "what's the price of AMD?"
+
+-- log --
+[09:00:00] IntakeDecided msg_000001 source=model kind=new
+[09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
+[09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
+[09:00:00] IntakeDecided msg_000002 source=model kind=new
+[09:00:00] RequestCreated req_0001_00000001 rev=1 state=QUEUED
+[09:00:02] ResultReady req_0001_00000000 rev=1 attempt=1
+[09:00:02] WorkerStarted req_0001_00000001 rev=1 attempt=1 worker=wrk_0001_00000001
+[09:00:04] ResultReady req_0001_00000001 rev=1 attempt=1
+
+scenario: starvation_gone / chat-beta
+
+-- chat --
+[09:00:01] msg_000003 carol: what's the price of TSM?
+[09:00:01] msg_000003 bot [req_0001_00000002:1:ack] reacted 👀
+[09:00:06] msg_000008 bot [req_0001_00000002:1:full] (reply to msg_000003 "what's the price of TSM?"): Answer to: what's the price of TSM? (rev 1)
+
+-- requests --
+req_0001_00000002 carol seq=0 rev=1 POSTED quick "what's the price of TSM?"
+
+-- log --
+[09:00:01] IntakeDecided msg_000003 source=model kind=new
+[09:00:01] RequestCreated req_0001_00000002 rev=1 state=QUEUED
+[09:00:04] WorkerStarted req_0001_00000002 rev=1 attempt=1 worker=wrk_0001_00000002
+[09:00:06] ResultReady req_0001_00000002 rev=1 attempt=1
+
+scenario: starvation_gone / chat-gamma
+
+-- chat --
+[09:00:01] msg_000004 dave: what's the price of AAPL?
+[09:00:01] msg_000004 bot [req_0001_00000003:1:ack] reacted 👀
+[09:00:08] msg_000009 bot [req_0001_00000003:1:full] (reply to msg_000004 "what's the price of AAPL?"): Answer to: what's the price of AAPL? (rev 1)
+
+-- requests --
+req_0001_00000003 dave seq=0 rev=1 POSTED quick "what's the price of AAPL?"
+
+-- log --
+[09:00:01] IntakeDecided msg_000004 source=model kind=new
+[09:00:01] RequestCreated req_0001_00000003 rev=1 state=QUEUED
+[09:00:06] WorkerStarted req_0001_00000003 rev=1 attempt=1 worker=wrk_0001_00000003
+[09:00:08] ResultReady req_0001_00000003 rev=1 attempt=1
+
+scenario: starvation_gone / chat-delta
+
+-- chat --
+[09:00:01] msg_000005 erin: what's the price of MSFT?
+[09:00:01] msg_000005 bot [req_0001_00000004:1:ack] reacted 👀
+[09:00:10] msg_000010 bot [req_0001_00000004:1:full] (reply to msg_000005 "what's the price of MSFT?"): Answer to: what's the price of MSFT? (rev 1)
+
+-- requests --
+req_0001_00000004 erin seq=0 rev=1 POSTED quick "what's the price of MSFT?"
+
+-- log --
+[09:00:01] IntakeDecided msg_000005 source=model kind=new
+[09:00:01] RequestCreated req_0001_00000004 rev=1 state=QUEUED
+[09:00:08] WorkerStarted req_0001_00000004 rev=1 attempt=1 worker=wrk_0001_00000004
+[09:00:10] ResultReady req_0001_00000004 rev=1 attempt=1
