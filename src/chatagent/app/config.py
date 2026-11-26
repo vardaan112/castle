@@ -1,1 +1,57 @@
-"""Will hold the pydantic-settings configuration."""
+"""The settings one process runs under, read from the environment with a ``CASTLE_`` prefix.
+
+Everything here has a default that works, because the demo has to start with no environment set at
+all: ``mode`` is ``fake``, so a run needs no API key and no network, and the store is in memory, so
+it needs no file. Pointing it at a real provider is two variables.
+
+The four tunable groups the actor already has — the outbox's, intake's, the classifier's and the
+worker's — are held as their own objects rather than flattened into prefixed scalars, so there is
+one definition of each and this module cannot drift from it. They are built by factories rather than
+shared as class defaults: ``WorkerConfig.budgets`` is a read-only mapping, which pydantic cannot
+deep-copy, and a shared default would hand every process the same object anyway.
+"""
+
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from chatagent.domain.policy import OutboxConfig
+from chatagent.intake.classifier import ClassifierConfig
+from chatagent.intake.rules import IntakeConfig
+from chatagent.workers.worker import WorkerConfig
+
+__all__ = ["DEFAULT_FAKE_SPEED", "Settings"]
+
+RunMode = Literal["fake", "real"]
+
+StoreKind = Literal["memory", "sqlite"]
+
+DEFAULT_FAKE_SPEED = 0.1
+"""What a fake worker's durations are multiplied by, so a deep answer takes 18 s rather than 300."""
+
+DEFAULT_SQLITE_PATH = "castle.sqlite"
+
+
+class Settings(BaseSettings):
+    """One process's configuration, with a default for every field."""
+
+    model_config = SettingsConfigDict(env_prefix="CASTLE_", frozen=True, extra="forbid")
+
+    mode: RunMode = "fake"
+
+    store: StoreKind = "memory"
+
+    sqlite_path: str = Field(default=DEFAULT_SQLITE_PATH, min_length=1)
+
+    fake_speed: float = Field(default=DEFAULT_FAKE_SPEED, gt=0.0)
+
+    api_key: str = ""
+
+    outbox: OutboxConfig = Field(default_factory=OutboxConfig)
+
+    intake: IntakeConfig = Field(default_factory=IntakeConfig)
+
+    classifier: ClassifierConfig = Field(default_factory=ClassifierConfig)
+
+    worker: WorkerConfig = Field(default_factory=WorkerConfig)
