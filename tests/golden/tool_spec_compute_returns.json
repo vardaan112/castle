@@ -6,17 +6,14 @@
     "properties": {
       "end": {
         "description": "The last day of the window, as YYYY-MM-DD.",
-        "title": "End",
         "type": "string"
       },
       "start": {
         "description": "The first day of the window, as YYYY-MM-DD.",
-        "title": "Start",
         "type": "string"
       },
       "ticker": {
         "description": "The stock or fund symbol, such as NVDA.",
-        "title": "Ticker",
         "type": "string"
       }
     },
@@ -25,7 +22,6 @@
       "start",
       "end"
     ],
-    "title": "ReturnsInput",
     "type": "object"
   },
   "name": "compute_returns",

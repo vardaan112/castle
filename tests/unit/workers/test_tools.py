@@ -23,7 +23,7 @@ from chatagent.ports.market_data import (
     Quote,
     UnknownTickerError,
 )
-from chatagent.ports.model import ToolSpec, ToolUseBlock
+from chatagent.ports.model import STRICT_SCHEMA_KEYWORDS, ToolSpec, ToolUseBlock
 from chatagent.workers import cache as cache_module
 from chatagent.workers import tools as tools_module
 from chatagent.workers.cache import ToolCache
@@ -33,9 +33,9 @@ from chatagent.workers.tools import (
     ToolContext,
     ToolDefinition,
     ToolRunner,
+    schema_without_unsupported_keywords,
 )
 from tests.builders import make_tool_use_block
-from tests.unit.intake.test_classifier import SUPPORTED_SCHEMA_KEYWORDS
 
 AS_OF = datetime(2024, 6, 14, 21, 0, tzinfo=UTC)
 
@@ -127,8 +127,8 @@ LITERAL_SERIES: dict[str, tuple[tuple[str, float], ...]] = {
 def literal_bar(date_text: str, close: float) -> Bar:
     """Return a bar whose four prices are one hand-chosen close.
 
-    This is the one place a Bar's fields are named in this file: ``tests/builders.py`` has no
-    ``make_bar`` yet, and it is a shared file this part may not edit.
+    This is the one place a Bar's fields are named in this file. ``tests/builders.py`` does now
+    carry a ``make_bar``; swapping this helper for it is a tidy-up nobody has done yet.
     """
     bar = Bar(
         date=date.fromisoformat(date_text),
@@ -404,20 +404,79 @@ TOOL_SCHEMA_KEYWORDS_ALLOWED: frozenset[str] = frozenset(
         "required",
         "additionalProperties",
         "description",
-        "title",
     }
 )
 """Every JSON Schema keyword a generated tool schema may carry.
 
-All but ``title`` are in the subset part 5.1 confirmed, and the test below holds this set to that
-one so the two cannot drift apart. ``title`` is the exception: pydantic emits one per model, and
-the provider's docs permit annotations without listing the keyword, so it is allowed deliberately
-rather than stripped on an unconfirmed guess. `KNOWN_LIMITS.md` carries that exception.
+Every one is in the subset part 5.1 confirmed, which lives in ``chatagent.ports.model``, and the
+test below holds this set inside that one so the two cannot drift apart. ``title`` used to be an
+allowed exception; ``strict_tool_spec`` now drops it along with anything else outside the subset,
+so the set the schemas carry and the set the provider documents are the same.
 """
 
 
-ANNOTATIONS_ALLOWED_BEYOND_THE_CONFIRMED_SUBSET: frozenset[str] = frozenset({"title"})
+ANNOTATIONS_ALLOWED_BEYOND_THE_CONFIRMED_SUBSET: frozenset[str] = frozenset()
 """Keywords this schema emits that part 5.1's confirmed subset does not name."""
+
+
+PRUNING_CASES: list[tuple[str, JsonValue, JsonValue]] = [
+    (
+        "a title is dropped from the object and from every property",
+        {
+            "type": "object",
+            "title": "QuoteInput",
+            "properties": {"ticker": {"type": "string", "title": "Ticker"}},
+        },
+        {"type": "object", "properties": {"ticker": {"type": "string"}}},
+    ),
+    (
+        "an array's items are pruned too",
+        {
+            "type": "object",
+            "properties": {
+                "tickers": {
+                    "type": "array",
+                    "title": "Tickers",
+                    "items": {"type": "string", "title": "Ticker"},
+                }
+            },
+        },
+        {
+            "type": "object",
+            "properties": {"tickers": {"type": "array", "items": {"type": "string"}}},
+        },
+    ),
+    (
+        "a property named like a keyword is kept, because property names are not keywords",
+        {"type": "object", "properties": {"title": {"type": "string", "title": "Title"}}},
+        {"type": "object", "properties": {"title": {"type": "string"}}},
+    ),
+    (
+        "a non-object node is returned unchanged",
+        ["ticker"],
+        ["ticker"],
+    ),
+    (
+        "an unsupported keyword beyond title goes as well",
+        {"type": "object", "default": {}, "$defs": {}, "examples": [1]},
+        {"type": "object"},
+    ),
+]
+
+
+@pytest.mark.parametrize(("label", "given", "expected"), PRUNING_CASES)
+def test_pruning_drops_every_keyword_outside_the_subset(
+    label: str, given: JsonValue, expected: JsonValue
+) -> None:
+    """The prune is recursive and knows a property name from a keyword.
+
+    The generated schemas use none of these shapes today, which is the point: pydantic emitting an
+    array, a nested model or a default is a library upgrade away, and the prune has to hold then
+    rather than be written then.
+    """
+    pruned = schema_without_unsupported_keywords(given)
+
+    assert pruned == expected, label
 
 
 def test_the_tool_schema_keywords_do_not_drift_from_the_confirmed_subset() -> None:
@@ -427,7 +486,7 @@ def test_the_tool_schema_keywords_do_not_drift_from_the_confirmed_subset() -> No
     editing the confirmed subset would not have been noticed here. An unsupported keyword is a 400
     on every worker turn at once, which is why the coupling is a test rather than a comment.
     """
-    beyond_the_subset = TOOL_SCHEMA_KEYWORDS_ALLOWED - SUPPORTED_SCHEMA_KEYWORDS
+    beyond_the_subset = TOOL_SCHEMA_KEYWORDS_ALLOWED - STRICT_SCHEMA_KEYWORDS
 
     assert beyond_the_subset == ANNOTATIONS_ALLOWED_BEYOND_THE_CONFIRMED_SUBSET
 
@@ -448,6 +507,11 @@ def collect_tool_schema_keywords(node: object, path: str, found: list[str]) -> N
 
         for one_name in each_property:
             collect_tool_schema_keywords(each_property[one_name], f"{path}.{one_name}", found)
+
+    items_are_present = "items" in node_keys
+
+    if items_are_present:
+        collect_tool_schema_keywords(node_keys["items"], f"{path}.items", found)
 
 
 @pytest.mark.parametrize("name", EXPECTED_TOOL_NAMES)

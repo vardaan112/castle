@@ -6,14 +6,12 @@
     "properties": {
       "etf": {
         "description": "The fund symbol to look through, such as QQQ.",
-        "title": "Etf",
         "type": "string"
       }
     },
     "required": [
       "etf"
     ],
-    "title": "EtfHoldingsInput",
     "type": "object"
   },
   "name": "get_etf_holdings",

@@ -31,6 +31,7 @@ from chatagent.domain.fields import canonical_json
 
 __all__ = [
     "CONTENT_BLOCK_ADAPTER",
+    "STRICT_SCHEMA_KEYWORDS",
     "BadRequestError",
     "ContentBlock",
     "ModelClient",
@@ -48,6 +49,32 @@ __all__ = [
     "ToolUseBlock",
     "request_hash",
 ]
+
+
+STRICT_SCHEMA_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "enum",
+        "items",
+        "minItems",
+        "description",
+    }
+)
+"""Every JSON Schema keyword a strict tool schema may carry.
+
+The provider documents a subset of JSON Schema for strict tool use, and this is it: part 5.1 read
+it off the structured-outputs limitations table that the strict tool use page points at. It lives
+here rather than in a test because both the hand-built classifier schema and the schemas generated
+from a tool's input model are held to it, and one list is the only way the two cannot drift apart.
+
+``maxItems`` is deliberately absent: the table supports ``minItems`` at 0 or 1 only and rejects
+array constraints beyond that, so an empty-array constraint is a validator on this side instead.
+A keyword outside this set is dropped rather than sent, which is schema hygiene and not a provider
+requirement: a strict tool carrying ``title`` is accepted today.
+"""
 
 
 class ModelError(Exception):

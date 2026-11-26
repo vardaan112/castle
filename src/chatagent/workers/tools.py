@@ -20,6 +20,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     TypeAdapter,
     ValidationError,
 )
@@ -35,7 +36,12 @@ from chatagent.ports.market_data import (
     Position,
     TickerField,
 )
-from chatagent.ports.model import ToolResultBlock, ToolSpec, ToolUseBlock
+from chatagent.ports.model import (
+    STRICT_SCHEMA_KEYWORDS,
+    ToolResultBlock,
+    ToolSpec,
+    ToolUseBlock,
+)
 from chatagent.workers.cache import NEVER_CACHED, ToolCache
 
 __all__ = [
@@ -67,6 +73,7 @@ __all__ = [
     "ToolRunner",
     "normalised_iso_date_text",
     "parsed_iso_date",
+    "schema_without_unsupported_keywords",
     "strict_tool_spec",
 ]
 
@@ -803,12 +810,64 @@ TOOL_DEFINITIONS: tuple[ToolDefinition[Any], ...] = (
 )
 
 
+def schema_without_unsupported_keywords(schema: JsonValue) -> JsonValue:
+    """Return one schema node with every keyword outside the confirmed subset dropped.
+
+    Pydantic emits a ``title`` per model and per field, and a later version may emit more. The
+    provider accepts them, so this is not about a request being refused: it is so that one list of
+    permitted keywords describes what the schemas actually carry, and a keyword nobody confirmed
+    cannot arrive unnoticed.
+
+    Keys inside ``properties`` are field names rather than keywords, so they are kept whatever they
+    are called and their values are pruned instead.
+
+    Args:
+        schema: One node of a generated schema.
+
+    Returns:
+        The node with unsupported keywords removed, recursively.
+    """
+    if not isinstance(schema, dict):
+        return schema
+
+    kept: dict[str, JsonValue] = {}
+
+    for one_key in schema:
+        if one_key not in STRICT_SCHEMA_KEYWORDS:
+            continue
+
+        one_value = schema[one_key]
+
+        if one_key == "properties" and isinstance(one_value, dict):
+            pruned_properties: dict[str, JsonValue] = {}
+
+            for one_name in one_value:
+                pruned_properties[one_name] = schema_without_unsupported_keywords(
+                    one_value[one_name]
+                )
+
+            kept[one_key] = pruned_properties
+
+            continue
+
+        if one_key == "items":
+            kept[one_key] = schema_without_unsupported_keywords(one_value)
+
+            continue
+
+        kept[one_key] = one_value
+
+    return kept
+
+
 def strict_tool_spec(definition: ToolDefinition[Any]) -> ToolSpec:
     """Return the spec the model is offered for one tool, generated from its input model.
 
     ``extra="forbid"`` is what closes the schema and the absence of defaults is what makes every
     property required. Shape rules strict tool use may not express, such as a symbol's alphabet,
-    are validators on this side rather than schema keywords.
+    are validators on this side rather than schema keywords. Keywords outside the confirmed subset
+    are dropped on the way out, so what the model is offered and what the subset names are the
+    same set.
 
     Args:
         definition: The tool to describe.
@@ -818,10 +877,12 @@ def strict_tool_spec(definition: ToolDefinition[Any]) -> ToolSpec:
     """
     schema = definition.input_model.model_json_schema()
 
+    pruned_schema = schema_without_unsupported_keywords(schema)
+
     spec = ToolSpec(
         name=definition.name,
         description=definition.description,
-        input_schema=schema,
+        input_schema=pruned_schema,
         strict=True,
     )
 

@@ -6,14 +6,12 @@
     "properties": {
       "ticker": {
         "description": "The stock or fund symbol, such as NVDA.",
-        "title": "Ticker",
         "type": "string"
       }
     },
     "required": [
       "ticker"
     ],
-    "title": "FundamentalsInput",
     "type": "object"
   },
   "name": "get_fundamentals",

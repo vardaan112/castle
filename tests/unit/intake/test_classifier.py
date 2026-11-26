@@ -64,7 +64,13 @@ from chatagent.intake.classifier import (
     parse_classify_response,
     validate,
 )
-from chatagent.ports.model import ModelRequest, ModelResponse, NamedToolChoice, ToolSpec
+from chatagent.ports.model import (
+    STRICT_SCHEMA_KEYWORDS,
+    ModelRequest,
+    ModelResponse,
+    NamedToolChoice,
+    ToolSpec,
+)
 from tests.builders import (
     make_chat_message,
     make_model_response,
@@ -108,25 +114,13 @@ REQUEST_GOLDEN_TWO_LIVE = "classify_request_two_live"
 
 DEFAULT_CONFIG = ClassifierConfig()
 
-SUPPORTED_SCHEMA_KEYWORDS = frozenset(
-    [
-        "type",
-        "properties",
-        "required",
-        "additionalProperties",
-        "enum",
-        "items",
-        "minItems",
-        "description",
-    ]
-)
+SUPPORTED_SCHEMA_KEYWORDS = STRICT_SCHEMA_KEYWORDS
 """The keywords this schema is allowed to use, read off Anthropic's documented subset.
 
-The source is the JSON Schema limitations table on
-``platform.claude.com/docs/en/build-with-claude/structured-outputs``, which the strict tool use
-page points at for its own subset. ``maxItems`` is deliberately absent: the table supports
-``minItems`` at 0 or 1 only and rejects "array constraints beyond" that, so an empty-array
-constraint cannot be expressed and is a rule on this side instead.
+The set itself lives in ``chatagent.ports.model`` so that this hand-built schema and the schemas
+generated from a tool's input model are held to one list and cannot drift apart. The name is kept
+here because this suite reads it in four places and the shorter name says less about where it came
+from.
 """
 
 SUPPORTED_BASIC_TYPES = frozenset(

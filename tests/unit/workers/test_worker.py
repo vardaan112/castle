@@ -26,6 +26,7 @@ from chatagent.domain.ids import (
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import CostClass, RequestSpec
 from chatagent.ports.model import (
+    STRICT_SCHEMA_KEYWORDS,
     BadRequestError,
     ModelClient,
     ModelError,
@@ -688,13 +689,21 @@ def test_a_worker_request_offers_every_tool_and_forces_none() -> None:
     assert request.temperature == 0.0
 
 
-def test_the_tools_offered_keep_their_generated_titles() -> None:
-    """The generated schemas emit ``title``; nothing strips it on the way to the model."""
+def test_the_tools_offered_carry_no_keyword_outside_the_confirmed_subset() -> None:
+    """Pydantic emits a ``title`` per model and per field; the spec drops it on the way out.
+
+    The provider accepts ``title``: a strict tool carrying one returned 200 when it was probed, so
+    this is not about a request being refused. It is so that one list of permitted keywords
+    describes what the model is actually offered.
+    """
     first_schema = TOOL_SPECS[0].input_schema
 
     assert isinstance(first_schema, dict)
 
-    assert "title" in first_schema
+    assert "title" not in first_schema
+
+    for one_keyword in first_schema:
+        assert one_keyword in STRICT_SCHEMA_KEYWORDS
 
 
 def test_a_response_is_read_for_its_calls_and_its_text() -> None:
