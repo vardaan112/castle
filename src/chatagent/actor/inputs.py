@@ -25,6 +25,7 @@ __all__ = [
     "DeliveryFinished",
     "Incoming",
     "IntakeResolved",
+    "Recover",
     "SlotGranted",
     "Tick",
     "WorkerErrored",
@@ -157,6 +158,20 @@ class Tick:
 
 
 @dataclass(frozen=True)
+class Recover:
+    """This actor has just been built over a log that a dead process left behind.
+
+    It carries nothing, for the same reason ``Tick`` does: recovery is not news about one request,
+    it is the actor asking what the log it just folded still owes. Everything it needs is in that
+    state, which is what makes recovery a pure decision and testable without a crash.
+
+    It is one input rather than seven, because the seven steps have to happen in one step or not at
+    all. A recovery split across inputs could be interrupted half way by a message arriving, and
+    then a request would be requeued without having been slotted.
+    """
+
+
+@dataclass(frozen=True)
 class DeliveryFinished:
     """A delivery came back, carrying what it confirmed and why it stopped early."""
 
@@ -173,6 +188,7 @@ type ActorInput = (
     | WorkerSteeredInput
     | Tick
     | DeliveryFinished
+    | Recover
 )
 """One thing that arrived in the actor's inbox, in the nine shapes it can take.
 

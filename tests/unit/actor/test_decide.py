@@ -2649,7 +2649,7 @@ def post_keys_of(step: Step) -> list[PostKey]:
 
 
 def test_the_input_strategy_draws_every_shape_the_union_holds() -> None:
-    """A tenth input nobody taught the strategy would leave every property below drawing nine.
+    """An input nobody taught the strategy would leave every property below drawing one fewer.
 
     The union is the source of truth, and the strategy is held to its *size*: a kind whose name
     the draw does not answer raises there, so the count is the whole of what can drift.

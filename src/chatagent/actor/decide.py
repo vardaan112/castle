@@ -45,6 +45,7 @@ from chatagent.actor.inputs import (
     DeliveryFinished,
     Incoming,
     IntakeResolved,
+    Recover,
     SlotGranted,
     WorkerErrored,
     WorkerReported,
@@ -69,6 +70,7 @@ from chatagent.domain.events import (
     RequestAmended,
     RequestCancelled,
     RequestCreated,
+    RequestRequeued,
     RequestUnblocked,
     ResultDiscarded,
     ResultReady,
@@ -1297,6 +1299,77 @@ def _on_incoming(run: _Run, actor_input: Incoming, now: datetime, ids: IdGen) ->
     run.add_effect(Debounce(message=stamped))
 
 
+def _on_recover(run: _Run, now: datetime, ids: IdGen) -> None:
+    """Pick up a log a dead process left behind, in the one order the steps are allowed in.
+
+    Folding the log is the actor's job and is already done by the time this runs, so what is left
+    is everything the log still owes:
+
+    1. ``RequestRequeued`` for every RUNNING request. The process that owned its worker is gone, so
+       nothing will ever report on it, and this is the fold's only legal way out of RUNNING.
+    2. ``RequestSlot`` for every QUEUED request, which now includes the ones just requeued, because
+       ``run.state`` folds as each event is added. That ordering is why the requeue comes first:
+       slotting before requeuing would miss exactly the requests recovery exists for.
+    3. ``Debounce`` for every message received but not settled.
+
+    Step 3 covers two of the brief's steps at once, and the reason is worth stating. A burst
+    collected without a decision cannot be found in the state: ``BurstCollected`` folds to **no
+    changes**, so the fold keeps no record that a window ever closed. What it does keep is
+    ``settled_messages``, and a message in a burst that was never decided is not in it. So handing
+    every unsettled message back to the debouncer re-closes that window and re-collects that burst,
+    which reaches the same place without a table the fold would otherwise have to carry.
+
+    Re-collecting is safe because ``BurstCollected`` changes nothing: a second one for the same
+    messages is absorbed, and the decision that follows settles them.
+
+    Posts and the timer are not here. ``_run_the_tail`` re-writes every pending post, re-delivers
+    what waits and re-arms the wakeup after **every** input, so recovery gets them by being an
+    input at all rather than by asking.
+
+    Args:
+        run: The step being decided, over the state the log folded to.
+        now: The time to stamp the events at.
+        ids: Where every event id comes from.
+    """
+    running_ids: list[RequestId] = []
+
+    for one_request_id in run.state.request_order:
+        if run.state.requests[one_request_id].state == RequestState.RUNNING:
+            running_ids.append(one_request_id)
+
+    for one_running_id in running_ids:
+        requeued = RequestRequeued(
+            event_id=ids.new_event_id(),
+            chat_id=run.state.chat_id,
+            at=now,
+            causation_id=run.caused_by(),
+            request_id=one_running_id,
+            reason="crash_recovery",
+        )
+
+        run.add_event(requeued)
+
+    for one_request_id in run.state.request_order:
+        one_request = run.state.requests[one_request_id]
+
+        if one_request.state != RequestState.QUEUED:
+            continue
+
+        run.add_effect(
+            RequestSlot(request_id=one_request_id, cost_class=one_request.spec.cost_class)
+        )
+
+    for one_message_id in sorted(run.state.messages):
+        one_message = run.state.messages[one_message_id]
+
+        message_has_settled = one_message_id in run.state.settled_messages
+
+        if message_has_settled:
+            continue
+
+        run.add_effect(Debounce(message=one_message))
+
+
 def _on_burst_closed(
     run: _Run, actor_input: BurstClosed, now: datetime, config: ActorConfig, ids: IdGen
 ) -> None:
@@ -2066,6 +2139,9 @@ def decide(
 
     elif isinstance(actor_input, DeliveryFinished):
         _on_delivery_finished(run, actor_input, now, ids)
+
+    elif isinstance(actor_input, Recover):
+        _on_recover(run, now, ids)
 
     _run_the_tail(run, now, config, ids, delivery_in_flight)
 

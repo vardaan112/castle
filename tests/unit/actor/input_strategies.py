@@ -22,6 +22,7 @@ from chatagent.actor.inputs import (
     DeliveryFinished,
     Incoming,
     IntakeResolved,
+    Recover,
     SlotGranted,
     Tick,
     WorkerReported,
@@ -104,6 +105,7 @@ INPUT_KINDS = [
     "steered",
     "tick",
     "delivery",
+    "recover",
 ]
 """The kinds ``draw_actor_input_for`` chooses between, one per member of the input union.
 
@@ -661,6 +663,9 @@ def draw_actor_input_for(draw: st.DrawFn, state: ChatState) -> ActorInput:
 
     if kind == "tick":
         return Tick()
+
+    if kind == "recover":
+        return Recover()
 
     return draw(draw_delivery_finished_for(state))
 

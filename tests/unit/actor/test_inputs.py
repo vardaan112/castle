@@ -10,6 +10,7 @@ from chatagent.actor.inputs import (
     DeliveryFinished,
     Incoming,
     IntakeResolved,
+    Recover,
     SlotGranted,
     Tick,
     WorkerErrored,
@@ -38,9 +39,11 @@ INPUT_CLASSES = [
     WorkerSteeredInput,
     Tick,
     DeliveryFinished,
+    Recover,
 ]
 
 EXPECTED_FIELDS: list[tuple[type[Any], list[str]]] = [
+    (Recover, []),
     (Incoming, ["message"]),
     (BurstClosed, ["user_id", "message_ids"]),
     (IntakeResolved, ["message_ids", "decision", "model_call_id", "fell_back"]),
@@ -128,6 +131,7 @@ def one_of_each() -> list[ActorInput]:
         ),
         Tick(),
         DeliveryFinished(outcome=DeliveryOutcome(confirmations=(), halted_by=None)),
+        Recover(),
     ]
 
     return every_input
@@ -167,7 +171,7 @@ def test_assigning_to_an_input_raises() -> None:
 
 
 def test_the_union_names_every_input_class_and_nothing_else() -> None:
-    """A tenth input that nobody added to the union would be an input ``decide`` never sees."""
+    """An input nobody added to the union would be one ``decide`` never sees."""
     union_members = list(get_args(ActorInput.__value__))
 
     assert sorted(one.__name__ for one in union_members) == sorted(
