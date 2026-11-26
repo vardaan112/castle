@@ -522,6 +522,11 @@ CONFIDENCE_VALUES: list[Confidence] = list(get_args(Confidence))
 
 CONFIDENCES: SearchStrategy[Confidence] = st.sampled_from(CONFIDENCE_VALUES)
 
+AS_OF_BUCKETS: SearchStrategy[int | None] = st.one_of(
+    st.none(), st.integers(min_value=0, max_value=1_000_000)
+)
+"""Which cache bucket a tool call fell in, or None for a call that never reached one."""
+
 INTAKE_SOURCE_VALUES: list[IntakeSource] = list(get_args(IntakeSource))
 
 INTAKE_SOURCES: SearchStrategy[IntakeSource] = st.sampled_from(INTAKE_SOURCE_VALUES)
@@ -1012,6 +1017,8 @@ def draw_tool_called(draw: st.DrawFn) -> ToolCalled:
 
     cache_hit = draw(FLAGS)
 
+    as_of_bucket = draw(AS_OF_BUCKETS)
+
     event = make_tool_called(
         event_id=base_values.event_id,
         chat_id=base_values.chat_id,
@@ -1022,6 +1029,7 @@ def draw_tool_called(draw: st.DrawFn) -> ToolCalled:
         tool=tool,
         args_hash=args_hash,
         cache_hit=cache_hit,
+        as_of_bucket=as_of_bucket,
     )
 
     return event

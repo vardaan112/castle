@@ -21,6 +21,7 @@ __all__ = [
     "CacheOutcome",
     "ToolCache",
     "ToolFetch",
+    "bucket_index",
 ]
 
 NEVER_CACHED = 0.0
@@ -47,7 +48,7 @@ class _CacheEntry:
     expires_at: datetime
 
 
-def _bucket_index(as_of: datetime, bucket_seconds: float) -> int:
+def bucket_index(as_of: datetime, bucket_seconds: float) -> int:
     """Return which bucket an instant falls in, counted from the Unix epoch.
 
     Buckets of 86400 seconds line up with UTC calendar days exactly, because Unix time starts at
@@ -215,7 +216,7 @@ class ToolCache:
             The key, built from the canonical rendering of the arguments so that two equal
             argument sets agree byte for byte however they were written.
         """
-        index = _bucket_index(as_of, bucket_seconds)
+        index = bucket_index(as_of, bucket_seconds)
 
         rendered_args = canonical_json(args)
 

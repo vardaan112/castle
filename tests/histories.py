@@ -116,6 +116,7 @@ from tests.builders import (
 )
 from tests.strategies import (
     ANSWER_TEXTS,
+    AS_OF_BUCKETS,
     CONFIDENCES,
     COST_CLASSES,
     DISCARD_REASONS,
@@ -500,6 +501,7 @@ def draw_unchanged_step(
             tool=tool_name,
             args_hash=args_hash,
             cache_hit=cache_hit,
+            as_of_bucket=draw(AS_OF_BUCKETS),
         )
 
         return tool_event

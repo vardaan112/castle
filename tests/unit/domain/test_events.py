@@ -480,6 +480,8 @@ def build_tool_called_arguments() -> dict[str, Any]:
 
     arguments["cache_hit"] = False
 
+    arguments["as_of_bucket"] = 0
+
     return arguments
 
 

@@ -774,7 +774,9 @@ def outcomes_of(results: tuple[ToolResultBlock, ...]) -> tuple[ToolOutcome, ...]
     collected: list[ToolOutcome] = []
 
     for one_result in results:
-        record = make_tool_call_record(tool="get_quote", args_hash="a" * 16, cache_hit=False)
+        record = make_tool_call_record(
+            tool="get_quote", args_hash="a" * 16, cache_hit=False, as_of_bucket=0
+        )
 
         collected.append(ToolOutcome(result=one_result, record=record))
 

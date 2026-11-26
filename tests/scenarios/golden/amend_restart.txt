@@ -22,7 +22,7 @@ req_0001_00000000 alice seq=0 rev=2 POSTED quick "actually make it the price of 
 [09:00:22] ResultReady req_0001_00000000 rev=2 attempt=2
 
 -- tools --
-req_0001_00000000 get_quote cache_hit=False
+req_0001_00000000 get_quote cache_hit=False bucket=29454300
 
 -- fetches --
 market reads: 2

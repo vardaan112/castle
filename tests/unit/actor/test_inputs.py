@@ -88,7 +88,9 @@ def one_of_each() -> list[ActorInput]:
         confidence="high",
     )
 
-    record = make_tool_call_record(tool="get_quote", args_hash="a" * 16, cache_hit=False)
+    record = make_tool_call_record(
+        tool="get_quote", args_hash="a" * 16, cache_hit=False, as_of_bucket=0
+    )
 
     every_input: list[ActorInput] = [
         Incoming(message=inbound),

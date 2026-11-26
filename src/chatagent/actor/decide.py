@@ -1513,6 +1513,7 @@ def _on_worker_reported(run: _Run, actor_input: WorkerReported, now: datetime, i
             tool=one_call.tool,
             args_hash=one_call.args_hash,
             cache_hit=one_call.cache_hit,
+            as_of_bucket=one_call.as_of_bucket,
         )
 
         run.add_event(called)

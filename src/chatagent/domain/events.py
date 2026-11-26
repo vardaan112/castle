@@ -547,7 +547,13 @@ class WorkerFailed(EventBase):
 
 
 class ToolCalled(EventBase):
-    """A worker called a tool, with the arguments hashed so a repeat is visible in the log."""
+    """A worker called a tool, with the arguments hashed so a repeat is visible in the log.
+
+    ``as_of_bucket`` is which of the tool's cache buckets the call fell in, and it is what makes
+    two reads either side of a boundary tell apart in the log: without it they carry the same tool,
+    the same argument hash and ``cache_hit`` false twice, and a reader sees a cache that is not
+    working. It is ``None`` for a call that never reached a handler.
+    """
 
     type: Literal["ToolCalled"] = "ToolCalled"
 
@@ -560,6 +566,8 @@ class ToolCalled(EventBase):
     args_hash: ArgsHashField
 
     cache_hit: bool
+
+    as_of_bucket: int | None
 
 
 class ResultReady(EventBase):

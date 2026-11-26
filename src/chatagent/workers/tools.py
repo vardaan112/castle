@@ -42,7 +42,7 @@ from chatagent.ports.model import (
     ToolSpec,
     ToolUseBlock,
 )
-from chatagent.workers.cache import NEVER_CACHED, ToolCache
+from chatagent.workers.cache import NEVER_CACHED, ToolCache, bucket_index
 
 __all__ = [
     "DAY_BUCKET_SECONDS",
@@ -291,7 +291,14 @@ class CorrelationResult(BaseModel):
 
 
 class ToolCallRecord(BaseModel):
-    """One tool call as the log will carry it, and whether it cost a fetch."""
+    """One tool call as the log will carry it, and whether it cost a fetch.
+
+    ``as_of_bucket`` is which of the tool's cache buckets the call's ``as_of`` fell in. Without it
+    two reads either side of a bucket boundary log identically - same tool, same argument hash,
+    ``cache_hit`` false twice - and a reader cannot tell a boundary crossing from a cache bug. It
+    is ``None`` only for a call that never reached a handler, because a refused call has no
+    validated arguments and so no bucket to name.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -300,6 +307,8 @@ class ToolCallRecord(BaseModel):
     args_hash: ArgsHashField
 
     cache_hit: bool
+
+    as_of_bucket: int | None
 
 
 BARS_ADAPTER: TypeAdapter[tuple[Bar, ...]] = TypeAdapter(tuple[Bar, ...])
@@ -976,7 +985,7 @@ def _error_outcome(use: ToolUseBlock, args_hash: ArgsHash, message: str) -> Tool
     """
     result = ToolResultBlock(tool_use_id=use.id, content=message, is_error=True)
 
-    record = ToolCallRecord(tool=use.name, args_hash=args_hash, cache_hit=False)
+    record = ToolCallRecord(tool=use.name, args_hash=args_hash, cache_hit=False, as_of_bucket=None)
 
     outcome = ToolOutcome(result=result, record=record)
 
@@ -1088,7 +1097,10 @@ class ToolRunner:
         result = ToolResultBlock(tool_use_id=use.id, content=cached.content, is_error=False)
 
         record = ToolCallRecord(
-            tool=definition.name, args_hash=args_hash, cache_hit=cached.cache_hit
+            tool=definition.name,
+            args_hash=args_hash,
+            cache_hit=cached.cache_hit,
+            as_of_bucket=bucket_index(ctx.as_of, definition.bucket_seconds),
         )
 
         outcome = ToolOutcome(result=result, record=record)

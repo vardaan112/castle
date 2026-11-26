@@ -1706,7 +1706,11 @@ def report_for(
     index = 0
 
     while index < tool_call_count:
-        records.append(make_tool_call_record(tool="get_quote", args_hash="a" * 16, cache_hit=False))
+        records.append(
+            make_tool_call_record(
+                tool="get_quote", args_hash="a" * 16, cache_hit=False, as_of_bucket=0
+            )
+        )
 
         index = index + 1
 

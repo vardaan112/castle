@@ -681,6 +681,7 @@ def build_tool_called(index: int, request_id: str = FIRST_REQUEST_ID) -> ToolCal
         tool="price",
         args_hash="abc123",
         cache_hit=False,
+        as_of_bucket=0,
     )
 
     return event

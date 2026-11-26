@@ -473,7 +473,10 @@ def tool_lines_of(events: tuple[Event, ...]) -> tuple[str, ...]:
         if not isinstance(one_event, ToolCalled):
             continue
 
-        lines.append(f"{one_event.request_id} {one_event.tool} cache_hit={one_event.cache_hit}")
+        lines.append(
+            f"{one_event.request_id} {one_event.tool} cache_hit={one_event.cache_hit} "
+            f"bucket={one_event.as_of_bucket}"
+        )
 
     return tuple(lines)
 

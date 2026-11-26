@@ -23,8 +23,8 @@ req_0001_00000001 bob seq=1 rev=1 POSTED quick "NVDA price please?"
 [09:00:04] ResultReady req_0001_00000001 rev=1 attempt=1
 
 -- tools --
-req_0001_00000000 get_quote cache_hit=False
-req_0001_00000001 get_quote cache_hit=True
+req_0001_00000000 get_quote cache_hit=False bucket=29454300
+req_0001_00000001 get_quote cache_hit=True bucket=29454300
 
 -- fetches --
 market reads: 1

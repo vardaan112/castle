@@ -718,6 +718,7 @@ def make_tool_called(
     tool: str,
     args_hash: str,
     cache_hit: bool,
+    as_of_bucket: int | None,
 ) -> ToolCalled:
     """Return the event that records one tool call and whether the cache answered it."""
     arguments: dict[str, Any] = {
@@ -730,6 +731,7 @@ def make_tool_called(
         "tool": tool,
         "args_hash": args_hash,
         "cache_hit": cache_hit,
+        "as_of_bucket": as_of_bucket,
     }
 
     event = ToolCalled(**arguments)
@@ -1418,12 +1420,15 @@ def make_correlation_result(
     return result
 
 
-def make_tool_call_record(*, tool: str, args_hash: str, cache_hit: bool) -> ToolCallRecord:
+def make_tool_call_record(
+    *, tool: str, args_hash: str, cache_hit: bool, as_of_bucket: int | None
+) -> ToolCallRecord:
     """Return one tool call as the log will carry it."""
     arguments: dict[str, Any] = {
         "tool": tool,
         "args_hash": args_hash,
         "cache_hit": cache_hit,
+        "as_of_bucket": as_of_bucket,
     }
 
     record = ToolCallRecord(**arguments)

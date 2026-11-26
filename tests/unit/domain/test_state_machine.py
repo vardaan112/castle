@@ -997,6 +997,7 @@ def build_tool_called(request: Request) -> ToolCalled:
         tool="price",
         args_hash="hash-1",
         cache_hit=False,
+        as_of_bucket=0,
     )
 
     return event

@@ -364,6 +364,7 @@ def draw_worker_reported_for(draw: st.DrawFn, state: ChatState) -> WorkerReporte
                 tool=draw(st.sampled_from(["get_quote", "compute"])),
                 args_hash="a" * 16,
                 cache_hit=draw(st.booleans()),
+                as_of_bucket=draw(st.one_of(st.none(), st.integers(min_value=0, max_value=100))),
             )
         )
 

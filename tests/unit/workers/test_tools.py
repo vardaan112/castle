@@ -4,7 +4,7 @@ import ast
 import asyncio
 import json
 import pathlib
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
 
 import pytest
@@ -28,6 +28,7 @@ from chatagent.workers import cache as cache_module
 from chatagent.workers import tools as tools_module
 from chatagent.workers.cache import ToolCache
 from chatagent.workers.tools import (
+    QUOTE_BUCKET_SECONDS,
     TOOL_DEFINITIONS,
     TOOL_SPECS,
     ToolContext,
@@ -477,6 +478,69 @@ def test_pruning_drops_every_keyword_outside_the_subset(
     pruned = schema_without_unsupported_keywords(given)
 
     assert pruned == expected, label
+
+
+async def test_two_reads_either_side_of_a_bucket_boundary_are_told_apart_in_the_record() -> None:
+    """This is the one thing ``as_of_bucket`` exists for, so it is the one thing pinned.
+
+    Everything else about the two records matches: same tool, same argument hash, and a miss both
+    times, because the second read falls in a bucket the first never wrote. Before the field was
+    added the pair was byte-identical and an operator reading the log saw a cache that was not
+    working. No scenario crosses a boundary, so without this test the field would be rendered
+    everywhere and exercised nowhere.
+    """
+    market = FakeMarket()
+
+    portfolios = FakePortfolios()
+
+    shared_cache = ToolCache(FakeClock(CLOCK_START))
+
+    first_context = ToolContext(
+        as_of=AS_OF, market=market, portfolios=portfolios, cache=shared_cache
+    )
+
+    one_bucket_later = AS_OF + timedelta(seconds=QUOTE_BUCKET_SECONDS)
+
+    second_context = ToolContext(
+        as_of=one_bucket_later, market=market, portfolios=portfolios, cache=shared_cache
+    )
+
+    first = await run_one(first_context, "get_quote", {"ticker": "NVDA"})
+
+    second = await run_one(second_context, "get_quote", {"ticker": "NVDA"})
+
+    assert first.record.tool == second.record.tool
+
+    assert first.record.args_hash == second.record.args_hash
+
+    assert first.record.cache_hit is False
+
+    assert second.record.cache_hit is False, "the later read was served from the earlier bucket"
+
+    assert first.record.as_of_bucket != second.record.as_of_bucket, (
+        "a bucket crossing still logs identically, which is the bug this field closes"
+    )
+
+
+async def test_two_reads_inside_one_bucket_share_it_and_the_second_is_served() -> None:
+    """The other side of the same coin, so the field cannot be read as "always different"."""
+    market = FakeMarket()
+
+    portfolios = FakePortfolios()
+
+    shared_cache = ToolCache(FakeClock(CLOCK_START))
+
+    context = ToolContext(as_of=AS_OF, market=market, portfolios=portfolios, cache=shared_cache)
+
+    first = await run_one(context, "get_quote", {"ticker": "NVDA"})
+
+    second = await run_one(context, "get_quote", {"ticker": "NVDA"})
+
+    assert first.record.as_of_bucket == second.record.as_of_bucket
+
+    assert first.record.cache_hit is False
+
+    assert second.record.cache_hit is True
 
 
 def test_the_tool_schema_keywords_do_not_drift_from_the_confirmed_subset() -> None:
