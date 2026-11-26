@@ -40,15 +40,21 @@ class ModelWorkerRunner:
         self._sinks: dict[WorkerId, SteerSink] = {}
 
     async def fast_take(self, start: StartFastTake) -> str | None:
-        """Make no quick take: a real fast take is a model call this part does not wire yet.
+        """Ask the worker for one sentence to post while the real answer is still running.
+
+        It is the worker's own model call, with no tools and a short cap, so a take cannot read
+        the market and cannot become a second answer racing the first. A take that fails comes
+        back as ``None``: the chat loses a courtesy, not an answer.
 
         Args:
-            start: Ignored.
+            start: The request, revision and spec to take a pass at.
 
         Returns:
-            None, which the actor treats as "nothing to say".
+            The take's text, or ``None`` when there is nothing worth posting.
         """
-        return None
+        taken = await self._worker.fast_take(start.spec, start.revision)
+
+        return taken
 
     async def run(self, start: StartWorker, context: ChatContext) -> WorkerReported | WorkerErrored:
         """Answer one request and hand the outcome back in the actor's own shape.

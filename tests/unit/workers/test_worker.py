@@ -14,13 +14,14 @@ from chatagent.adapters.clock_fake import FakeClock
 from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.adapters.market_fake import FakeMarket, FakePortfolios
 from chatagent.adapters.model_scripted import ScriptedModel, ScriptStep
-from chatagent.domain.events import MAX_ANSWER_LENGTH
+from chatagent.domain.events import MAX_ANSWER_LENGTH, MAX_FAST_TAKE_LENGTH
 from chatagent.domain.ids import (
     ChatId,
     Revision,
     WorkerId,
     make_chat_id,
     make_request_id,
+    make_revision,
     make_worker_id,
 )
 from chatagent.domain.messages import ChatMessage
@@ -53,6 +54,9 @@ from chatagent.workers.worker import (
     CONTEXT_HEADING,
     DEFAULT_BUDGETS,
     DEFAULT_WORKER_MODEL,
+    FAST_TAKE_MAX_TOKENS,
+    FAST_TAKE_REQUIRED_PHRASES,
+    FAST_TAKE_SYSTEM_PROMPT,
     MAX_PROMPT_CHARACTERS,
     REQUIRED_PROMPT_PHRASES,
     WORKER_SYSTEM_PROMPT,
@@ -70,6 +74,7 @@ from chatagent.workers.worker import (
     assistant_message_of,
     build_worker_request,
     chat_context_text,
+    checked_fast_take_prompt,
     checked_worker_prompt,
     empty_answer_reason,
     failure_reason_for,
@@ -1606,3 +1611,115 @@ async def test_closing_a_worker_cancels_the_fetches_its_cache_still_has_running(
 
 
 A_LONG_FETCH = 3600.0
+
+A_SHORT_FETCH = 1.0
+
+
+async def test_a_quick_take_is_one_sentence_with_no_tool_offered() -> None:
+    """A take reads no market, so the call that makes one offers nothing to read it with."""
+    take_text = "looking at NVDA now, the full answer is still running"
+
+    take_block = make_text_block(text=take_text)
+
+    response = make_model_response(
+        stop_reason="end_turn",
+        content=(take_block,),
+        input_tokens=10,
+        output_tokens=10,
+    )
+
+    model = ScriptedModel((response,))
+
+    parts = parts_on(model, A_SHORT_FETCH)
+
+    spec = spec_for("what's the price of NVDA?", ("NVDA",), "deep")
+
+    taken = await parts.worker.fast_take(spec, make_revision(1))
+
+    assert taken == take_text
+
+    assert len(model.calls) == 1
+
+    call = model.calls[0]
+
+    assert call.purpose == "fast_take"
+
+    assert call.tools == (), "a quick take was offered a tool"
+
+    assert call.tool_choice == "none"
+
+    assert call.max_tokens == FAST_TAKE_MAX_TOKENS
+
+
+async def test_a_quick_take_whose_call_fails_says_nothing() -> None:
+    """The real answer is already on its way, so a failed take loses a courtesy, not an answer."""
+    model = ScriptedModel((ServerError("the provider fell over"),))
+
+    parts = parts_on(model, A_SHORT_FETCH)
+
+    spec = spec_for("what's the price of NVDA?", ("NVDA",), "deep")
+
+    taken = await parts.worker.fast_take(spec, make_revision(1))
+
+    assert taken is None
+
+
+async def test_a_quick_take_that_comes_back_empty_says_nothing() -> None:
+    """Posting an empty line in the chat is worse than posting nothing at all."""
+    blank_block = make_text_block(text="   ")
+
+    response = make_model_response(
+        stop_reason="end_turn",
+        content=(blank_block,),
+        input_tokens=10,
+        output_tokens=10,
+    )
+
+    model = ScriptedModel((response,))
+
+    parts = parts_on(model, A_SHORT_FETCH)
+
+    spec = spec_for("what's the price of NVDA?", ("NVDA",), "deep")
+
+    taken = await parts.worker.fast_take(spec, make_revision(1))
+
+    assert taken is None
+
+
+async def test_a_quick_take_longer_than_the_event_allows_is_cut_to_fit() -> None:
+    """`FastTakeReady` caps its text, so a chatty model must not fail the append instead."""
+    overlong = "x" * (MAX_FAST_TAKE_LENGTH + 50)
+
+    long_block = make_text_block(text=overlong)
+
+    response = make_model_response(
+        stop_reason="end_turn",
+        content=(long_block,),
+        input_tokens=10,
+        output_tokens=10,
+    )
+
+    model = ScriptedModel((response,))
+
+    parts = parts_on(model, A_SHORT_FETCH)
+
+    spec = spec_for("what's the price of NVDA?", ("NVDA",), "deep")
+
+    taken = await parts.worker.fast_take(spec, make_revision(1))
+
+    assert taken is not None
+
+    assert len(taken) == MAX_FAST_TAKE_LENGTH
+
+
+def test_the_quick_take_prompt_must_keep_its_three_rules() -> None:
+    """The first rule is the one that matters: a take with no tools must not invent a figure."""
+    for one_phrase in FAST_TAKE_REQUIRED_PHRASES:
+        without_it = FAST_TAKE_SYSTEM_PROMPT.replace(one_phrase, "")
+
+        with pytest.raises(ValueError, match="no longer says"):
+            checked_fast_take_prompt(without_it)
+
+    kept = checked_fast_take_prompt(FAST_TAKE_SYSTEM_PROMPT)
+
+    assert kept == FAST_TAKE_SYSTEM_PROMPT

@@ -18,7 +18,7 @@ from importlib import resources
 from types import MappingProxyType
 from typing import Literal, get_args
 
-from chatagent.domain.events import MAX_ANSWER_LENGTH, FailureReason
+from chatagent.domain.events import MAX_ANSWER_LENGTH, MAX_FAST_TAKE_LENGTH, FailureReason
 from chatagent.domain.ids import ChatId, ModelCallId, RequestId, Revision, WorkerId
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import CostClass, RequestSpec
@@ -97,6 +97,20 @@ WORKER_PROMPT_DIRECTORY = "prompts"
 
 WORKER_PROMPT_FILE = "worker.md"
 
+FAST_TAKE_PROMPT_FILE = "fast_take.md"
+
+FAST_TAKE_REQUIRED_PHRASES = (
+    "no tools and no data",
+    "personal investment advice",
+    "One sentence",
+)
+"""The three rules the quick take's prompt may not lose, held to the file by its loader.
+
+The first is the one that matters: a take is made with no tool call at all, so a prompt that stops
+forbidding figures is a prompt that invites the model to invent one into the chat ahead of the
+real answer. The other two keep it short and keep it out of advice.
+"""
+
 MAX_PROMPT_CHARACTERS = 3500
 """The longest the worker's system prompt may be, in characters.
 
@@ -123,6 +137,11 @@ DEFAULT_MAX_TOKENS = 2000
 DEFAULT_TEMPERATURE = 0.0
 
 WORKER_PURPOSE: Literal["worker"] = "worker"
+
+FAST_TAKE_PURPOSE: Literal["fast_take"] = "fast_take"
+
+FAST_TAKE_MAX_TOKENS = 200
+"""Enough for one sentence and no more, so a take cannot run long enough to be the answer."""
 
 WORKER_TOOL_CHOICE: ToolChoice = "auto"
 """The worker never forces a tool call.
@@ -313,6 +332,45 @@ def _load_worker_prompt() -> str:
 
 
 WORKER_SYSTEM_PROMPT = _load_worker_prompt()
+
+
+def checked_fast_take_prompt(text: str) -> str:
+    """Return the quick take's prompt, having held it to its three rules.
+
+    Args:
+        text: The prompt as the file holds it.
+
+    Returns:
+        The same text.
+
+    Raises:
+        ValueError: If the prompt has lost one of the phrases it may not lose.
+    """
+    for one_phrase in FAST_TAKE_REQUIRED_PHRASES:
+        if one_phrase not in text:
+            raise ValueError(f"the fast take prompt no longer says {one_phrase!r}")
+
+    return text
+
+
+def _load_fast_take_prompt() -> str:
+    """Return the quick take's system prompt, read from the package's own data and checked.
+
+    Returns:
+        The prompt text.
+    """
+    package_files = resources.files(WORKER_PROMPT_PACKAGE)
+
+    prompt_file = package_files.joinpath(WORKER_PROMPT_DIRECTORY, FAST_TAKE_PROMPT_FILE)
+
+    prompt_text = prompt_file.read_text(encoding="utf-8")
+
+    checked = checked_fast_take_prompt(prompt_text)
+
+    return checked
+
+
+FAST_TAKE_SYSTEM_PROMPT = _load_fast_take_prompt()
 
 
 @dataclass(frozen=True)
@@ -661,6 +719,41 @@ def build_worker_request(messages: tuple[ModelMessage, ...], config: WorkerConfi
     return request
 
 
+def build_fast_take_request(
+    spec: RequestSpec, revision: Revision, config: WorkerConfig
+) -> ModelRequest:
+    """Return the single model call a quick take is.
+
+    No tools, a short cap and the question as the only message. A take exists to say that the
+    question was understood and the real answer is coming, so anything that let it read the market
+    would make it a second answer racing the first.
+
+    Args:
+        spec: The request being taken a pass at.
+        revision: Which revision of it.
+        config: The tunables, which name the model.
+
+    Returns:
+        The request.
+    """
+    request_block = TextBlock(text=request_text(spec, revision))
+
+    one_message = ModelMessage(role="user", content=(request_block,))
+
+    request = ModelRequest(
+        purpose=FAST_TAKE_PURPOSE,
+        model=config.model,
+        system=FAST_TAKE_SYSTEM_PROMPT,
+        messages=(one_message,),
+        tools=(),
+        tool_choice="none",
+        max_tokens=FAST_TAKE_MAX_TOKENS,
+        temperature=config.temperature,
+    )
+
+    return request
+
+
 def tool_uses_of(response: ModelResponse) -> tuple[ToolUseBlock, ...]:
     """Return the tool calls one response asked for, in the order it asked.
 
@@ -836,6 +929,43 @@ class Worker:
         queue.put(Steer(spec=spec, revision=revision))
 
         return True
+
+    async def fast_take(self, spec: RequestSpec, revision: Revision) -> str | None:
+        """Return one sentence to post while the real answer is still being worked out.
+
+        One model call, no tools, a short cap. A take that fails is not worth retrying or
+        reporting: the real answer is already on its way, so the chat loses a courtesy rather than
+        an answer. That is why every model error becomes ``None`` here instead of a failure the
+        actor has to handle.
+
+        A take whose text comes back empty is also ``None``, because posting an empty line is
+        worse than posting nothing.
+
+        Args:
+            spec: The request being taken a pass at.
+            revision: Which revision of it, so a take names the question as it now stands.
+
+        Returns:
+            The take's text, or ``None`` when there is nothing worth posting.
+        """
+        request = build_fast_take_request(spec, revision, self._config)
+
+        try:
+            response = await self._model.create(request)
+        except ModelError:
+            return None
+
+        text = answer_of(response)
+
+        trimmed = text.strip()
+
+        if trimmed == "":
+            return None
+
+        if len(trimmed) > MAX_FAST_TAKE_LENGTH:
+            return trimmed[:MAX_FAST_TAKE_LENGTH]
+
+        return trimmed
 
     async def run(self, job: WorkerJob) -> WorkerOutcome:
         """Answer one request inside its budget, or say why it could not be answered.

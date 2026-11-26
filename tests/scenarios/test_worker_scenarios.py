@@ -119,7 +119,13 @@ def events_of_type[EventType: Event](
 
 
 async def test_cancel_mid_tool_call() -> None:
-    """A worker cancelled with two quotes in flight posts nothing and reports nothing."""
+    """A worker cancelled with two quotes in flight reports nothing and answers nothing.
+
+    It does post a quick take, and that is not a leak. The question is deep, so a take goes out at
+    once; the cancel arrives a second later. A take already in the chat cannot be recalled, and it
+    is not an answer. What would be wrong is a take posted *after* the cancel, so that is what is
+    asserted: the policy's terminal-request guard is what prevents it.
+    """
     run = await played(CANCEL_MID_TOOL_CALL)
 
     request_id = request_from(run, "q1")
@@ -136,11 +142,26 @@ async def test_cancel_mid_tool_call() -> None:
 
     answers: list[PostIntended] = []
 
+    takes: list[PostIntended] = []
+
     for one_intention in events_of_type(run, PostIntended):
+        if one_intention.part == "fast":
+            takes.append(one_intention)
+
+            continue
+
         if one_intention.part not in ("ack", "cancel_ack"):
             answers.append(one_intention)
 
-    assert answers == [], "a cancelled request still had something posted about it"
+    assert answers == [], "a cancelled request still had an answer posted about it"
+
+    cancelled_at = events_of_type(run, RequestCancelled)[0].at
+
+    for one_take in takes:
+        assert one_take.at < cancelled_at, (
+            "a quick take was posted after the request was cancelled, which the policy's "
+            "terminal-request guard is supposed to prevent"
+        )
 
     assert run.market.most_in_flight == 2, "the two quotes of one turn did not overlap"
 

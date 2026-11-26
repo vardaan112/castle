@@ -48,7 +48,7 @@ from chatagent.sim.oracle_intake import OracleIntake
 from chatagent.sim.worker_runner import ModelWorkerRunner
 from chatagent.workers.cache import ToolCache
 from chatagent.workers.tools import TOOL_DEFINITIONS, ToolRunner
-from chatagent.workers.worker import Worker, WorkerConfig
+from chatagent.workers.worker import FAST_TAKE_PURPOSE, Worker, WorkerConfig
 from tests.builders import make_model_response, make_text_block, make_tool_use_block
 from tests.fakes.market_counting import CountingMarket
 from tests.scenarios.runner import (
@@ -229,6 +229,39 @@ def tool_results_in(request: ModelRequest) -> int:
     return found
 
 
+def _scripted_take(request: ModelRequest) -> ModelResponse:
+    """Return one sentence for a quick take, which is a different call from an answer.
+
+    A take is offered no tools, so answering it the way an answer is answered -- by asking for a
+    quote -- returns a response with no text in it and the actor posts nothing. That is exactly
+    what happened when the take was first wired: the `fast_then_full` golden came out with no
+    `:fast` line and the scenario named for the behaviour did not show it.
+
+    Args:
+        request: The take call the worker built.
+
+    Returns:
+        A one-sentence take naming the symbols, and no figure, because a take reads no market.
+    """
+    tickers = _tickers_asked_about(request)
+
+    named = TICKER_SEPARATOR.join(tickers)
+
+    if len(tickers) == NOTHING_PENDING:
+        named = NO_TICKERS_TEXT
+
+    take_block = make_text_block(text=f"looking at {named} now, the full answer is still running")
+
+    taken = make_model_response(
+        stop_reason="end_turn",
+        content=(take_block,),
+        input_tokens=SOME_INPUT_TOKENS,
+        output_tokens=SOME_OUTPUT_TOKENS,
+    )
+
+    return taken
+
+
 def scripted_turn(request: ModelRequest) -> ModelResponse:
     """Return what this model says about one request: quote every symbol, then answer.
 
@@ -241,6 +274,9 @@ def scripted_turn(request: ModelRequest) -> ModelResponse:
     Returns:
         A turn asking for one quote per symbol, or the final answer once the quotes are in.
     """
+    if request.purpose == FAST_TAKE_PURPOSE:
+        return _scripted_take(request)
+
     tickers = _tickers_asked_about(request)
 
     ticker_count = len(tickers)
