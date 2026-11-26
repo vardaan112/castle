@@ -49,7 +49,7 @@ from chatagent.actor.inputs import (
     WorkerReported,
     WorkerSteeredInput,
 )
-from chatagent.domain.chat_state import ChatState, unblockable
+from chatagent.domain.chat_state import ChatState, OpenQuestion, unblockable
 from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.events import (
     AmendMode,
@@ -1090,6 +1090,36 @@ def _clarified_message_ids(
     return message_ids
 
 
+def _question_is_about_the_senders_own_request(
+    run: _Run, open_question: OpenQuestion, sender: UserId
+) -> bool:
+    """Say whether the request an open question names belongs to the member answering it.
+
+    A question that names no request is about the burst alone, and answering it is always the
+    sender's business. A question that names one must name the sender's own, or answering it would
+    let one member steer another member's request through a clarification.
+
+    Args:
+        run: The step being decided.
+        open_question: The question the sender owes an answer to.
+        sender: Who is answering.
+
+    Returns:
+        True when the answer may be applied to that question.
+    """
+    named_request_id = open_question.request_id
+
+    if named_request_id is None:
+        return True
+
+    named_request = run.state.requests.get(named_request_id)
+
+    if named_request is None:
+        return False
+
+    return named_request.requester == sender
+
+
 def _apply_answer(
     run: _Run,
     decision: IntakeDecision,
@@ -1104,6 +1134,10 @@ def _apply_answer(
     model may also call a burst an ``answer``: from someone who owes nothing, that is a new
     question and is created as one.
 
+    The question is looked up by sender, so it is always the sender's own. What is checked here is
+    the request it names: a question about somebody else's request must not let this sender amend
+    it, so that answer becomes a new question too.
+
     Args:
         run: The step being decided.
         decision: What intake concluded, which the new-question path reads.
@@ -1116,6 +1150,11 @@ def _apply_answer(
     open_question = run.state.open_questions.get(sender)
 
     if open_question is None:
+        _create_fresh_request(run, decision, burst, now, ids)
+
+        return
+
+    if not _question_is_about_the_senders_own_request(run, open_question, sender):
         _create_fresh_request(run, decision, burst, now, ids)
 
         return
@@ -1564,6 +1603,11 @@ def _on_worker_errored(
     target = run.state.requests.get(actor_input.request_id)
 
     if target is None:
+        return
+
+    request_is_finished = is_terminal(target.state)
+
+    if request_is_finished:
         return
 
     attempts_so_far = run.state.attempts.get(actor_input.request_id, NO_ATTEMPTS)

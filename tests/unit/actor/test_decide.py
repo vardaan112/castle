@@ -86,6 +86,7 @@ from chatagent.intake.rules import IntakeConfig
 from chatagent.outbox.outbox import DeliveryOutcome, PermanentFailure, RetryAfter
 from chatagent.workers.tools import ToolCallRecord
 from tests.builders import (
+    make_clarification_asked,
     make_inbound_message,
     make_intake_decision,
     make_post_confirmed,
@@ -2134,6 +2135,44 @@ def test_a_failure_from_an_untracked_worker_requeues_nothing() -> None:
     assert effects_of(step, RequestSlot) == []
 
 
+TERMINAL_STATES_A_FAILURE_CAN_ARRIVE_AT = [
+    RequestState.CANCELLED,
+    RequestState.FAILED,
+    RequestState.POSTED,
+]
+
+
+@pytest.mark.parametrize("terminal_state", TERMINAL_STATES_A_FAILURE_CAN_ARRIVE_AT)
+def test_a_failure_for_a_request_that_has_already_finished_appends_nothing(
+    terminal_state: RequestState,
+) -> None:
+    """A late failure for a finished request is absorbed by the fold, so appending it is noise.
+
+    The state machine already drops a report from a worker the request no longer tracks, and a
+    terminal request tracks none, so the event changed nothing except the chat's version. A FAILED
+    request may still be owed its apology, which `plan` decides independently, so this holds the
+    failure event itself absent rather than the whole step empty. The guard is keyed on the request
+    being finished rather than on the worker being live, deliberately: a
+    stale failure on a request that is **still running** must still be read, because part 6.3 turns
+    it into a retry rather than an ending, and a liveness-keyed guard would swallow it.
+    """
+    scenario = chat_with_request_in(terminal_state)
+
+    assert scenario.request_id is not None
+
+    step = run(scenario.state, errored_for(scenario))
+
+    assert "WorkerFailed" not in event_types(step), (
+        "a finished request was given a second failure event"
+    )
+
+    assert effects_of(step, RequestSlot) == []
+
+    folded = folds_cleanly(scenario.state, step)
+
+    assert folded.requests[scenario.request_id].state == terminal_state
+
+
 def test_a_failure_for_a_request_this_chat_never_created_does_nothing() -> None:
     """There is no request to move, so there is nothing to append."""
     scenario = chat_with_request_in(RequestState.RUNNING)
@@ -3731,6 +3770,150 @@ def test_an_answer_decision_from_a_sender_who_owes_nothing_reruns_nothing() -> N
     assert effects_of(step, RunIntakeModel) == []
 
     assert "ClarificationAnswered" not in event_types(step)
+
+
+BOBS_ANSWER_MESSAGE_ID = "msg-2"
+
+
+def chat_where_bob_owes_a_question_about_alices_request() -> ChatState:
+    """Return a chat where bob has been asked a question that names alice's request.
+
+    The state is folded by hand because the actor cannot reach it: every ``ClarificationAsked``
+    under ``src/`` is built with no request id, so a question naming one is not producible today.
+    What makes it worth guarding is that a later part sets that field, and then nothing else would
+    stop one member's answer steering another member's request.
+    """
+    scenario = chat_with_request_in(RequestState.RUNNING)
+
+    assert scenario.request_id is not None
+
+    state = scenario.state.apply(message_at(2, BOB, "the five year one", None))
+
+    asked = make_clarification_asked(
+        event_id="ev-crossed",
+        chat_id=state.chat_id,
+        at=START,
+        causation_id=None,
+        user_id=BOB,
+        request_id=scenario.request_id,
+        message_ids=(BOBS_ANSWER_MESSAGE_ID,),
+        question="which five years?",
+        expires_at=START + timedelta(seconds=CLARIFY_TIMEOUT_S),
+    )
+
+    return state.apply(asked)
+
+
+def test_an_answer_to_a_question_naming_another_members_request_becomes_a_new_question() -> None:
+    """Bob may not steer alice's request by answering a question that happens to name it.
+
+    The question is looked up by sender, so it is always bob's own; the hole is the request it
+    names. Without this check the answer re-runs intake with ``target_hint`` set to alice's
+    request, and the amendment that follows is attributed to her.
+    """
+    state = chat_where_bob_owes_a_question_about_alices_request()
+
+    answered = IntakeResolved(
+        message_ids=(make_message_id(BOBS_ANSWER_MESSAGE_ID),),
+        decision=decision("answer"),
+        model_call_id=make_model_call_id("mc_0001_00000000"),
+    )
+
+    step = run(state, answered, config=CLARIFY_CONFIG)
+
+    assert "ClarificationAnswered" not in event_types(step), (
+        "bob's answer closed a question about a request that is not his"
+    )
+
+    reruns = effects_of(step, RunIntakeModel)
+
+    assert reruns == [], "the answer was sent back to intake pointing at alice's request"
+
+    assert "RequestCreated" in event_types(step), "the answer did not become a new question"
+
+
+def test_an_answer_to_a_question_naming_a_request_this_chat_never_created_becomes_new() -> None:
+    """A hint nobody can resolve is refused rather than trusted.
+
+    This is the third arm of the ownership check and the one a fold can actually reach: a log
+    holding a question about a request whose creation was never applied. There is no requester to
+    compare against, so the answer cannot be shown to be the sender's business, and it becomes a
+    new question like any other unowned one.
+    """
+    scenario = chat_with_request_in(RequestState.RUNNING)
+
+    state = scenario.state.apply(message_at(2, ALICE, "the five year one", None))
+
+    asked = make_clarification_asked(
+        event_id="ev-ghost",
+        chat_id=state.chat_id,
+        at=START,
+        causation_id=None,
+        user_id=ALICE,
+        request_id="req-never-created",
+        message_ids=(BOBS_ANSWER_MESSAGE_ID,),
+        question="which five years?",
+        expires_at=START + timedelta(seconds=CLARIFY_TIMEOUT_S),
+    )
+
+    state = state.apply(asked)
+
+    answered = IntakeResolved(
+        message_ids=(make_message_id(BOBS_ANSWER_MESSAGE_ID),),
+        decision=decision("answer"),
+        model_call_id=make_model_call_id("mc_0001_00000000"),
+    )
+
+    step = run(state, answered, config=CLARIFY_CONFIG)
+
+    assert "ClarificationAnswered" not in event_types(step)
+
+    assert effects_of(step, RunIntakeModel) == []
+
+    assert "RequestCreated" in event_types(step)
+
+
+def test_an_answer_to_a_question_naming_the_senders_own_request_is_still_applied() -> None:
+    """The looser half: a question that names the answerer's own request still closes normally.
+
+    Without this, a guard that refused every question carrying a request id would read as correct
+    and would quietly break the clarification path the moment a later part sets that field.
+    """
+    scenario = chat_with_request_in(RequestState.RUNNING)
+
+    assert scenario.request_id is not None
+
+    state = scenario.state.apply(message_at(2, ALICE, "the five year one", None))
+
+    asked = make_clarification_asked(
+        event_id="ev-owned",
+        chat_id=state.chat_id,
+        at=START,
+        causation_id=None,
+        user_id=ALICE,
+        request_id=scenario.request_id,
+        message_ids=(BOBS_ANSWER_MESSAGE_ID,),
+        question="which five years?",
+        expires_at=START + timedelta(seconds=CLARIFY_TIMEOUT_S),
+    )
+
+    state = state.apply(asked)
+
+    answered = IntakeResolved(
+        message_ids=(make_message_id(BOBS_ANSWER_MESSAGE_ID),),
+        decision=decision("answer"),
+        model_call_id=make_model_call_id("mc_0001_00000000"),
+    )
+
+    step = run(state, answered, config=CLARIFY_CONFIG)
+
+    assert "ClarificationAnswered" in event_types(step)
+
+    reruns = effects_of(step, RunIntakeModel)
+
+    assert len(reruns) == 1
+
+    assert reruns[0].target_hint == scenario.request_id
 
 
 def test_a_question_at_its_expiry_is_dropped_and_the_chat_is_told() -> None:
