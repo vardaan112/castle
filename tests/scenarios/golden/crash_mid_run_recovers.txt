@@ -1,0 +1,30 @@
+# crash mid run, recovered
+
+before the crash
+----------------
+  0  MessageReceived
+  1  BurstCollected
+  2  IntakeDecided
+  3  RequestCreated
+  4  PostIntended
+  5  WorkerStarted
+  6  PostConfirmed
+  7  PostIntended
+  8  PostConfirmed
+
+after recovery
+--------------
+  0  MessageReceived
+  1  BurstCollected
+  2  IntakeDecided
+  3  RequestCreated
+  4  PostIntended
+  5  WorkerStarted
+  6  PostConfirmed
+  7  PostIntended
+  8  PostConfirmed
+  9  RequestRequeued  reason=crash_recovery
+ 10  WorkerStarted
+ 11  ResultReady
+ 12  PostIntended
+ 13  PostConfirmed

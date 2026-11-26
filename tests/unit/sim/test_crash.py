@@ -14,6 +14,8 @@ from typing import cast
 
 import pytest
 
+from chatagent.adapters.clock_fake import FakeClock
+from chatagent.adapters.gateway_memory import MemoryGateway
 from chatagent.adapters.store_memory import MemoryEventStore
 from chatagent.domain.ids import make_chat_id
 from chatagent.ports.event_store import StoredEvent
@@ -188,7 +190,11 @@ async def test_recovery_that_will_not_settle_is_reported_rather_than_waited_on(
 
     store = MemoryEventStore()
 
-    found = await crash_module.recover_only(store, {"a": CRASH_CHAT}, 7)
+    clock = FakeClock(CRASH_INSTANT)
+
+    found = await crash_module.recover_only(
+        store, {"a": CRASH_CHAT}, 7, clock, MemoryGateway(clock)
+    )
 
     assert found == "recovery would not settle"
 
@@ -208,6 +214,10 @@ async def test_a_chat_whose_recovery_failed_is_not_checked_for_invariants() -> N
 
     dying = CrashingStore(inner=inner, boundary="before_append", crash_on_append=1)
 
-    found = await crash_module.recover_only(dying, {"a": CRASH_CHAT}, 11)
+    clock = FakeClock(CRASH_INSTANT)
+
+    found = await crash_module.recover_only(
+        dying, {"a": CRASH_CHAT}, 11, clock, MemoryGateway(clock)
+    )
 
     assert found is None, f"a failed actor should be skipped, not reported: {found}"

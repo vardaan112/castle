@@ -328,6 +328,8 @@ async def recover_only(
     store: EventStore,
     chat_ids: dict[str, ChatId],
     ids_seed: int,
+    clock: FakeClock,
+    gateway: MemoryGateway,
 ) -> str | None:
     """Build a registry over an existing log, let recovery finish, and close it.
 
@@ -339,14 +341,17 @@ async def recover_only(
         store: The log to recover from.
         chat_ids: The chats the timeline named, so a chat with no log is still asked for.
         ids_seed: What to seed this process's ids with, which must not be the dead process's seed.
+        clock: The clock the dead process was using, because virtual time does not restart.
+        gateway: The platform, which **outlives** the process. Giving the second half a fresh one
+            was wrong in a way that made the whole crash suite pass for the wrong reason: a new
+            gateway holds none of the messages the dead process saw, so every recovered answer
+            quoting one was refused. Measured over ten crash seeds: 48 ``PostFailed`` against 7
+            ``PostConfirmed``, so "no post key is confirmed twice" was holding over a population
+            that had barely posted at all.
 
     Returns:
         The first invariant that broke, or None.
     """
-    clock = FakeClock(SIM_START)
-
-    gateway = MemoryGateway(clock)
-
     ids = SeededIdGen(ids_seed)
 
     intake = OracleIntake(ids)
@@ -461,10 +466,14 @@ async def run_crash_seed(
 
     crashing = CrashingStore(inner=first_store, boundary=boundary, crash_on_append=crash_after)
 
+    clock = FakeClock(SIM_START)
+
+    platform = MemoryGateway(clock)
+
     version_before = 0
 
     try:
-        await run_seed(seed, profile, NO_NOISE, crashing)
+        await run_seed(seed, profile, NO_NOISE, crashing, None, platform, clock)
     finally:
         for one_name in sorted(chat_ids):
             version_before = version_before + await first_store.version(chat_ids[one_name])
@@ -484,7 +493,9 @@ async def run_crash_seed(
     ack_order_broken = False
 
     try:
-        found = await recover_only(second_store, chat_ids, seed + RESTART_ID_OFFSET)
+        found = await recover_only(
+            second_store, chat_ids, seed + RESTART_ID_OFFSET, clock, platform
+        )
 
         if found is not None and ACK_ORDER_MARKER in found:
             ack_order_broken = True

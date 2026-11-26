@@ -56,12 +56,22 @@ SIM_START = datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
 
 NO_NOISE = 0.0
 
-DRAIN_ROUND_LIMIT = 400
+DRAIN_ROUND_LIMIT = 5000
 """How many timers a step may fire before the run is called stuck.
 
 A run that will not settle is a defect, not a reason to spin: the limit turns a hang into a named
 failure with a seed, which is the difference between a report and a timeout. It counts timers
 rather than seconds, because the clock jumps straight to the next one.
+
+**It is a hang detector, not a budget**, and it was 400 until a crash seed failed with "recovery
+would not settle" once in 500 and then passed on a re-run. A virtual clock ought to make a run
+deterministic, and the round count is not: asyncio decides the order ready callbacks run in, and
+that order changes which timers a step fires. Measured over 634 settle calls across 500 crash
+seeds: median 18, p95 41, p99 66, max 270, none at or over 400 in that run — and other runs of the
+same 500 crossed it. So the tail is long and varies between runs of the same seeds.
+
+5000 is far past anything measured and still immediate against a real hang, which does not stop at
+a number at all.
 """
 
 WORKER_FAILURE_REASONS: Mapping[FailureKind, FailureReason] = {
@@ -441,6 +451,8 @@ async def run_seed(
     noise: float = NO_NOISE,
     store: EventStore | None = None,
     ids_seed: int | None = None,
+    gateway: MemoryGateway | None = None,
+    clock: FakeClock | None = None,
 ) -> SeedRun:
     """Run one seed to the end, checking every invariant after every message.
 
@@ -455,6 +467,13 @@ async def run_seed(
             mints fresh ids, so the half of a crash run that comes after the crash needs its own
             stream: reusing the first half's would mint event ids the log already holds, and the
             store would refuse them as the duplicates they are.
+        gateway: The platform to deliver through, or None for a fresh one. A crash run passes the
+            **same** gateway to both halves, because a platform outlives a process: it still holds
+            every message the dead process saw, and a post that quotes one has to be accepted.
+        clock: The clock to run on, or None for a fresh one at ``SIM_START``. A caller passing a
+            gateway has to pass its clock too: a gateway stamps what it delivers from the clock it
+            was built with, so two clocks in one run would have the platform timestamping messages
+            from a clock that never moved.
 
     Returns:
         What the seed left behind, including the first invariant that broke.
@@ -463,9 +482,11 @@ async def run_seed(
 
     chat_ids = chat_ids_of(timeline)
 
-    clock = FakeClock(SIM_START)
+    if clock is None:
+        clock = FakeClock(SIM_START)
 
-    gateway = MemoryGateway(clock)
+    if gateway is None:
+        gateway = MemoryGateway(clock)
 
     if store is None:
         store = MemoryEventStore()

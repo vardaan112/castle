@@ -62,6 +62,7 @@ from tests.scenarios.scenario import ArmSendFailure, At, Scenario
 from tests.scenarios.test_budget_scenarios import (
     EVERY_SCENARIO as EVERY_BUDGET_SCENARIO,
 )
+from tests.scenarios.test_crash_golden import CRASH_GOLDEN_NAME
 from tests.scenarios.test_model_intake_scenarios import (
     EVERY_SCENARIO as EVERY_MODEL_SCENARIO,
 )
@@ -682,8 +683,11 @@ def test_every_golden_on_disk_belongs_to_a_scenario() -> None:
     """A golden left behind by a renamed scenario is a file nobody reads, so it fails here.
 
     One directory holds every suite's goldens — this one, part 4.4's multi-chat one, 5.2's
-    model-intake one, 6.2's worker one, 6.3's steering one and 6.5's budget one — so
-    all of them are asked what they are named before a file is called an orphan.
+    model-intake one, 6.2's worker one, 6.3's steering one, 6.5's budget one and 9.1's crash one —
+    so all of them are asked what they are named before a file is called an orphan.
+
+    The crash golden is named rather than generated from a scenario list, because it is not a
+    ``Scenario``: a scenario plays one chat through one registry, and a crash needs two.
     """
     named: list[str] = []
 
@@ -704,6 +708,8 @@ def test_every_golden_on_disk_belongs_to_a_scenario() -> None:
 
     for one_budget_scenario in EVERY_BUDGET_SCENARIO:
         named.append(one_budget_scenario.name)
+
+    named.append(CRASH_GOLDEN_NAME)
 
     directory = golden_path("probe").parent
 
