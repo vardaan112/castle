@@ -36,6 +36,7 @@ __all__ = [
     "Profile",
     "Timeline",
     "generate",
+    "ticker_in",
 ]
 
 Profile = Literal["calm", "busy", "chaotic"]
@@ -379,6 +380,10 @@ def _planned_messages(
     """
     planned: list[PlannedMessage] = []
 
+    ticker_of: dict[int, str] = {}
+
+    class_of: dict[int, CostClass] = {}
+
     at_ms = 0
 
     answerable: list[int] = []
@@ -413,13 +418,31 @@ def _planned_messages(
         if label in ("question", "follow_up", "amend_narrowing", "amend_broadening"):
             chosen_class = generator.weighted_pick(list(COST_WEIGHTS))
 
+            inherited_ticker: str | None = None
+
+            narrows_its_target = label == "amend_narrowing" and replies_to is not None
+
+            if narrows_its_target:
+                assert replies_to is not None
+
+                inherited_class = class_of.get(replies_to)
+
+                if inherited_class is not None:
+                    chosen_class = inherited_class
+
+                inherited_ticker = ticker_of.get(replies_to)
+
             cost_class = chosen_class
 
             bounds = DURATION_BOUNDS[chosen_class]
 
             duration_ms = generator.between(bounds[0], bounds[1])
 
-            text = _cost_text(generator, label, chosen_class)
+            text = _cost_text(generator, label, chosen_class, inherited_ticker)
+
+            ticker_of[index] = ticker_in(text)
+
+            class_of[index] = chosen_class
         else:
             text = _no_cost_text(generator, label)
 
@@ -470,22 +493,56 @@ def _no_cost_text(generator: Rng, label: MessageLabel) -> str:
     return generator.pick(list(PRONOUN_LINES))
 
 
-def _cost_text(generator: Rng, label: MessageLabel, cost_class: CostClass) -> str:
+def ticker_in(text: str) -> str:
+    """Return the symbol one planned text names, or the empty string when it names none.
+
+    The timeline has to know which symbol each message used so a narrowing amendment can reuse its
+    target's. It is read back out of the text rather than carried alongside it, because the text is
+    what both the oracle and a real classifier read, and a field that disagreed with the words
+    would be a second truth.
+
+    Args:
+        text: The planned text.
+
+    Returns:
+        The symbol, or the empty string.
+    """
+    for one_ticker in TICKERS:
+        if one_ticker in text:
+            return one_ticker
+
+    return ""
+
+
+def _cost_text(
+    generator: Rng,
+    label: MessageLabel,
+    cost_class: CostClass,
+    inherited_ticker: str | None = None,
+) -> str:
     """Return text whose words imply both the label and the cost class it is given.
 
     The function is split from the no-cost one so that neither carries a branch the other makes
     unreachable: a cancel never has a cost class and a question always does, so one function taking
     an optional class would have had a dead arm whichever way it was written.
 
+    ``inherited_ticker`` is what lets a narrowing amendment name the same symbol as the request it
+    narrows. Without it the symbol was drawn fresh, so an amendment almost never kept its target's
+    ticker and the actor restarted the worker instead of steering it.
+
     Args:
         generator: Where the symbol choice comes from.
         label: What the message is.
         cost_class: Its cost class.
+        inherited_ticker: The symbol to reuse, or None to draw one.
 
     Returns:
         The text.
     """
     ticker = generator.pick(list(TICKERS))
+
+    if inherited_ticker is not None:
+        ticker = inherited_ticker
 
     if label == "amend_narrowing":
         return f"make that just {ticker} and nothing else"

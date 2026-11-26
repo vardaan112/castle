@@ -9,9 +9,11 @@ question and per attempt, so a retry and an exhausted budget are both reachable 
 Cancellation is spec section 8's: the ``CancelledError`` is counted here for a test to read and
 then re-raised untouched, and the fake reports nothing at all. Nothing it counts reaches the log.
 
-Steering is the fourth property. This fake's whole run is one tool boundary, so a run still
-spending its time takes the amendment at once and answers the steered revision, and one whose time
-is spent is refused.
+Steering is the fourth property. A run is divided into ``STEER_BOUNDARIES`` chunks, standing for
+a real worker's tool boundaries: an amendment arriving before the last one is taken at once and the
+steered revision is answered, while one arriving in the final chunk is refused, because the answer
+being composed is already the one that will arrive. That refusal is what leaves a stale answer for
+the revision fence to catch, and it is why the run is chunked rather than a single sleep.
 """
 
 import asyncio
@@ -50,6 +52,15 @@ DURATION_BY_COST_CLASS: Mapping[CostClass, float] = {
     "deep": DEEP_SECONDS,
 }
 
+STEER_BOUNDARIES = 4
+"""How many chunks a run is divided into, and so how many chances it has to take an amendment.
+
+Four rather than one because one made a refused steer unreachable, and rather than many because
+each chunk is a clock timer and the simulation runs two thousand seeds.
+"""
+
+LAST_CHUNK = 1
+
 FIRST_ATTEMPT = 1
 
 NO_TOOL_CALLS = ()
@@ -62,11 +73,20 @@ class LiveRun:
     Frozen, like every dataclass under ``src/``: a steer replaces the entry in the table rather
     than rewriting the one that is there, so nothing holding a reference to it can see the spec
     change under them mid-turn.
+
+    ``chunks_left`` is what makes a refused steer reachable. A real worker can only take an
+    amendment at a tool boundary, and once it is past its last one the answer it is already
+    composing is the one that arrives. This fake used to be a single boundary, so a steer either
+    applied or found no run at all, and the stale answer the revision fence exists to catch could
+    not happen: a simulation of 45 runs produced zero ``ResultDiscarded`` events, and a planted bug
+    that removed the fence was caught by none of 120 seeds.
     """
 
     spec: RequestSpec
 
     revision: Revision
+
+    chunks_left: int
 
 
 @dataclass(frozen=True)
@@ -161,16 +181,29 @@ class FakeWorkerRunner:
 
         duration = self._duration_for(question, start.spec.cost_class)
 
-        self._live_runs[start.worker_id] = LiveRun(spec=start.spec, revision=start.revision)
+        self._live_runs[start.worker_id] = LiveRun(
+            spec=start.spec, revision=start.revision, chunks_left=STEER_BOUNDARIES
+        )
 
-        try:
-            await self._clock.sleep(duration)
-        except asyncio.CancelledError:
-            self.cancelled.append(start.worker_id)
+        chunk_seconds = duration / STEER_BOUNDARIES
 
-            self._live_runs.pop(start.worker_id)
+        for _one_chunk in range(STEER_BOUNDARIES):
+            try:
+                await self._clock.sleep(chunk_seconds)
+            except asyncio.CancelledError:
+                self.cancelled.append(start.worker_id)
 
-            raise
+                self._live_runs.pop(start.worker_id)
+
+                raise
+
+            carried = self._live_runs[start.worker_id]
+
+            self._live_runs[start.worker_id] = LiveRun(
+                spec=carried.spec,
+                revision=carried.revision,
+                chunks_left=carried.chunks_left - 1,
+            )
 
         finished_run = self._live_runs.pop(start.worker_id)
 
@@ -228,7 +261,16 @@ class FakeWorkerRunner:
 
                 continue
 
-            self._live_runs[one_worker_id] = LiveRun(spec=steer.spec, revision=steer.revision)
+            past_its_last_boundary = live_run.chunks_left <= LAST_CHUNK
+
+            if past_its_last_boundary:
+                self.steers_refused.append(one_worker_id)
+
+                continue
+
+            self._live_runs[one_worker_id] = LiveRun(
+                spec=steer.spec, revision=steer.revision, chunks_left=live_run.chunks_left
+            )
 
             applied(one_worker_id, steer.revision)
 

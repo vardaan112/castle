@@ -24,6 +24,7 @@ from chatagent.sim.timeline import (
     Timeline,
     generate,
     question_text,
+    ticker_in,
 )
 
 A_SEED = 7
@@ -288,3 +289,14 @@ def test_a_questions_words_imply_the_cost_class_it_is_labelled_with(
     assert expected_phrase in written
 
     assert "NVDA" in written
+
+
+def test_a_text_naming_no_symbol_reads_back_as_empty() -> None:
+    """The symbol is read back out of the text, and chatter names none.
+
+    It is read back rather than carried alongside the text because the text is what both the oracle
+    and a real classifier read, and a field that disagreed with the words would be a second truth.
+    """
+    assert ticker_in("morning all") == ""
+
+    assert ticker_in("what's the price of NVDA?") == "NVDA"
