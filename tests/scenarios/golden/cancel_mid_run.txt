@@ -4,6 +4,7 @@ scenario: cancel_mid_run
 [09:00:00] msg_000001 alice: deep dive on NVDA margins
 [09:00:00] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
 [09:00:01] msg_000002 alice: cancel
+[09:00:01] msg_000002 bot [req_0001_00000000:1:cancel_ack] reacted 👌
 
 -- requests --
 req_0001_00000000 alice seq=0 rev=1 CANCELLED deep "deep dive on NVDA margins"

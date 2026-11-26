@@ -51,6 +51,7 @@ CONFIG = make_outbox_config(
     status_after_s=STATUS_AFTER_S,
     min_post_gap_ms=300,
     ack_emoji="\N{EYES}",
+    cancel_ack_emoji="\N{OK HAND SIGN}",
     max_post_chars=4000,
 )
 

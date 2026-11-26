@@ -145,7 +145,7 @@ MAX_SIMPLE_ID_LENGTH = 8
 
 TOOL_NAME_VALUES = ["price", "fundamentals", "news", "portfolio"]
 
-PARTIAL_POST_PART_VALUES = ["ack", "status", "fast", "clarify", "apology"]
+PARTIAL_POST_PART_VALUES = ["ack", "cancel_ack", "status", "fast", "clarify", "apology"]
 
 TERMINAL_WALK_STATES = [RequestState.POSTED, RequestState.CANCELLED, RequestState.FAILED]
 

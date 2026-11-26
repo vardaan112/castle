@@ -80,6 +80,7 @@ GATE_CONFIG = make_outbox_config(
     status_after_s=3.0,
     min_post_gap_ms=300,
     ack_emoji="\N{EYES}",
+    cancel_ack_emoji="\N{OK HAND SIGN}",
     max_post_chars=4000,
 )
 """The config these tests pace against, with every field named rather than defaulted.

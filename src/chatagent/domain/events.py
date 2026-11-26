@@ -125,7 +125,7 @@ FailureReason = Literal[
 
 DiscardReason = Literal["stale_revision", "cancelled", "hedge_loser", "speculative"]
 
-PostPart = Literal["ack", "status", "fast", "full", "clarify", "apology"]
+PostPart = Literal["ack", "cancel_ack", "status", "fast", "full", "clarify", "apology"]
 
 MIN_FAILURE_REASON_LENGTH = 1
 

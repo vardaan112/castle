@@ -94,7 +94,7 @@ FAILURE_REASON_VALUES = [
     "internal",
 ]
 
-POST_PART_VALUES = ["ack", "status", "fast", "full", "clarify", "apology"]
+POST_PART_VALUES = ["ack", "cancel_ack", "status", "fast", "full", "clarify", "apology"]
 
 CHATTER_IGNORED_JSON = (
     '{"type": "ChatterIgnored", "event_id": "event-1", "chat_id": "chat-1", '

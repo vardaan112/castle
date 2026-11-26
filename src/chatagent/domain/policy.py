@@ -69,6 +69,7 @@ __all__ = [
     "AckPlan",
     "AnswerPlan",
     "ApologyPlan",
+    "CancelAckPlan",
     "ClarifyPlan",
     "Classification",
     "Discard",
@@ -102,6 +103,8 @@ DEFAULT_MIN_POST_GAP_MS = 300
 
 DEFAULT_ACK_EMOJI = "\N{EYES}"
 
+DEFAULT_CANCEL_ACK_EMOJI = "\N{OK HAND SIGN}"
+
 DEFAULT_MAX_POST_CHARS = MAX_TEXT_LENGTH
 
 MIN_MAX_POST_CHARS = 500
@@ -130,6 +133,8 @@ class OutboxConfig(BaseModel):
 
     ack_emoji: str = Field(default=DEFAULT_ACK_EMOJI, min_length=1)
 
+    cancel_ack_emoji: str = Field(default=DEFAULT_CANCEL_ACK_EMOJI, min_length=1)
+
     max_post_chars: int = Field(default=DEFAULT_MAX_POST_CHARS, ge=MIN_MAX_POST_CHARS)
 
 
@@ -142,6 +147,22 @@ class AckPlan(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     request_id: RequestIdField
+
+    origin_message_id: MessageIdField
+
+
+class CancelAckPlan(BaseModel):
+    """React to the message that asked for a cancel, to say the bot heard it.
+
+    It names the revision, unlike ``AckPlan``: a cancel is acknowledged once per request, at the
+    revision it was cancelled at, so there is no reason to flatten the key the way an ack's is.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    request_id: RequestIdField
+
+    revision: RevisionField
 
     origin_message_id: MessageIdField
 
@@ -243,7 +264,7 @@ class ClarifyPlan(BaseModel):
     text: str = Field(min_length=MIN_TEXT_LENGTH, max_length=MAX_TEXT_LENGTH)
 
 
-type PostPlan = AckPlan | AnswerPlan | StatusPlan | ApologyPlan | ClarifyPlan
+type PostPlan = AckPlan | CancelAckPlan | AnswerPlan | StatusPlan | ApologyPlan | ClarifyPlan
 """One post the release policy has decided on, in the five shapes it can take.
 
 The union carries no discriminator field. These values are never serialised — they are produced by
@@ -1661,6 +1682,58 @@ def _intend_ack(
     return ack_event
 
 
+def _intend_cancel_ack(
+    one_plan: CancelAckPlan,
+    state: ChatState,
+    ids: EventIdSource,
+    now: datetime,
+    causation_id: EventId | None,
+    config: OutboxConfig,
+) -> PostIntended:
+    """Turn one cancel acknowledgement into the reaction event that records it.
+
+    A cancel used to produce no reply at all, so the only trace a member had that the bot heard
+    them was the work stopping, which is invisible. This reacts to the message that asked.
+
+    Args:
+        one_plan: The acknowledgement to record.
+        state: The chat it belongs to, which supplies the chat id.
+        ids: Where the event id comes from.
+        now: The time to stamp the event with.
+        causation_id: The event that caused this one, or None.
+        config: The policy's tunables, which carry the emoji to react with.
+
+    Returns:
+        The one ``PostIntended`` event the acknowledgement posts under.
+    """
+    post_key = post_key_for(one_plan.request_id, one_plan.revision, "cancel_ack")
+
+    reaction = Reaction(
+        post_key=post_key,
+        chat_id=state.chat_id,
+        message_id=one_plan.origin_message_id,
+        emoji=config.cancel_ack_emoji,
+    )
+
+    event_id = ids.new_event_id()
+
+    acknowledgement = PostIntended(
+        event_id=event_id,
+        chat_id=state.chat_id,
+        at=now,
+        causation_id=causation_id,
+        post_key=post_key,
+        request_id=one_plan.request_id,
+        revision=one_plan.revision,
+        part="cancel_ack",
+        payload=reaction,
+        chunk_index=FIRST_CHUNK_INDEX,
+        chunk_count=MIN_CHUNK_COUNT,
+    )
+
+    return acknowledgement
+
+
 def _intend_answer(
     one_plan: AnswerPlan,
     state: ChatState,
@@ -1874,6 +1947,13 @@ def intend(
             ack_event = _intend_ack(one_plan, state, ids, now, causation_id, config)
 
             intended_events.append(ack_event)
+
+            continue
+
+        if isinstance(one_plan, CancelAckPlan):
+            cancel_ack_event = _intend_cancel_ack(one_plan, state, ids, now, causation_id, config)
+
+            intended_events.append(cancel_ack_event)
 
             continue
 

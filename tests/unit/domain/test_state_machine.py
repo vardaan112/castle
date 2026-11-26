@@ -184,7 +184,7 @@ EXPECTED_TELEMETRY_EVENT_NAMES: list[str] = ["ToolCalled", "ResultDiscarded"]
 
 EXPECTED_WORKER_REPORT_EVENT_NAMES: list[str] = ["ResultReady", "WorkerFailed", "WorkerSteered"]
 
-NON_FULL_POST_PARTS: list[str] = ["ack", "status", "fast", "clarify", "apology"]
+NON_FULL_POST_PARTS: list[str] = ["ack", "cancel_ack", "status", "fast", "clarify", "apology"]
 
 ExpectationKind = Literal["value_error", "illegal", "unchanged", "moves", "posts"]
 

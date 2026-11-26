@@ -76,6 +76,7 @@ from chatagent.domain.policy import (
     AckPlan,
     AnswerPlan,
     ApologyPlan,
+    CancelAckPlan,
     ClarifyPlan,
     OutboxConfig,
     StatusPlan,
@@ -1064,6 +1065,7 @@ def make_outbox_config(
     status_after_s: float,
     min_post_gap_ms: int,
     ack_emoji: str,
+    cancel_ack_emoji: str,
     max_post_chars: int,
 ) -> OutboxConfig:
     """Return the release policy's tunables, with every one chosen by the caller."""
@@ -1072,6 +1074,7 @@ def make_outbox_config(
         "ack_wait_s": ack_wait_s,
         "status_after_s": status_after_s,
         "min_post_gap_ms": min_post_gap_ms,
+        "cancel_ack_emoji": cancel_ack_emoji,
         "ack_emoji": ack_emoji,
         "max_post_chars": max_post_chars,
     }
@@ -1089,6 +1092,21 @@ def make_ack_plan(*, request_id: str, origin_message_id: str) -> AckPlan:
     }
 
     plan = AckPlan(**arguments)
+
+    return plan
+
+
+def make_cancel_ack_plan(
+    *, request_id: str, revision: int, origin_message_id: str
+) -> CancelAckPlan:
+    """Return the plan to react to the message that asked for a cancel."""
+    arguments: dict[str, Any] = {
+        "request_id": request_id,
+        "revision": revision,
+        "origin_message_id": origin_message_id,
+    }
+
+    plan = CancelAckPlan(**arguments)
 
     return plan
 

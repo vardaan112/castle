@@ -56,6 +56,7 @@ from chatagent.domain.messages import Reaction
 from chatagent.domain.policy import (
     DEFAULT_ACK_EMOJI,
     DEFAULT_ACK_WAIT_SECONDS,
+    DEFAULT_CANCEL_ACK_EMOJI,
     DEFAULT_MAX_POST_CHARS,
     DEFAULT_MIN_POST_GAP_MS,
     DEFAULT_STATUS_AFTER_SECONDS,
@@ -241,6 +242,7 @@ def default_config() -> OutboxConfig:
         status_after_s=DEFAULT_STATUS_AFTER_SECONDS,
         min_post_gap_ms=DEFAULT_MIN_POST_GAP_MS,
         ack_emoji=DEFAULT_ACK_EMOJI,
+        cancel_ack_emoji=DEFAULT_CANCEL_ACK_EMOJI,
         max_post_chars=DEFAULT_MAX_POST_CHARS,
     )
 
@@ -261,6 +263,7 @@ def backlog_config() -> OutboxConfig:
         status_after_s=DEFAULT_STATUS_AFTER_SECONDS,
         min_post_gap_ms=DEFAULT_MIN_POST_GAP_MS,
         ack_emoji=DEFAULT_ACK_EMOJI,
+        cancel_ack_emoji=DEFAULT_CANCEL_ACK_EMOJI,
         max_post_chars=DEFAULT_MAX_POST_CHARS,
     )
 
@@ -275,6 +278,7 @@ def ordered_config() -> OutboxConfig:
         status_after_s=DEFAULT_STATUS_AFTER_SECONDS,
         min_post_gap_ms=DEFAULT_MIN_POST_GAP_MS,
         ack_emoji=DEFAULT_ACK_EMOJI,
+        cancel_ack_emoji=DEFAULT_CANCEL_ACK_EMOJI,
         max_post_chars=DEFAULT_MAX_POST_CHARS,
     )
 

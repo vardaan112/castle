@@ -89,6 +89,7 @@ from chatagent.domain.messages import ChatMessage
 from chatagent.domain.policy import (
     CLARIFY_EXPIRED_TEXT,
     WAKEUP_RESOLUTION,
+    CancelAckPlan,
     ClarifyPlan,
     Discard,
     OutboxConfig,
@@ -901,15 +902,22 @@ def _apply_cancellation(
     decision: IntakeDecision,
     burst: tuple[ChatMessage, ...],
     now: datetime,
+    config: ActorConfig,
     ids: IdGen,
 ) -> None:
     """Cancel the request a decision named, if there is still one to cancel.
+
+    The acknowledgement is intended here rather than planned, because ``plan`` is forbidden from
+    planning anything for a cancelled request and a reaction saying "heard you" is not owed by the
+    state: it belongs to the step that read the cancel. This is the same route a clarification's
+    post takes, for the same reason.
 
     Args:
         run: The step being decided.
         decision: What intake concluded, which names the target.
         burst: The messages the cancellation arrived in, whose last one asked for it.
         now: The time to stamp the event at.
+        config: The tunables, whose outbox half carries the emoji to react with.
         ids: Where the event id comes from.
     """
     target_id = decision.target_request_id
@@ -939,6 +947,17 @@ def _apply_cancellation(
     )
 
     run.add_event(cancellation)
+
+    acknowledgement = CancelAckPlan(
+        request_id=target_id,
+        revision=target.revision,
+        origin_message_id=burst[-1].message_id,
+    )
+
+    intended = intend((acknowledgement,), run.state, ids, now, run.caused_by(), config.outbox)
+
+    for one_event in intended:
+        run.add_event(one_event)
 
     worker_count = len(worker_ids)
 
@@ -1205,7 +1224,7 @@ def _apply_decision(
         return
 
     if kind == "cancel":
-        _apply_cancellation(run, decision, burst, now, ids)
+        _apply_cancellation(run, decision, burst, now, config, ids)
 
         return
 

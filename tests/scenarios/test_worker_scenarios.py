@@ -137,7 +137,7 @@ async def test_cancel_mid_tool_call() -> None:
     answers: list[PostIntended] = []
 
     for one_intention in events_of_type(run, PostIntended):
-        if one_intention.part != "ack":
+        if one_intention.part not in ("ack", "cancel_ack"):
             answers.append(one_intention)
 
     assert answers == [], "a cancelled request still had something posted about it"

@@ -27,6 +27,7 @@ from chatagent.domain.policy import (
     AckPlan,
     AnswerPlan,
     ApologyPlan,
+    CancelAckPlan,
     ClarifyPlan,
     OutboxConfig,
     StatusPlan,
@@ -64,6 +65,7 @@ from tests.builders import (
     make_answer_plan,
     make_apology_plan,
     make_bar,
+    make_cancel_ack_plan,
     make_chat_message,
     make_clarify_plan,
     make_correlation_input,
@@ -119,6 +121,7 @@ VALUE_BUILDER_EXEMPTIONS = [
 VALUE_BUILDERS: list[tuple[type[BaseModel], ValueBuilder]] = [
     (OutboxConfig, make_outbox_config),
     (AckPlan, make_ack_plan),
+    (CancelAckPlan, make_cancel_ack_plan),
     (AnswerPlan, make_answer_plan),
     (StatusPlan, make_status_plan),
     (ApologyPlan, make_apology_plan),
