@@ -10,12 +10,17 @@ This module holds the case shape and the loader. The cases themselves are data, 
 ``tests/intake_eval/cases.jsonl``, one JSON object per line so a diff shows which case changed.
 """
 
+import argparse
+import asyncio
 import json
+import os
 import pathlib
+import sys
 from datetime import UTC, datetime, timedelta
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from chatagent.adapters.model_anthropic import AnthropicModelClient
 from chatagent.domain.chat_state import ChatState, OpenQuestion
 from chatagent.domain.ids import (
     MessageId,
@@ -40,7 +45,7 @@ from chatagent.intake.classifier import (
     validate,
 )
 from chatagent.intake.rules import IntakeConfig, RuleDecided, apply_rules
-from chatagent.ports.model import ModelClient
+from chatagent.ports.model import ModelClient, ModelError
 
 __all__ = [
     "CLARIFY_KIND",
@@ -52,7 +57,11 @@ __all__ = [
     "EvalRequest",
     "ScoredCase",
     "load_cases",
+    "main",
+    "parse_arguments",
     "render_report",
+    "run_cli",
+    "score_all",
     "score_one",
     "state_for",
 ]
@@ -63,6 +72,10 @@ EVAL_CHAT_ID = make_chat_id("eval-chat")
 
 EVAL_INSTANT = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
 """One instant for every case, so a score is a function of the cases and nothing else."""
+
+DEFAULT_REPORT_PATH = pathlib.Path(".reports/intake-eval.md")
+
+API_KEY_VARIABLE = "ANTHROPIC_API_KEY"
 
 OPEN_QUESTION_TTL_SECONDS = 600.0
 """How long a case's open question has left to run, which is long enough never to be the reason."""
@@ -663,3 +676,170 @@ def _percent(part: int, whole: int) -> str:
     rendered = f"{share:.1f}%"
 
     return rendered
+
+
+async def score_all(
+    cases: tuple[EvalCase, ...],
+    model: ModelClient,
+    config: ClassifierConfig,
+) -> tuple[tuple[ScoredCase, ...], tuple[str, ...]]:
+    """Score every case in order, keeping going past one that fails outright.
+
+    A provider timeout is a fact about one run rather than a verdict on a case, so it is collected
+    and reported instead of ending the eval. A run that stopped at the first timeout would throw
+    away the fifty cases after it.
+
+    Args:
+        cases: The set to score.
+        model: Where a classification comes from.
+        config: The classifier's tunables.
+
+    Returns:
+        The scores, and one line per case that could not be scored at all.
+    """
+    scored: list[ScoredCase] = []
+
+    unscored: list[str] = []
+
+    for one_case in cases:
+        try:
+            one_scored = await score_one(one_case, model, config)
+        except ModelError as problem:
+            unscored.append(f"{one_case.id}: {type(problem).__name__}: {problem}")
+
+            continue
+
+        scored.append(one_scored)
+
+    return (tuple(scored), tuple(unscored))
+
+
+def parse_arguments(argv: tuple[str, ...]) -> argparse.Namespace:
+    """Return the options one invocation was given.
+
+    Args:
+        argv: The arguments, without the program name.
+
+    Returns:
+        The parsed options.
+    """
+    parser = argparse.ArgumentParser(
+        prog="eval-intake",
+        description="Score the intake eval set against a real classifier.",
+    )
+
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="call the real provider, which spends money. Required: there is no offline mode here.",
+    )
+
+    parser.add_argument(
+        "--model",
+        default="",
+        help="the model to classify with, or empty for the classifier's own default.",
+    )
+
+    parser.add_argument(
+        "--out",
+        default=str(DEFAULT_REPORT_PATH),
+        help="where to write the report.",
+    )
+
+    parsed = parser.parse_args(list(argv))
+
+    return parsed
+
+
+async def score_from_options(options: argparse.Namespace) -> tuple[str, str]:
+    """Score the set against the real provider and return the report and a summary line.
+
+    Args:
+        options: The parsed command line.
+
+    Returns:
+        The report, and the line to print.
+    """
+    api_key = os.environ.get(API_KEY_VARIABLE, "")
+
+    config = ClassifierConfig()
+
+    if options.model != "":
+        config = ClassifierConfig(model=options.model)
+
+    cases = load_cases()
+
+    client = AnthropicModelClient(api_key=api_key)
+
+    scored, unscored = await score_all(cases, client, config)
+
+    report = render_report(scored, cases, f"live, {config.model}")
+
+    hits = 0
+
+    for one in scored:
+        if one.kind_matched and one.target_matched:
+            hits = hits + 1
+
+    summary = f"scored {len(scored)}/{len(cases)} cases, {hits} fully correct"
+
+    for one_line in unscored:
+        summary = summary + f"\n  not scored: {one_line}"
+
+    return (report, summary)
+
+
+def run_cli(argv: tuple[str, ...]) -> int:
+    """Score the set and write the report, or explain why nothing ran.
+
+    Offline scoring is deliberately not here. A model answering each case with the case's own label
+    tests the machinery and judges nothing, which belongs in the gate rather than in a command
+    somebody might mistake for a score. ``--live`` is required so that no run spends money by
+    accident.
+
+    Args:
+        argv: The arguments, without the program name.
+
+    Returns:
+        The exit status.
+    """
+    options = parse_arguments(argv)
+
+    if not options.live:
+        print("eval-intake scores against the real provider, so it needs --live.")
+
+        print("The offline run is a test: uv run pytest tests/intake_eval")
+
+        return 2
+
+    api_key = os.environ.get(API_KEY_VARIABLE, "")
+
+    if api_key == "":
+        print(f"{API_KEY_VARIABLE} is not set, so there is nothing to call.")
+
+        return 2
+
+    report, summary = asyncio.run(score_from_options(options))
+
+    written = pathlib.Path(options.out)
+
+    written.write_text(report, encoding="utf-8")
+
+    print(summary)
+
+    print(f"report written to {written}")
+
+    return 0
+
+
+def main() -> int:
+    """Run the eval from a terminal.
+
+    Returns:
+        The exit status.
+    """
+    argv = tuple(sys.argv[1:])
+
+    status = run_cli(argv)
+
+    return status
