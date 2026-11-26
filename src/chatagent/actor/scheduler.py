@@ -20,7 +20,7 @@ chat jumped the rotation and a stream of them starved an established chat for as
 lasted. Here a chat's counter is set when it attaches, to whatever the grant sequence has reached,
 so it joins at the back. Both starvations are gone rather than traded for each other.
 
-Remaining ties break by arrival, then chat id, then request id, which makes the grant order total:
+The third and last term is the request's own monotonic ticket, which makes the grant order total:
 two runs over the same arrivals grant in the same order, which is what lets a seed reproduce.
 
 This lives under ``actor/`` rather than at ``workers/scheduler.py`` where the spec's tree puts it,
@@ -365,12 +365,27 @@ class PriorityScheduler:
         return ranked
 
     async def aclose(self) -> None:
-        """Cancel every delay that has not fired, for a process coming down."""
+        """Cancel every delay and let go of every chat, so nothing outlives this scheduler.
+
+        The sinks go with the timers. A grant handed to an actor after the process has declared
+        itself shut down is a worker nobody will ever close, and an actor whose own shutdown broke
+        part way through is exactly the caller that would still be releasing slots here. The
+        registry keeps a failed actor's own shutdown going and closes the next one, so such a
+        caller is reachable rather than hypothetical.
+        """
         timers = self._timers
 
         self._timers = {}
 
         self._delayed = {}
+
+        self._sinks = {}
+
+        self._waiting = []
+
+        self._held = {}
+
+        self._last_grant = {}
 
         for one_ticket in timers:
             timers[one_ticket].cancel()
@@ -432,6 +447,12 @@ class PriorityScheduler:
     def _delay_is_over(self, entry: _Queued) -> None:
         """Put one delayed request into the queue now that its wait has passed.
 
+        The arrival stamp is taken again here rather than kept from the ask. A retry's backoff is
+        time the request was **not** waiting for a slot, and counting it would age the request
+        while it slept: a provider asking for a two-minute wait would hand back a request already
+        aged six windows, outranking every quick question that really had been queued. The simple
+        manager's own docstring states the contract this keeps — a retry goes to the back.
+
         Args:
             entry: The request whose delay fired.
         """
@@ -439,7 +460,15 @@ class PriorityScheduler:
 
         self._delayed.pop(entry.ticket, None)
 
-        self._enqueue(entry)
+        joined = _Queued(
+            chat_id=entry.chat_id,
+            request_id=entry.request_id,
+            cost_class=entry.cost_class,
+            arrived_at=self._clock.now(),
+            ticket=entry.ticket,
+        )
+
+        self._enqueue(joined)
 
     def _enqueue(self, entry: _Queued) -> None:
         """Queue one request and see what can now be granted.
@@ -503,9 +532,18 @@ class PriorityScheduler:
         """Return which queued entry to grant next, or None when a cap stops every one.
 
         The whole queue is re-ranked on every grant rather than kept sorted, because a rank is a
-        function of how long a request has waited and so changes with the clock. Ties break by how
-        many slots the asking chat already holds, then arrival, then chat id, then request id,
-        which makes the order total.
+        function of how long a request has waited and so changes with the clock.
+
+        The third term is the request's own ticket, which is the spec's ``seq``: a monotonic
+        counter rather than a clock reading. A wall-clock arrival stamp **always ties** under a
+        fake clock, and within one actor step several slot requests run at one instant even under
+        a real one, so order fell through to lexicographic request id and was correct only because
+        both shipped id generators happen to be time-sortable. Nothing stated that dependency.
+
+        Three terms is the whole key, and chat id and request id are deliberately **not** in it. A
+        ticket is unique, so any term below it can never decide anything: a reviewer found both
+        could be blanked with every test still green, which is the definition of a term nobody can
+        hold to anything.
 
         The second term is when the asking chat was last granted, lowest first, which is what
         keeps one chat's backlog from shutting another chat out. A chat's counter is set when it
@@ -521,7 +559,7 @@ class PriorityScheduler:
 
         best_index: int | None = None
 
-        best_key: tuple[int, int, float, str, str] | None = None
+        best_key: tuple[int, int, int] | None = None
 
         index = 0
 
@@ -540,9 +578,7 @@ class PriorityScheduler:
             key = (
                 self.effective_rank(entry.cost_class, waited_s),
                 self._last_grant.get(entry.chat_id, 0),
-                entry.arrived_at.timestamp(),
-                entry.chat_id,
-                entry.request_id,
+                entry.ticket,
             )
 
             if best_key is None or key < best_key:

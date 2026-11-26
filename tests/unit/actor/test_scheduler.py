@@ -333,8 +333,15 @@ async def test_a_newcomer_joins_the_rotation_at_the_back() -> None:
     ], "the newcomer jumped the rotation, which is part 4.4's starvation"
 
 
-async def test_a_tie_inside_one_chat_breaks_by_request_id() -> None:
-    """Two requests of one chat at one instant still need a total order, or a seed cannot repeat."""
+async def test_two_requests_of_one_chat_at_one_instant_are_granted_in_arrival_order() -> None:
+    """Within one chat and one instant, the earlier ask wins, which is the spec's ``seq``.
+
+    This test used to assert the opposite, and passed: the key read a wall-clock arrival stamp,
+    which always ties under a fake clock, so order fell through to lexicographic request id and
+    "alpha" beat "zeta" however they were asked for. It was correct only because both shipped id
+    generators happen to be time-sortable, and nothing said so. The key reads the monotonic ticket
+    now, so the names are deliberately chosen to disagree with arrival.
+    """
     scheduler, _clock = build(per_chat=4, globally=1)
 
     sink = RecordingSink()
@@ -345,15 +352,202 @@ async def test_a_tie_inside_one_chat_breaks_by_request_id() -> None:
 
     held = sink.grants()[0]
 
-    scheduler.request(CHAT_A, request_named("zeta"), QUICK, 0.0)
+    scheduler.request(CHAT_A, request_named("zeta-asked-first"), QUICK, 0.0)
 
-    scheduler.request(CHAT_A, request_named("alpha"), QUICK, 0.0)
+    scheduler.request(CHAT_A, request_named("alpha-asked-second"), QUICK, 0.0)
 
     scheduler.release(CHAT_A, held.worker_id)
 
-    assert sink.granted_request_ids()[1] == request_named("alpha"), (
-        "a tie at one instant in one chat did not break by request id"
+    assert sink.granted_request_ids()[1] == request_named("zeta-asked-first"), (
+        "the request asked for second was granted first"
     )
+
+
+async def test_nothing_is_granted_after_the_scheduler_is_closed() -> None:
+    """A grant after shutdown is a worker nobody will ever close.
+
+    The manager this replaces had this behaviour and a test for it, and neither was carried over.
+    It is reachable rather than hypothetical: the registry keeps a failed actor's shutdown going
+    and closes the next one, so an actor whose own `aclose` raised still has its sink registered
+    when the scheduler closes.
+    """
+    scheduler, clock = build(per_chat=1, globally=1)
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("running"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("queued"), QUICK, 0.0)
+
+    assert len(sink.grants()) == 1
+
+    await scheduler.aclose()
+
+    assert scheduler.held_count(CHAT_A) == 0, "aclose kept the chat's held slots"
+
+    assert scheduler.waiting_count() == 0, "aclose kept the queue"
+
+    scheduler.request(CHAT_A, request_named("after-close"), QUICK, 0.0)
+
+    await clock.advance(30.0)
+
+    assert len(sink.grants()) == 1, "a grant was handed out after shutdown"
+
+
+async def test_a_retry_backoff_is_not_counted_as_time_spent_waiting_for_a_slot() -> None:
+    """A provider's wait is not queue time, so a rate-limited request must not preempt everything.
+
+    A ``retry_after`` of two minutes is ordinary for a 429, and counting it as waiting would hand
+    the request back aged six windows, outranking every quick question that really had been
+    queued - for ever, since its rank only improves.
+    """
+    scheduler, clock = build(per_chat=4, globally=1, aging_s=20.0)
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("holder"), QUICK, 0.0)
+
+    held = sink.grants()[0]
+
+    scheduler.request(CHAT_A, request_named("deep-retry"), DEEP, 60.0)
+
+    await clock.advance(60.0)
+
+    scheduler.request(CHAT_A, request_named("fresh-quick"), QUICK, 0.0)
+
+    scheduler.release(CHAT_A, held.worker_id)
+
+    assert sink.granted_request_ids()[1] == request_named("fresh-quick"), (
+        "a retry's backoff aged it past quick work that really was waiting for a slot"
+    )
+
+
+async def test_no_grant_is_marked_as_a_hedge() -> None:
+    """Every grant here is the first one, and the flag is the only thing saying so.
+
+    This is not cosmetic. The actor drops an unhedged grant for a request that is already running
+    and **starts a second worker** on a hedged one, so with the flag set every repeat ask would
+    become a duplicate worker on a live request: two answers, double spend. Part 7.2 is what sets
+    it deliberately.
+    """
+    scheduler, _clock = build()
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.request(CHAT_A, request_named("one"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("two"), DEEP, 0.0)
+
+    grants = sink.grants()
+
+    assert len(grants) == 2
+
+    for one_grant in grants:
+        assert one_grant.hedge is False
+
+
+async def test_a_detached_chat_is_never_granted_again() -> None:
+    """Detach drops the sink, so a chat given up on cannot be handed a worker nobody closes."""
+    scheduler, _clock = build(per_chat=4, globally=4)
+
+    sink = RecordingSink()
+
+    scheduler.attach(CHAT_A, sink)
+
+    scheduler.detach(CHAT_A)
+
+    scheduler.request(CHAT_A, request_named("after-detach"), QUICK, 0.0)
+
+    assert sink.grants() == [], "a detached chat was handed a grant"
+
+    assert scheduler.held_count(CHAT_A) == 0
+
+
+async def test_a_chat_that_comes_back_rejoins_the_rotation_at_the_back() -> None:
+    """Detach has to drop the rotation counter too, or a returning chat is "fresh" again.
+
+    A stale low counter puts the returning chat at the **front** of the rotation, which is exactly
+    part 4.4's bug under another name, and the limit row says a returning chat counts as fresh.
+    """
+    scheduler, _clock = build(per_chat=4, globally=1)
+
+    first_visit = RecordingSink()
+
+    scheduler.attach(CHAT_A, first_visit)
+
+    scheduler.request(CHAT_A, request_named("a-first"), QUICK, 0.0)
+
+    held = first_visit.grants()[0]
+
+    scheduler.detach(CHAT_A)
+
+    other = RecordingSink()
+
+    scheduler.attach(CHAT_B, other)
+
+    scheduler.request(CHAT_B, request_named("b-holder"), QUICK, 0.0)
+
+    b_held = other.grants()[0]
+
+    scheduler.request(CHAT_B, request_named("b-queued"), QUICK, 0.0)
+
+    second_visit = RecordingSink()
+
+    scheduler.attach(CHAT_A, second_visit)
+
+    scheduler.request(CHAT_A, request_named("a-returned"), QUICK, 0.0)
+
+    scheduler.release(CHAT_A, held.worker_id)
+
+    scheduler.release(CHAT_B, b_held.worker_id)
+
+    assert other.granted_request_ids() == [
+        request_named("b-holder"),
+        request_named("b-queued"),
+    ], "the returning chat jumped the rotation, which is part 4.4's bug"
+
+
+async def test_the_configured_aging_window_is_the_one_that_is_used() -> None:
+    """Every other test passes the default, so the constructor argument was never exercised."""
+    scheduler, _clock = build(aging_s=5.0)
+
+    assert scheduler.effective_rank(DEEP, 5.0) == 1
+
+    assert scheduler.effective_rank(DEEP, 10.0) == 0
+
+    wider, _wider_clock = build(aging_s=100.0)
+
+    assert wider.effective_rank(DEEP, 99.0) == 2
+
+
+async def test_a_sinkless_entry_does_not_block_the_queue_behind_it() -> None:
+    """Dropping an unattached chat's entry must keep the pump draining what is behind it."""
+    scheduler, _clock = build(per_chat=4, globally=1)
+
+    attached = RecordingSink()
+
+    scheduler.attach(CHAT_A, attached)
+
+    scheduler.request(CHAT_A, request_named("holder"), QUICK, 0.0)
+
+    held = attached.grants()[0]
+
+    scheduler.request(CHAT_B, request_named("orphan"), QUICK, 0.0)
+
+    scheduler.request(CHAT_A, request_named("behind-it"), QUICK, 0.0)
+
+    scheduler.release(CHAT_A, held.worker_id)
+
+    assert attached.granted_request_ids() == [
+        request_named("holder"),
+        request_named("behind-it"),
+    ], "the unattached chat's entry ended the pump and stranded the request behind it"
 
 
 async def test_a_repeat_while_one_is_queued_takes_no_second_slot() -> None:
