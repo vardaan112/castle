@@ -16,20 +16,23 @@ cannot be replayed is a bug report nobody can act on, which is why every source 
 here is derived from the seed.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from typing import Protocol
 
+from chatagent.actor.chat_actor import WorkerRunner
 from chatagent.actor.decide import ActorConfig
 from chatagent.actor.registry import ActorRegistry, ChatCollaborators, WindowedDebouncer
 from chatagent.actor.slots import SimpleSlotManager
 from chatagent.adapters.clock_fake import FakeClock
-from chatagent.adapters.gateway_memory import MemoryGateway
+from chatagent.adapters.gateway_memory import MemoryGateway, TranscriptEntry
 from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.adapters.store_memory import MemoryEventStore
 from chatagent.domain.chat_state import ChatState
 from chatagent.domain.events import Event, FailureReason
-from chatagent.domain.ids import ChatId, MessageId, make_chat_id, make_user_id
+from chatagent.domain.ids import ChatId, MessageId, UserId, make_chat_id, make_user_id
+from chatagent.domain.messages import InboundMessage, OutgoingPost, Reaction
 from chatagent.domain.policy import OutboxConfig
 from chatagent.intake.debounce import ClockDebouncer
 from chatagent.intake.rules import IntakeConfig
@@ -445,14 +448,83 @@ async def _drain_and_finish(
     return None
 
 
+MID_WORKER_BOUNDARY: str = "mid_worker"
+
+
+class ProcessDied(BaseException):
+    """The process died mid-delivery or mid-worker, which is not an application error.
+
+    It inherits `BaseException` rather than `Exception` on purpose, and that is the whole point of
+    the class. The actor is built to survive a worker that raises and a post that fails: both are
+    caught, recorded and retried. So a `CrashError` raised inside a worker became a `WorkerErrored`
+    and a `CrashError` raised inside a post became a `PostFailed` -- the run carried on and no seed
+    ever actually died at either boundary, which is how `mid_delivery` and `mid_worker` stayed
+    decorative through a 500-seed block.
+
+    A process death is not something the application handles. `except Exception` must not catch it.
+    """
+
+    def __init__(self, boundary: str, event_number: int) -> None:
+        """Carry where it died and on which event.
+
+        Args:
+            boundary: Which boundary was chosen.
+            event_number: Which post or run it died on, counted from one.
+        """
+        message = f"the process died at {boundary} on {event_number}"
+
+        super().__init__(message)
+
+        self.boundary = boundary
+
+        self.event_number = event_number
+
+
+class SimGateway(Protocol):
+    """What this driver needs of a gateway: the port, plus a way to deliver a message into it.
+
+    `MemoryGateway` is the one the driver builds for itself. A crash seed passes a wrapper that
+    dies on a chosen post, which is the only way to reach the `mid_delivery` boundary, so the
+    parameter is typed by what is used rather than by the one class that used to be passed.
+    """
+
+    def incoming(self) -> AsyncIterator[InboundMessage]:
+        """Return the stream of messages arriving from the platform."""
+        ...
+
+    async def post(self, post: OutgoingPost) -> MessageId:
+        """Put one message in a chat."""
+        ...
+
+    async def ack(self, message_id: MessageId) -> None:
+        """Acknowledge one inbound message."""
+        ...
+
+    async def react(self, reaction: Reaction) -> None:
+        """React to one message."""
+        ...
+
+    def inject(
+        self, chat_id: ChatId, sender: UserId, text: str, reply_to: MessageId | None = None
+    ) -> InboundMessage:
+        """Deliver one message into the platform."""
+        ...
+
+    def transcript(self) -> tuple[TranscriptEntry, ...]:
+        """Return the chat as the gateway saw it."""
+        ...
+
+
 async def run_seed(
     seed: int,
     profile: Profile,
     noise: float = NO_NOISE,
     store: EventStore | None = None,
     ids_seed: int | None = None,
-    gateway: MemoryGateway | None = None,
+    gateway: SimGateway | None = None,
     clock: FakeClock | None = None,
+    workers: WorkerRunner | None = None,
+    stop_when: Callable[[], bool] | None = None,
 ) -> SeedRun:
     """Run one seed to the end, checking every invariant after every message.
 
@@ -474,6 +546,15 @@ async def run_seed(
             gateway has to pass its clock too: a gateway stamps what it delivers from the clock it
             was built with, so two clocks in one run would have the platform timestamping messages
             from a clock that never moved.
+        workers: The runner to answer with, or this driver's own fake. A crash seed passes one that
+            dies mid-run, which is the only way to reach the ``mid_worker`` boundary.
+        stop_when: Checked after every message. Returning true stops the whole run at once, which
+            is what a process death is. A crash seed needs this because the actor deliberately
+            survives a worker that raises -- it becomes a ``WorkerErrored`` the retry rule reads --
+            so a worker cannot kill this process and the harness has to.
+
+    Raises:
+        ProcessDied: When ``stop_when`` says the process is gone.
 
     Returns:
         What the seed left behind, including the first invariant that broke.
@@ -505,7 +586,10 @@ async def run_seed(
 
     intake = OracleIntake(ids, noise, noise_rng)
 
-    workers = FakeWorkerRunner(clock, ids, None, _worker_failures_of(timeline))
+    chosen_workers: WorkerRunner = FakeWorkerRunner(clock, ids, None, _worker_failures_of(timeline))
+
+    if workers is not None:
+        chosen_workers = workers
 
     slots = SimpleSlotManager(clock, ids)
 
@@ -514,7 +598,7 @@ async def run_seed(
     debouncer = WindowedDebouncer(window)
 
     collaborators = ChatCollaborators(
-        intake=intake, workers=workers, slots=slots, debouncer=debouncer
+        intake=intake, workers=chosen_workers, slots=slots, debouncer=debouncer
     )
 
     config = ActorConfig(intake=IntakeConfig(), outbox=OutboxConfig())
@@ -560,6 +644,9 @@ async def run_seed(
             await clock.run_until_idle()
 
             steps = steps + 1
+
+            if stop_when is not None and stop_when():
+                raise ProcessDied(MID_WORKER_BOUNDARY, steps)
 
             broken = await _first_broken_invariant(store, registry, chat_ids, watchers)
 

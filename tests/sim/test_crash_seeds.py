@@ -21,7 +21,7 @@ import pathlib
 import pytest
 
 from chatagent.sim.crash import CrashOutcome, run_crash_seed
-from chatagent.sim.timeline import EVERY_PROFILE, Profile
+from chatagent.sim.timeline import EVERY_CRASH_BOUNDARY, EVERY_PROFILE, Profile
 
 GATE_CRASH_SEEDS = 60
 
@@ -31,7 +31,16 @@ SEED_COUNT_VARIABLE = "CASTLE_CRASH_SEEDS"
 
 FIRST_SEED = 1
 
-BOUNDARIES_HERE = ("before_append", "after_append")
+BOUNDARIES_HERE = EVERY_CRASH_BOUNDARY
+"""All four boundaries, now that all four can really kill a run.
+
+This was the two append boundaries for most of the job, because they were the only two the
+crashing store could produce. The other two were generated, picked and reported and no seed ever
+died at either, which `test_the_sweep_really_crashes_at_every_boundary` is what finally said out
+loud. `CrashingGateway` and `CrashingWorkers` close that, and they raise `ProcessDied`, which
+inherits `BaseException`, because the actor is built to survive a failed post and a raising worker
+and would otherwise have caught the crash and carried on.
+"""
 
 
 def crash_seeds_to_run() -> int:
@@ -74,7 +83,7 @@ def profile_for(seed: int) -> Profile:
 
 
 def boundary_for(seed: int) -> str:
-    """Return the boundary one seed dies at, alternating between the two the store can produce.
+    """Return the boundary one seed dies at, cycling through all four.
 
     Args:
         seed: The seed.
@@ -183,6 +192,26 @@ def test_the_crashes_really_happen(crash_outcomes: tuple[CrashOutcome, ...]) -> 
     enough = len(crash_outcomes) // 4
 
     assert crashed >= enough, f"only {crashed} of {len(crash_outcomes)} seeds crashed"
+
+
+def test_the_sweep_really_crashes_at_every_boundary(
+    crash_outcomes: tuple[CrashOutcome, ...],
+) -> None:
+    """The spec asks for a crash at each step boundary, so the sweep is held to reaching each one.
+
+    `test_timeline.py` already holds the **generator** to producing all four boundaries, which is
+    a different claim: a generator that can produce a boundary and a sweep that never ran one both
+    pass that test. This reads the boundary off the seeds that actually died.
+    """
+    boundaries_that_died: set[str] = set()
+
+    for one in crash_outcomes:
+        if one.crashed:
+            boundaries_that_died.add(one.boundary)
+
+    missing = set(EVERY_CRASH_BOUNDARY) - boundaries_that_died
+
+    assert missing == set(), f"no seed in this block died at: {sorted(missing)}"
 
 
 async def every_crash_outcome(directory: pathlib.Path) -> tuple[CrashOutcome, ...]:

@@ -22,20 +22,31 @@ import pathlib
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 
+from chatagent.actor.chat_actor import ChatContext, SteerSink, WorkerRunner
 from chatagent.actor.decide import ActorConfig
+from chatagent.actor.effects import StartFastTake, StartWorker, SteerWorker
+from chatagent.actor.inputs import WorkerErrored, WorkerReported
 from chatagent.actor.registry import ActorRegistry, ChatCollaborators, WindowedDebouncer
 from chatagent.actor.slots import SimpleSlotManager
 from chatagent.adapters.clock_fake import FakeClock
-from chatagent.adapters.gateway_memory import MemoryGateway
+from chatagent.adapters.gateway_memory import MemoryGateway, TranscriptEntry
 from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.adapters.store_sqlite import SqliteEventStore
 from chatagent.domain.events import Event, PostConfirmed
-from chatagent.domain.ids import ChatId
+from chatagent.domain.ids import ChatId, MessageId, UserId
+from chatagent.domain.messages import InboundMessage, OutgoingPost, Reaction
 from chatagent.domain.policy import OutboxConfig
 from chatagent.intake.debounce import ClockDebouncer
 from chatagent.intake.rules import IntakeConfig
 from chatagent.ports.event_store import EventStore, StoredEvent
-from chatagent.sim.driver import NO_NOISE, SIM_START, chat_ids_of, run_seed, settle_until_quiet
+from chatagent.sim.driver import (
+    NO_NOISE,
+    SIM_START,
+    ProcessDied,
+    chat_ids_of,
+    run_seed,
+    settle_until_quiet,
+)
 from chatagent.sim.invariants import StepWatcher
 from chatagent.sim.oracle_intake import OracleIntake
 from chatagent.sim.timeline import CrashBoundary, Profile, generate
@@ -224,6 +235,16 @@ def crash_store_path(directory: pathlib.Path, seed: int) -> pathlib.Path:
     return named
 
 
+EARLY_RUNS = 3
+"""How many of the first worker runs a `mid_worker` seed may die on.
+
+The append index is the wrong number for this. `crash_after` is drawn modulo the message count,
+and a timeline with ten messages has nowhere near ten worker runs, so most `mid_worker` seeds
+chose a run that never happened: measured over sixty seeds, one died. Drawn from the first three
+runs instead, which every timeline that starts a worker at all has, it is reliable enough for the
+gate to assert that the boundary was reached.
+"""
+
 ACK_ORDER_MARKER = "invariant 5"
 """How an ack-order break is told from any other invariant failure.
 
@@ -251,6 +272,217 @@ the second half mint event ids the file already held, and the store refused them
 "event_id evt_0003_00000000 is not new" on every message after the crash, which turned a recovery
 test into a collision test that still looked green.
 """
+
+
+class CrashingGateway:
+    """A gateway that dies on a chosen post, so the process can crash mid-delivery.
+
+    `CrashingStore` can only die on an append, which left two of the four declared boundaries
+    decorative: `mid_delivery` and `mid_worker` were generated, picked and reported, and no seed
+    in a 500-seed block ever died at either. A crash while a post is in flight is the one the
+    outbox's fence exists for, so it is worth being able to cause.
+
+    It is a plain class rather than a frozen dataclass for the same reason `CrashingStore` is: the
+    post counter genuinely has to change.
+    """
+
+    def __init__(self, inner: MemoryGateway, boundary: CrashBoundary, crash_on_post: int) -> None:
+        """Wrap a working gateway and choose which post to die on.
+
+        Args:
+            inner: The gateway that really posts.
+            boundary: Which boundary this seed was given. Only `mid_delivery` dies here.
+            crash_on_post: Which post to die on, counted from one.
+        """
+        self.inner = inner
+
+        self.boundary = boundary
+
+        self.crash_on_post = crash_on_post
+
+        self.posts_made = 0
+
+        self.crashed = False
+
+    def incoming(self) -> AsyncIterator[InboundMessage]:
+        """Pass the inbound stream straight through.
+
+        Returns:
+            Whatever the real gateway yields.
+        """
+        return self.inner.incoming()
+
+    async def post(self, post: OutgoingPost) -> MessageId:
+        """Post, or die with the post in flight.
+
+        Dying *before* the real call is what makes this a mid-delivery crash: the chat never saw
+        the message, the actor never learned whether it landed, and recovery has to decide from
+        the log alone. That is the case invariant 7 is about.
+
+        Args:
+            post: What to put in the chat.
+
+        Returns:
+            The platform id of the posted message.
+
+        Raises:
+            CrashError: At the chosen post, when this seed's boundary is `mid_delivery`.
+        """
+        self.posts_made = self.posts_made + 1
+
+        this_post = self.posts_made
+
+        dies_here = this_post == self.crash_on_post and not self.crashed
+
+        if dies_here and self.boundary == "mid_delivery":
+            self.crashed = True
+
+            raise ProcessDied(self.boundary, this_post)
+
+        posted = await self.inner.post(post)
+
+        return posted
+
+    async def ack(self, message_id: MessageId) -> None:
+        """Acknowledge one inbound message.
+
+        Args:
+            message_id: The message to acknowledge.
+        """
+        await self.inner.ack(message_id)
+
+    async def react(self, reaction: Reaction) -> None:
+        """React to one message.
+
+        Args:
+            reaction: The reaction to add.
+        """
+        await self.inner.react(reaction)
+
+    def inject(
+        self, chat_id: ChatId, sender: UserId, text: str, reply_to: MessageId | None = None
+    ) -> InboundMessage:
+        """Deliver one message into the fake platform, which is how the driver plays a timeline.
+
+        Args:
+            chat_id: The chat it arrives in.
+            sender: Who sent it.
+            text: What they said.
+            reply_to: The message they replied to, if any.
+
+        Returns:
+            The delivered message.
+        """
+        delivered = self.inner.inject(chat_id, sender, text, reply_to)
+
+        return delivered
+
+    def transcript(self) -> tuple[TranscriptEntry, ...]:
+        """Return the chat as the real gateway saw it.
+
+        Returns:
+            Every transcript entry.
+        """
+        entries = self.inner.transcript()
+
+        return entries
+
+
+class CrashingWorkers:
+    """A worker runner that dies on a chosen run, so the process can crash mid-worker.
+
+    The same gap as `CrashingGateway` closes, at the other boundary: a run that was started and
+    never reported is what recovery has to re-queue, and no seed was reaching that case.
+    """
+
+    def __init__(self, inner: WorkerRunner, boundary: CrashBoundary, crash_on_run: int) -> None:
+        """Wrap a working runner and choose which run to die on.
+
+        Args:
+            inner: The runner that really answers.
+            boundary: Which boundary this seed was given. Only `mid_worker` dies here.
+            crash_on_run: Which run to die on, counted from one.
+        """
+        self.inner = inner
+
+        self.boundary = boundary
+
+        self.crash_on_run = crash_on_run
+
+        self.runs_started = 0
+
+        self.wants_to_die = False
+        """Set when a run raised, and read by the driver's ``stop_when`` the moment after.
+
+        Raising from inside a run is not enough on its own: the actor supervises a worker on
+        purpose, so the exception becomes a ``WorkerErrored`` the retry rule reads and the chat
+        carries on. A plant proved that mattered -- making ``ProcessDied`` an ordinary
+        ``Exception`` left the suite green, because the flag was being read as if raising were
+        dying. So the flag says what it means: this runner *wants* the process gone, and the
+        harness is what makes it so.
+        """
+
+    async def run(self, start: StartWorker, context: ChatContext) -> WorkerReported | WorkerErrored:
+        """Answer, or die with the run in flight.
+
+        Args:
+            start: The run to carry out.
+            context: The chat around it.
+
+        Returns:
+            What the real runner reported.
+
+        Raises:
+            CrashError: At the chosen run, when this seed's boundary is `mid_worker`.
+        """
+        self.runs_started = self.runs_started + 1
+
+        this_run = self.runs_started
+
+        dies_here = this_run == self.crash_on_run and not self.wants_to_die
+
+        if dies_here and self.boundary == "mid_worker":
+            self.wants_to_die = True
+
+            raise ProcessDied(self.boundary, this_run)
+
+        reported = await self.inner.run(start, context)
+
+        return reported
+
+    async def fast_take(self, start: StartFastTake) -> str | None:
+        """Pass the quick take straight through.
+
+        Args:
+            start: The request to take a pass at.
+
+        Returns:
+            Whatever the real runner says.
+        """
+        taken = await self.inner.fast_take(start)
+
+        return taken
+
+    def steer(self, steer: SteerWorker, applied: SteerSink) -> None:
+        """Pass one amendment straight through.
+
+        Args:
+            steer: The amendment to apply.
+            applied: What to call when a run takes it.
+        """
+        self.inner.steer(steer, applied)
+
+    def wants_to_die_now(self) -> bool:
+        """Return whether a run has raised, so the driver should stop the whole process.
+
+        Returns:
+            True once a run has died.
+        """
+        return self.wants_to_die
+
+    async def aclose(self) -> None:
+        """Close the real runner."""
+        await self.inner.aclose()
 
 
 @dataclass(frozen=True)
@@ -472,8 +704,34 @@ async def run_crash_seed(
 
     version_before = 0
 
+    crashing_platform = CrashingGateway(
+        inner=platform, boundary=boundary, crash_on_post=crash_after
+    )
+
+    crash_on_run = 1 + (seed % EARLY_RUNS)
+
+    crashing_workers = CrashingWorkers(
+        inner=FakeWorkerRunner(clock, SeededIdGen(seed), None, {}),
+        boundary=boundary,
+        crash_on_run=crash_on_run,
+    )
+
+    died_in_flight = False
+
     try:
-        await run_seed(seed, profile, NO_NOISE, crashing, None, platform, clock)
+        await run_seed(
+            seed,
+            profile,
+            NO_NOISE,
+            crashing,
+            None,
+            crashing_platform,
+            clock,
+            crashing_workers,
+            crashing_workers.wants_to_die_now,
+        )
+    except ProcessDied:
+        died_in_flight = True
     finally:
         for one_name in sorted(chat_ids):
             version_before = version_before + await first_store.version(chat_ids[one_name])
@@ -517,11 +775,21 @@ async def run_crash_seed(
 
         await second_store.aclose()
 
+    died = crashing.crashed or died_in_flight
+    """Whether the run really stopped, rather than whether a wrapper raised.
+
+    Reading the wrappers' own flags was wrong and a plant proved it: changing `ProcessDied` to an
+    ordinary `Exception` -- which the actor catches and recovers from, so nothing dies -- left the
+    suite green, because the flag had already been set on the way to raising. The store's own
+    `crashed` is still read directly, because `run_seed` catches a `CrashError` into its failure
+    rather than letting it out, so propagation is not available as a signal there.
+    """
+
     outcome = CrashOutcome(
         seed=seed,
         profile=profile,
         boundary=boundary,
-        crashed=crashing.crashed,
+        crashed=died,
         version_before=version_before,
         version_after=version_after,
         states_match=version_after >= version_before,
