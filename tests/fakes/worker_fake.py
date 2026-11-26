@@ -1,6 +1,6 @@
 """FakeWorkerRunner: a worker that spends time on the clock and answers in one fixed sentence.
 
-It stands where part 6.1's real worker will stand, and it has exactly the three properties the
+It stands where part 6.2's real worker stands, and it has exactly the three properties the
 actor's tests need from one. It spends its cost class's worth of virtual time, so a quick answer
 really does overtake a deep one; it answers ``Answer to: <question> (rev <n>)``, so a transcript
 says which question and which revision an answer came from; and its failures are scripted per

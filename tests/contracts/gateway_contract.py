@@ -932,9 +932,9 @@ async def test_a_key_a_post_has_used_is_refused_for_a_reaction(harness: GatewayH
     """One key carries one send: a reaction reusing a post's key is refused for good.
 
     The refusal is permanent rather than transient because the record it collides with does not go
-    away: the same call retried under the same key is refused again for the same reason, and part
-    6.5 reads exactly that out of the error type. A gateway raising a transient error here would be
-    retried for ever.
+    away: the same call retried under the same key is refused again for the same reason, and the
+    delivery path reads exactly that out of the error type. A gateway raising a transient error
+    here would be retried for ever.
 
     The reason text is asserted exactly rather than merely non-empty, which is what the two
     unknown-message tests below do. There the words name the message, so only the author of the
@@ -1032,7 +1032,7 @@ async def test_a_reaction_to_a_message_the_gateway_never_saw_is_rejected(
     The post half of this is pinned above, and the two are one rule: a send naming a message the
     platform never delivered is refused for good. Without this half a gateway could drop the check
     on ``react`` alone and no test would notice, and the delivery path would retry an ack that can
-    never land until its attempt budget ran out.
+    never land, for ever.
     """
     await establish_chat(harness, CHAT_ID)
 

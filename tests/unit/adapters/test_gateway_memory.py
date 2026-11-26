@@ -690,7 +690,7 @@ async def test_a_rejected_quote_does_not_spend_a_scripted_failure() -> None:
     ``RejectedSendError``, and the scripted transient failure is still there for the next real
     send. The other reading would have the scripted error mask the rejection, which would hand
     the delivery path a transient error for a post that can never succeed and have it retry
-    until the budget ran out. A scripted failure is also meant to stand for a platform that was
+    for ever. A scripted failure is also meant to stand for a platform that was
     reached: a send the gateway refused outright was never sent.
     """
     _clock, gateway = open_gateway()

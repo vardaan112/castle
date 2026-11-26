@@ -1,6 +1,6 @@
 """FakeIntake: a classifier made of three readable rules, so a scenario is predictable by eye.
 
-It stands where the model will stand in part 5.1 and answers the same question: what is this burst
+It stands where part 5.1's model stands and answers the same question: what is this burst
 about. The rules are the ones part 4.3's brief names — a reply amends what it replies to, "and ..."
 or "compare" depends on the sender's last question, anything else is new — plus the two lookups a
 question needs before a worker can run: which tickers it mentions and what it will cost.

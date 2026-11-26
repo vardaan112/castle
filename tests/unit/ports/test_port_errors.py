@@ -77,10 +77,10 @@ def test_a_permanent_rejection_is_not_a_transient_failure() -> None:
     """The two gateway failures are siblings, so neither is caught by the other's except clause.
 
     Sharing one base is checked above; this is the other half, and it is the half that decides
-    behaviour. Part 6.5 retries a ``TransientSendError`` and gives up on a ``RejectedSendError``.
-    If either subclassed the other, one ``except`` would swallow the wrong one: a permanent
-    rejection would be retried until the attempt budget ran out, which is the single outcome this
-    split exists to prevent.
+    behaviour. The delivery path retries a ``TransientSendError`` and gives up on a
+    ``RejectedSendError``. If either subclassed the other, one ``except`` would swallow the wrong
+    one: a permanent rejection would be retried for ever, which is the single outcome this split
+    exists to prevent.
     """
     transient = TransientSendError()
 

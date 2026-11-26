@@ -3,7 +3,7 @@
 These models validate the shape of a request, not its history: a POSTED request carries the
 revision it was posted at, and no other state carries one at all. The rule that a request may
 change until it is posted and never after is a property of the transitions between states, which
-the state machine enforces in a later part.
+the state machine enforces.
 """
 
 from enum import StrEnum

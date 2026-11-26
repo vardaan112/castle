@@ -909,7 +909,7 @@ def _post_failed_changes(state: ChatState, event: PostFailed) -> _StateChanges:
 def _post_confirmed_changes(state: ChatState, event: PostConfirmed) -> _StateChanges:
     """Return the changes a confirmation makes: the key moves, and the platform id is recorded.
 
-    ``bot_messages`` maps a platform id to the post it came from, which a later part needs to read
+    ``bot_messages`` maps a platform id to the post it came from, which part 4.1's rules read
     a reply to one of the bot's own messages. A reaction is not one of those: the gateway's
     ``react`` returns no id of its own, so the only id the actor can confirm a reaction with is the
     id of the message it reacted to, which belongs to a person. Indexing that would claim a user's

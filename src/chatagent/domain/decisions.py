@@ -3,7 +3,7 @@
 A decision is what intake concluded, not what the actor then did about it: it carries the kind of
 message the burst was, the request it points at, the standalone rewrite of the question, and the
 classifier's own confidence. Validation here is shape only. The rules that turn a low-confidence
-amend into a new request belong to intake, which a later part builds, because they need the live
+amend into a new request belong to intake, which intake does, because they need the live
 request table to decide.
 
 ``tickers`` and ``cost_class`` reuse the constraints ``RequestSpec`` already carries: the
