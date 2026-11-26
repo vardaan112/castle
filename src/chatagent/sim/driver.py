@@ -16,7 +16,7 @@ cannot be replayed is a bug report nobody can act on, which is why every source 
 here is derived from the seed.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -28,7 +28,7 @@ from chatagent.adapters.gateway_memory import MemoryGateway
 from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.adapters.store_memory import MemoryEventStore
 from chatagent.domain.chat_state import ChatState
-from chatagent.domain.events import Event
+from chatagent.domain.events import Event, FailureReason
 from chatagent.domain.ids import ChatId, MessageId, make_chat_id, make_user_id
 from chatagent.domain.policy import OutboxConfig
 from chatagent.intake.debounce import ClockDebouncer
@@ -37,8 +37,8 @@ from chatagent.ports.event_store import StoredEvent
 from chatagent.sim.invariants import StepWatcher
 from chatagent.sim.oracle_intake import OracleIntake
 from chatagent.sim.rng import Rng
-from chatagent.sim.timeline import Profile, Timeline, generate
-from chatagent.sim.worker_fake import FakeWorkerRunner
+from chatagent.sim.timeline import FailureKind, Profile, Timeline, generate
+from chatagent.sim.worker_fake import FakeWorkerRunner, ScriptedFailure
 
 __all__ = [
     "NO_NOISE",
@@ -61,6 +61,20 @@ A run that will not settle is a defect, not a reason to spin: the limit turns a 
 failure with a seed, which is the difference between a report and a timeout. It counts timers
 rather than seconds, because the clock jumps straight to the next one.
 """
+
+WORKER_FAILURE_REASONS: Mapping[FailureKind, FailureReason] = {
+    "rate_limited": "rate_limited",
+    "server_error": "server_error",
+    "timeout": "timeout",
+    "budget_breach": "budget_turns",
+}
+"""Which planned failures a worker raises, and the reason each becomes.
+
+The two ``send_*`` kinds are the platform refusing a post, not a worker failing, so they are not
+here. They are armed on the gateway instead.
+"""
+
+RATE_LIMIT_RETRY_SECONDS = 5.0
 
 ENDS_A_WORKER = ("ResultReady", "WorkerFailed", "ResultDiscarded")
 """The events that take a worker off the live count, for the overlap measure."""
@@ -137,6 +151,58 @@ def repro_command(seed: int, profile: Profile, noise: float) -> str:
     rebuilt = f"uv run simulate --seeds 1 --start {seed} --profile {profile} --noise {noise}"
 
     return rebuilt
+
+
+def _worker_failures_of(timeline: Timeline) -> dict[str, tuple[ScriptedFailure, ...]]:
+    """Return the failures to script, keyed by the question each one spoils.
+
+    The timeline plans one to eight failures per run and the driver ignored every one of them,
+    which left `WorkerFailed` absent from a census of forty-five runs. That matters beyond the
+    missing coverage: a failure causes a retry, a retry puts a second worker on one request, and
+    that interleaving is how a stale answer reaches the revision fence at all.
+
+    ``FakeWorkerRunner`` keys its script by question text, and the timeline draws its questions
+    from a fixed set of phrasings, so a failure planned against one message reaches every request
+    asking the same thing. That makes failures commoner than planned rather than rarer, which is
+    the safe direction for a fault injector, and it is why this is keyed rather than counted.
+
+    Args:
+        timeline: The plan.
+
+    Returns:
+        The script, keyed by question.
+    """
+    by_question: dict[str, list[ScriptedFailure]] = {}
+
+    for one_failure in timeline.failures:
+        reason = WORKER_FAILURE_REASONS.get(one_failure.kind)
+
+        if reason is None:
+            continue
+
+        if one_failure.message_index >= len(timeline.messages):
+            continue
+
+        spoiled = timeline.messages[one_failure.message_index]
+
+        retry_after = None
+
+        if one_failure.kind == "rate_limited":
+            retry_after = RATE_LIMIT_RETRY_SECONDS
+
+        scripted = ScriptedFailure(reason=reason, retry_after=retry_after)
+
+        if spoiled.text not in by_question:
+            by_question[spoiled.text] = []
+
+        by_question[spoiled.text].append(scripted)
+
+    built: dict[str, tuple[ScriptedFailure, ...]] = {}
+
+    for one_question in by_question:
+        built[one_question] = tuple(by_question[one_question])
+
+    return built
 
 
 def _chat_ids_of(timeline: Timeline) -> dict[str, ChatId]:
@@ -397,7 +463,7 @@ async def run_seed(seed: int, profile: Profile, noise: float = NO_NOISE) -> Seed
 
     intake = OracleIntake(ids, noise, noise_rng)
 
-    workers = FakeWorkerRunner(clock, ids)
+    workers = FakeWorkerRunner(clock, ids, None, _worker_failures_of(timeline))
 
     slots = SimpleSlotManager(clock, ids)
 

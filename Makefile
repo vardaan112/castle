@@ -1,4 +1,4 @@
-.PHONY: install fmt lint type imports test coverage deep check ci
+.PHONY: sim install fmt lint type imports test coverage deep check ci
 
 install:
 	uv sync
@@ -35,3 +35,6 @@ deep:
 check: lint type imports test coverage
 
 ci: check
+
+sim:
+	CASTLE_SIM_SEEDS=2000 uv run pytest tests/sim/ -q --no-cov -p no:randomly
