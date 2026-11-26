@@ -33,6 +33,9 @@ NARROW_TO_NVDA_CLOSE = "make that the NVDA close price please"
 
 SWITCH_TO_AMD = "actually make it the price of AMD"
 
+DEEPEN_TO_NVDA_ANALYSIS = "actually give me the full analysis of NVDA"
+"""Same symbol as the question it amends, and a cost class the running budget cannot pay for."""
+
 STEERABLE_FETCH_SECONDS = 12.0
 """Long enough that an amendment six seconds in arrives with the tools still in flight."""
 
@@ -73,7 +76,18 @@ AMEND_STEER_RACE = WorkerScenario(
     model_latency_seconds=RACING_MODEL_SECONDS,
 )
 
-EVERY_SCENARIO = (AMEND_STEER, AMEND_RESTART, AMEND_STEER_RACE)
+AMEND_DEEPENS_RESTARTS = WorkerScenario(
+    name="amend_deepens_restarts",
+    steps=(
+        At(t_seconds=0.0, user="alice", text=NVDA_PRICE, label="q1"),
+        At(t_seconds=6.0, user="alice", text=DEEPEN_TO_NVDA_ANALYSIS, reply_to="ack:q1"),
+    ),
+    fetch_latency_seconds=STEERABLE_FETCH_SECONDS,
+    model_latency_seconds=PATIENT_MODEL_SECONDS,
+)
+"""Every timing here matches ``AMEND_STEER``, so only the cost class can change the outcome."""
+
+EVERY_SCENARIO = (AMEND_STEER, AMEND_RESTART, AMEND_STEER_RACE, AMEND_DEEPENS_RESTARTS)
 
 
 async def played(scenario: WorkerScenario) -> WorkerScenarioRun:
@@ -355,3 +369,79 @@ def test_every_scenario_has_a_golden_on_disk() -> None:
             missing.append(one_scenario.name)
 
     assert missing == [], f"these scenarios have no golden file: {missing}"
+
+
+async def test_amend_deepens_restarts() -> None:
+    """Deepening a running question restarts it, because a steer would keep the quick budget.
+
+    A steered run binds its budget from the cost class it started on and never re-reads it, so a
+    quick run steered onto a deep question would answer with quick's turns and fail terminally. The
+    restart is what makes the broadened question answerable at all.
+    """
+    run = await played(AMEND_DEEPENS_RESTARTS)
+
+    request_id = request_from(run, "q1")
+
+    amendments = events_of_type(run, RequestAmended)
+
+    assert len(amendments) == 1
+
+    assert amendments[0].mode == "restart"
+
+    assert events_of_type(run, WorkerSteered) == [], "a deepened request was steered"
+
+    starts = events_of_type(run, WorkerStarted)
+
+    assert len(starts) == 2, "the deepened amendment did not restart the run"
+
+    assert starts[0].revision == 1
+
+    assert starts[1].revision == 2
+
+    results = events_of_type(run, ResultReady)
+
+    assert len(results) == 1, "the cancelled run still reported"
+
+    assert results[0].revision == 2
+
+    assert results[0].worker_id == starts[1].worker_id
+
+    answers = answers_of(run, request_id)
+
+    assert len(answers) == 1
+
+    assert answers[0].revision == 2
+
+    assert run.state.requests[request_id].state is RequestState.POSTED
+
+
+async def test_the_cost_class_is_the_only_reason_the_deepened_run_restarted() -> None:
+    """Hold the other two restart triggers still, so this test cannot pass for the wrong reason.
+
+    ``AMEND_RESTART`` restarts on a changed symbol and ``AMEND_MID_RUN_RESTART`` on a young run.
+    This scenario shares every timing with ``AMEND_STEER``, which steers, and amends the symbol it
+    already holds, so neither of those explanations is available.
+    """
+    run = await played(AMEND_DEEPENS_RESTARTS)
+
+    request_id = request_from(run, "q1")
+
+    amendments = events_of_type(run, RequestAmended)
+
+    amended_spec = amendments[0].new_spec
+
+    assert amended_spec.cost_class == "deep", "the amendment was not read as a deeper question"
+
+    assert amended_spec.tickers == ("NVDA",), "the symbols changed, so tickers could explain it"
+
+    started_spec = run.state.requests[request_id].spec
+
+    assert started_spec.cost_class == "deep", "the restart did not adopt the deeper class"
+
+    assert AMEND_DEEPENS_RESTARTS.steps[1].t_seconds == AMEND_STEER.steps[1].t_seconds, (
+        "the amendment does not land where the steering scenario's does, so age could explain it"
+    )
+
+    assert AMEND_DEEPENS_RESTARTS.fetch_latency_seconds == AMEND_STEER.fetch_latency_seconds
+
+    assert AMEND_DEEPENS_RESTARTS.model_latency_seconds == AMEND_STEER.model_latency_seconds

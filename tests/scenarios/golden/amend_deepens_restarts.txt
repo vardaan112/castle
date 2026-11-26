@@ -1,0 +1,26 @@
+scenario: amend_deepens_restarts
+
+-- chat --
+[09:00:00] msg_000001 alice: what's the price of NVDA?
+[09:00:00] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
+[09:00:06] msg_000002 alice (reply to msg_000001 "what's the price of NVDA?"): actually give me the full analysis of NVDA
+[09:00:06] msg_000003 bot [req_0001_00000000:2:status] (reply to msg_000001 "what's the price of NVDA?"): Updated #2: actually give me the full analysis of NVDA
+[09:00:16] msg_000004 bot [req_0001_00000000:2:full] (reply to msg_000001 "what's the price of NVDA?"): (updated: actually give me the full analysis of NVDA)
+
+Read NVDA with get_quote as of 2026-01-01.
+
+-- requests --
+req_0001_00000000 alice seq=0 rev=2 POSTED deep "actually give me the full analysis of NVDA"
+
+-- log --
+[09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
+[09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
+[09:00:06] RequestAmended req_0001_00000000 rev=2 mode=restart
+[09:00:06] WorkerStarted req_0001_00000000 rev=2 attempt=2 worker=wrk_0001_00000001
+[09:00:16] ResultReady req_0001_00000000 rev=2 attempt=2
+
+-- tools --
+req_0001_00000000 get_quote cache_hit=True
+
+-- fetches --
+market reads: 1
