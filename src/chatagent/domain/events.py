@@ -552,7 +552,8 @@ class ToolCalled(EventBase):
     ``as_of_bucket`` is which of the tool's cache buckets the call fell in, and it is what makes
     two reads either side of a boundary tell apart in the log: without it they carry the same tool,
     the same argument hash and ``cache_hit`` false twice, and a reader sees a cache that is not
-    working. It is ``None`` for a call that never reached a handler.
+    working. It is ``None`` whenever no bucket was computed: arguments that did not validate, or a
+    handler that raised.
     """
 
     type: Literal["ToolCalled"] = "ToolCalled"

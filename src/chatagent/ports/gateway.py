@@ -26,7 +26,7 @@ for the **same** kind is still the idempotent replay the outbox depends on.
 
 The error split is the part later code keys on. ``TransientSendError`` means try again, and carries
 ``retry_after`` when the platform said how long to wait. ``RejectedSendError`` means never: the
-platform refused this post and will refuse it again, so a retry only wastes the budget. The retry
+platform refused this post and will refuse it again, so a retry only loops for ever. The retry
 rules read exactly that distinction, which is why it lives in the type rather than in a message a
 caller has to parse.
 """

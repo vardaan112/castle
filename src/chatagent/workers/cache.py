@@ -112,7 +112,7 @@ class ToolCache:
         return running_count
 
     def cancel_in_flight(self) -> int:
-        """Cancel every fetch still running, for a chat that is being torn down.
+        """Cancel every fetch still running, for a process that is coming down.
 
         A fetch deliberately outlives the caller that started it, so that one request's
         cancellation cannot take another request's wait down with it. That leaves the last fetch of

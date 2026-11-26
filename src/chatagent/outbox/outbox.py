@@ -16,7 +16,7 @@ redundant call, not a duplicate message in the chat.
 A ``TransientSendError`` comes back as a ``RetryAfter`` hint, because the rest of the batch is
 still worth sending later and the platform may have said how long to wait. A ``RejectedSendError``
 comes back as a ``PermanentFailure`` naming the key, because that post will be refused every time
-and retrying it only spends the budget. Either way the posts already sent are confirmed in the
+and retrying it only loops for ever. Either way the posts already sent are confirmed in the
 return value: they really happened, and throwing their confirmations away would make the next
 delivery re-send them for no reason.
 

@@ -2644,12 +2644,17 @@ stale exemption cannot sit here unnoticed.
 """
 
 
-LEDGER_LITERAL_FLOOR = 4
+LEDGER_LITERAL_FLOOR = 6
 """The fewest literals the two ledgers are expected to quote between them.
 
 A bare ``> 0`` sentinel let a compaction archive four of the five rows carrying user-facing strings
 while the guard stayed green on the one that was left. The floor turns that silent loss of cover
 into a failure.
+
+It is the exact count rather than a margin, because a verifier found the first value it was given,
+four, could not catch the regression it exists for: the tree holds six literals, so retiring the one
+row carrying both status templates dropped cover to four and stayed green. A floor below the real
+count buys nothing, so this has to be raised deliberately when a row carrying a literal retires.
 """
 
 

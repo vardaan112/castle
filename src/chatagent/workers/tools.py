@@ -296,8 +296,9 @@ class ToolCallRecord(BaseModel):
     ``as_of_bucket`` is which of the tool's cache buckets the call's ``as_of`` fell in. Without it
     two reads either side of a bucket boundary log identically - same tool, same argument hash,
     ``cache_hit`` false twice - and a reader cannot tell a boundary crossing from a cache bug. It
-    is ``None`` only for a call that never reached a handler, because a refused call has no
-    validated arguments and so no bucket to name.
+    is ``None`` whenever no bucket was computed, which is two cases and not one: arguments that did
+    not validate, and a handler that raised. The second shares its argument hash with a successful
+    call, so a reader tells them apart by the bucket being absent.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")

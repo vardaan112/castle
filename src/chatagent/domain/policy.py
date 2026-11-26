@@ -265,7 +265,7 @@ class ClarifyPlan(BaseModel):
 
 
 type PostPlan = AckPlan | CancelAckPlan | AnswerPlan | StatusPlan | ApologyPlan | ClarifyPlan
-"""One post the release policy has decided on, in the five shapes it can take.
+"""One post the release policy has decided on, in the six shapes it can take.
 
 The union carries no discriminator field. These values are never serialised — they are produced by
 ``plan`` or by the actor's own clarification step and consumed by the outbox in the same process —
