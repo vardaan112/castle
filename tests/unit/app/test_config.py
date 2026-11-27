@@ -5,6 +5,8 @@ These tests hold that promise, and hold the four tunable groups to being the sam
 already uses rather than copies this module could drift from.
 """
 
+import pathlib
+
 import pytest
 from pydantic import ValidationError
 
@@ -15,8 +17,17 @@ from chatagent.intake.rules import IntakeConfig
 from chatagent.workers.worker import WorkerConfig
 
 
-def test_a_run_with_nothing_set_is_a_fake_run_in_memory() -> None:
-    """Nothing configured has to mean a run that needs no key, no network and no file."""
+def test_a_run_with_nothing_set_is_a_fake_run_in_memory(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing configured has to mean a run that needs no key, no network and no file.
+
+    It runs in an empty directory on purpose. `Settings` reads a `.env` beside the working
+    directory, which is what makes the README's quick start work, so a developer who has one would
+    otherwise find this test asserting that their own keys are empty.
+    """
+    monkeypatch.chdir(tmp_path)
+
     settings = Settings()
 
     assert settings.mode == "fake"

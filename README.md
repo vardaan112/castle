@@ -104,7 +104,7 @@ Every number below is produced by a named command and written to a file in `.rep
 | A crash never costs a duplicate answer | every crash seed, at four boundaries | `tests/sim/test_crash_seeds.py` |
 | Recorded sessions replay with no network | three sessions, empty diff | `uv run replay` |
 | Budgets come from measurement, not guesswork | 12 live runs, all 8 tools touched | `uv run calibrate` → `.reports/calibration-live.md` |
-| Coverage | **100%** on `domain/`, `ports/`, `actor/`, `outbox/` and the named adapters; **94.8%** overall | `make check` |
+| Coverage | **100%** on `domain/`, `ports/`, `actor/`, `outbox/`, four `intake/` modules, `app/wiring.py` and the named adapters; 90% floor overall | `make coverage` |
 
 ## Key decisions
 
@@ -127,8 +127,10 @@ Each links to its row in [`DECISIONS.md`](DECISIONS.md).
 
 ## Honest limitations
 
-The full list is in [`KNOWN_LIMITS.md`](KNOWN_LIMITS.md). The eight worth knowing before you read
-the code:
+[`KNOWN_LIMITS.md`](KNOWN_LIMITS.md) holds one row per mechanism per module, and
+[`DECISIONS.md`](DECISIONS.md) holds the open questions as `NEEDS-REVIEW` rows. Not every item
+below has a row of its own -- the first four are properties of the design rather than of one
+module, and they are written down here because here is where a reader will look:
 
 1. **Everybody in a chat sees everybody's portfolio answers.** There is no per-member privacy; a
    portfolio question answered in a group chat is answered to the group.
@@ -166,8 +168,8 @@ the code:
 
 | Command | What it proves | Roughly |
 | --- | --- | --- |
-| `make check` | lint, types, the eight import contracts, every test, the coverage bars | 95s |
-| `make ci` | the above plus 1,000 simulated seeds and 250 crash seeds | 200s |
+| `make check` | lint, types, the eight import contracts, every test but the three marked tiers, the coverage bars | about 90s |
+| `make ci` | the above plus 1,000 simulated seeds and 250 crash seeds | about 200s |
 | `make sim` | 2,000 seeds and 500 crash seeds | a few minutes |
 | `make sim-big` | 10,000 seeds | long; run it once |
 | `make deep` | the whole suite under Hypothesis's deep profile | about 80 minutes |
@@ -189,6 +191,6 @@ the code:
 | `src/chatagent/adapters/` | the edge: models, markets, stores, gateways, clocks, ids |
 | `src/chatagent/sim/` | the deterministic simulation and the crash harness |
 | `src/chatagent/app/` | the composition root and the web server |
-| `src/chatagent/cli/` | the commands: chat, web, simulate, replay, benchmark, calibrate |
-| `tests/contracts/` | one suite per port, run against every adapter |
+| `src/chatagent/cli/` | the commands: chat, web, simulate, replay, benchmark, calibrate, eval-intake |
+| `tests/contracts/` | a suite per port for five of the six, run against every adapter |
 | `.reports/` | every measurement this README quotes (not committed) |

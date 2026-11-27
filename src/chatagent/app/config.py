@@ -39,8 +39,23 @@ class Settings(BaseSettings):
     """One process's configuration, with a default for every field."""
 
     model_config = SettingsConfigDict(
-        env_prefix="CASTLE_", frozen=True, extra="forbid", populate_by_name=True
+        env_prefix="CASTLE_",
+        frozen=True,
+        extra="forbid",
+        populate_by_name=True,
+        env_file=".env",
+        env_file_encoding="utf-8",
     )
+    """How a run is configured: the environment, and a `.env` beside the repository.
+
+    `env_file` is what makes the README's quick start true. It told a reader to put their keys in
+    `.env`, nothing read that file, and real mode refused to start with the keys sitting right
+    there -- the one instruction a reader follows first.
+
+    `extra` stays `forbid`, which  holds every model in the package to. The
+    cost is that a `.env` carrying a variable this program does not know refuses to start, and
+    `KNOWN_LIMITS.md` records it: a person's `.env` is their own file and may hold anything.
+    """
 
     mode: RunMode = "fake"
 

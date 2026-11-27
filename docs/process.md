@@ -53,20 +53,22 @@ caught more than it should have:
 
 `DECISIONS.md` and `KNOWN_LIMITS.md` are load-bearing, not decoration. `test_conventions.py` holds
 each live row's quoted literals and backticked identifiers against the tree, so a row that names a
-symbol which no longer exists fails the build. It also fails when a coverage omission has a
-justifying row but no longer has an omission — an exemption outliving the thing it excused is the
-kind of rot that normally sits unnoticed for months.
+symbol which no longer exists fails the build. A sibling guard does the same for coverage: it fails when a
+reason is recorded for omitting a file that is no longer omitted. That table lives in
+`test_conventions.py` rather than in a ledger, but the shape is the same, and an exemption
+outliving the thing it excused is the kind of rot that normally sits unnoticed for months.
 
 ## What the test tiers are for
 
 | Tier | What it is for |
 | --- | --- |
 | unit | one module's behaviour, including its refusals |
-| contracts | one suite per port, run against every adapter, so two implementations cannot drift |
+| contracts | a suite per port for five of the six, run against every adapter, so two implementations cannot drift. `ports/model.py` has three adapters and no suite, which is the gap the tier exists to close |
 | scenarios | a rendered transcript per scenario, held against a golden |
 | sim | thousands of seeded runs checking invariants that must hold for every run |
 | crash | a process killed at four boundaries, recovering with no duplicate answer |
 | ui | the demo page driven in a real browser |
+| redpanda | the event store contract against a real broker, skipped without one |
 | live | the real model and the real market, deselected by default |
 
 ## What went wrong, and what it cost

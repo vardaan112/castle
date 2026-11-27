@@ -73,7 +73,31 @@ def test_every_benchmark_figure_is_in_the_benchmark_report(quoted: str) -> None:
     )
 
 
-@pytest.mark.parametrize("quoted", ["176.6s", "36.6s", "4.83x", "1.05x"])
+EVERY_MIXED_FIGURE = [
+    "2.6s",
+    "22.6s",
+    "21.6s",
+    "44.6s",
+    "23.6s",
+    "88.6s",
+    "27.6s",
+    "176.6s",
+    "36.6s",
+    "1.00x",
+    "1.05x",
+    "1.89x",
+    "3.21x",
+    "4.83x",
+]
+"""Every figure the benchmark document repeats, not a sample of them.
+
+It held four of fourteen, under a paragraph claiming a measurement that moves fails the build.
+Ten figures could have gone stale silently, which is the exact failure that paragraph says is
+prevented.
+"""
+
+
+@pytest.mark.parametrize("quoted", EVERY_MIXED_FIGURE)
 def test_the_benchmark_doc_matches_its_own_report(quoted: str) -> None:
     """`docs/benchmark.md` repeats the mixed table, so it is held to the same source.
 
