@@ -54,6 +54,8 @@ LOGGER = logging.getLogger(__name__)
 
 NOTHING_ROUTED = 0
 
+NOTHING_ABANDONED = 0
+
 
 @runtime_checkable
 class SharedDebouncer(Debouncer, Protocol):
@@ -338,6 +340,8 @@ class ActorRegistry:
         await self._close_one_collaborator(self._close_the_stream())
 
         await self._close_every_actor()
+
+        await self._stop_every_abandoned_loop()
 
         await self._close_one_collaborator(self._collaborators.debouncer.aclose())
 
@@ -661,6 +665,40 @@ class ActorRegistry:
                 await one_actor.aclose()
             except Exception as actor_failure:
                 self._shutdown_failures.append(actor_failure)
+
+    async def _stop_every_abandoned_loop(self) -> None:
+        """Cancel a loop task this registry holds that its own actor will never stop.
+
+        ``ChatActor.run`` registers the task it runs in as its first statement, so a task created
+        by ``_actor_for_routing`` and never scheduled leaves the actor's own handle as None, its
+        ``_stop_the_loop`` returns without cancelling, and the loop starts after its actor was
+        closed and then waits on an inbox nobody fills. An actor still running its loop is left
+        alone, because a shutdown that refused part way through is meant to keep it. Whatever a
+        cancelled loop ended with is read by ``_loop_ended``, which every loop already has, and
+        which has already dropped the handle of any loop that really ended, so nothing here needs
+        to ask whether a task is done.
+        """
+        abandoned: list[asyncio.Task[None]] = []
+
+        for one_chat_id in self._loop_tasks:
+            one_loop_task = self._loop_tasks[one_chat_id]
+
+            one_actor = self._actors[one_chat_id]
+
+            if one_actor.is_running():
+                continue
+
+            abandoned.append(one_loop_task)
+
+        for one_loop_task in abandoned:
+            one_loop_task.cancel()
+
+        nothing_was_abandoned = len(abandoned) == NOTHING_ABANDONED
+
+        if nothing_was_abandoned:
+            return
+
+        await asyncio.wait(abandoned)
 
     async def _close_one_collaborator(self, closing: Coroutine[Any, Any, None]) -> None:
         """Run one collaborator's shutdown, keeping whatever it raised.

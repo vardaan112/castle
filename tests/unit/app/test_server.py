@@ -15,8 +15,8 @@ from fastapi.testclient import TestClient
 from chatagent.adapters.gateway_web import WebGateway
 from chatagent.app.config import Settings
 from chatagent.app.server import ServerState, build_app
-from chatagent.app.wiring import build_runtime
-from chatagent.domain.ids import make_chat_id, make_user_id
+from chatagent.app.wiring import Runtime, build_runtime
+from chatagent.domain.ids import ChatId, make_chat_id, make_user_id
 
 A_QUESTION = "what is the price of NVDA?"
 
@@ -235,14 +235,6 @@ async def test_a_restart_over_the_same_log_does_not_post_the_answer_twice(
     await second.aclose()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "a process whose log already has content loses the first message routed to a chat: "
-        "routed_message_count is 1, dropped_message_count is 0, and the actor never records it. "
-        "Recorded in DECISIONS.md as NEEDS-REVIEW on 2026-11-27."
-    ),
-)
 @pytest.mark.asyncio
 async def test_a_restarted_process_answers_a_new_question(tmp_path: pathlib.Path) -> None:
     """A restart has to go on serving the chat, which is what makes the test above mean anything.
@@ -430,3 +422,129 @@ async def test_a_reply_carries_its_quote_back_to_the_page() -> None:
         ).json()
 
     assert second["reply_to"] == first["message_id"]
+
+
+async def _answer_one_question(runtime: Runtime, chat_id: ChatId, text: str) -> int:
+    """Inject one message and wait for the bot to post, returning how many posts the feed holds.
+
+    Args:
+        runtime: The runtime to speak to.
+        chat_id: The chat to speak in.
+        text: What to say.
+
+    Returns:
+        How many posts the feed held when this gave up or saw one.
+    """
+    platform = runtime.gateway
+
+    assert isinstance(platform, WebGateway)
+
+    platform.inject(chat_id, make_user_id("alice"), text)
+
+    posts = 0
+
+    for _ in range(ANSWER_TRIES):
+        await runtime.clock.sleep(ANSWER_STEP)
+
+        posts = 0
+
+        for one_entry in platform.feed(chat_id):
+            if one_entry.kind == "post":
+                posts = posts + 1
+
+        if posts > 0:
+            break
+
+    return posts
+
+
+@pytest.mark.asyncio
+async def test_the_first_message_after_a_restart_is_recorded_and_decided(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The first message a folded actor receives has to reach the log and be decided by intake.
+
+    The restart test above asserts that something was posted, which a second message could also
+    produce. This names the two events instead, so a regression that loses the first message and
+    answers a later one still fails here. The cause it guards is a platform id the log already
+    holds: the gateway numbers messages from one in every process, so without a namespace a
+    restart mints `web_000001` again and the actor's duplicate guard drops it silently.
+    """
+    database = str(tmp_path / "restart.sqlite")
+
+    chat_id = make_chat_id(CHAT)
+
+    first = await build_runtime(web_settings("sqlite", database))
+
+    posted_before = await _answer_one_question(first, chat_id, A_QUESTION)
+
+    assert posted_before == 1
+
+    events_before = await first.store.read(chat_id)
+
+    await first.aclose()
+
+    second = await build_runtime(web_settings("sqlite", database))
+
+    posted_after = await _answer_one_question(second, chat_id, "what is the price of TSLA?")
+
+    events_after = await second.store.read(chat_id)
+
+    await second.aclose()
+
+    assert posted_after == 1
+
+    assert len(events_after) > len(events_before), "the restart appended nothing"
+
+    appended_kinds: list[str] = []
+
+    for one_stored in events_after[len(events_before) :]:
+        appended_kinds.append(type(one_stored.event).__name__)
+
+    assert "MessageReceived" in appended_kinds, f"the message was never recorded: {appended_kinds}"
+
+    assert "IntakeDecided" in appended_kinds, f"intake never decided it: {appended_kinds}"
+
+
+@pytest.mark.asyncio
+async def test_a_process_over_a_durable_log_cannot_repeat_an_earlier_process_platform_id(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Two processes over one sqlite log must not mint the same platform id for their first message.
+
+    This is the mechanism the restart tests rest on, asserted directly so a failure says which
+    thing broke. A memory store starts from nothing every run, so it keeps the plain numbering
+    that every transcript golden expects.
+    """
+    database = str(tmp_path / "ids.sqlite")
+
+    chat_id = make_chat_id(CHAT)
+
+    durable_ids: list[str] = []
+
+    for _ in range(2):
+        runtime = await build_runtime(web_settings("sqlite", database))
+
+        platform = runtime.gateway
+
+        assert isinstance(platform, WebGateway)
+
+        delivered = platform.inject(chat_id, make_user_id("alice"), A_QUESTION)
+
+        durable_ids.append(str(delivered.message_id))
+
+        await runtime.aclose()
+
+    assert durable_ids[0] != durable_ids[1], f"a restart repeated a platform id: {durable_ids}"
+
+    fresh = await build_runtime(web_settings())
+
+    fresh_platform = fresh.gateway
+
+    assert isinstance(fresh_platform, WebGateway)
+
+    fresh_delivered = fresh_platform.inject(chat_id, make_user_id("alice"), A_QUESTION)
+
+    await fresh.aclose()
+
+    assert str(fresh_delivered.message_id) == "web_000001"

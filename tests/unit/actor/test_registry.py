@@ -2455,3 +2455,36 @@ async def test_the_registry_hands_back_the_collaborators_it_was_built_with() -> 
     await harness.aclose()
 
     assert held is harness.collaborators
+
+
+async def test_a_loop_task_abandoned_before_it_starts_is_not_left_pending() -> None:
+    """A loop task created for a recovered chat must be stopped even if it never got a slot.
+
+    ``ChatActor.run`` registers the task it runs in as its first statement, so a task created by
+    ``_actor_for_routing`` and never scheduled leaves the actor's own handle as None.
+    ``_stop_the_loop`` then returns without cancelling and ``_close_every_actor`` never looks at
+    the registry's own handles, so the task starts after its actor was closed, re-attaches, and
+    waits on its inbox for the rest of the process. Recovery with the router never started reaches
+    that interleaving every run, because nothing on the way down yields before the actors close.
+    """
+    harness = Harness()
+
+    harness.registry.start()
+
+    harness.say(CHAT_A, ALICE, NVDA_PRICE)
+
+    await harness.settle()
+
+    await harness.aclose()
+
+    second = harness.build_registry()
+
+    recovered = await second.recover_every_chat()
+
+    assert recovered == 1
+
+    assert second.loop_task_count() == 1
+
+    await second.aclose()
+
+    assert second.loop_task_count() == 0, "a loop task that never started was left pending"

@@ -71,13 +71,18 @@ class FeedEntry:
 class WebGateway:
     """A `ChatGateway` whose platform is a browser polling a feed over HTTP."""
 
-    def __init__(self, clock: Clock) -> None:
+    def __init__(self, clock: Clock, id_namespace: str = "") -> None:
         """Start a gateway that has seen nothing.
 
         Args:
             clock: Where every entry's timestamp comes from, so a test can hold time still.
+            id_namespace: A string that makes this gateway's platform ids unrepeatable, for a
+                process whose log outlives it. Empty keeps the plain numbering a fresh run and
+                every transcript golden expects.
         """
         self._clock = clock
+
+        self._id_namespace = id_namespace
 
         self._inbound: asyncio.Queue[InboundMessage] = asyncio.Queue()
 
@@ -399,6 +404,11 @@ class WebGateway:
     def _mint_message_id(self) -> MessageId:
         """Return the next platform id, numbered in the order this gateway accepted things.
 
+        **The number restarts at one in every process, so the number alone is not an id.** A
+        process over a log that outlives it would otherwise mint an id the log already holds, and
+        the actor's duplicate guard would drop that message without a trace. ``id_namespace`` is
+        what makes the id unrepeatable; see ``build_gateway``, which sets it for exactly that case.
+
         Returns:
             The id.
         """
@@ -406,9 +416,16 @@ class WebGateway:
 
         numbered = str(self._minted).zfill(MESSAGE_ID_WIDTH)
 
-        minted = make_message_id(f"{INBOUND_PREFIX}_{numbered}")
+        namespace_is_empty = len(self._id_namespace) == 0
 
-        return minted
+        if namespace_is_empty:
+            plain = make_message_id(f"{INBOUND_PREFIX}_{numbered}")
+
+            return plain
+
+        namespaced = make_message_id(f"{INBOUND_PREFIX}_{self._id_namespace}_{numbered}")
+
+        return namespaced
 
     def _as_text(self, value: MessageId | PostKey | None) -> str | None:
         """Return one optional id as text, or None.

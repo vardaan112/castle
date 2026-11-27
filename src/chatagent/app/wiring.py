@@ -64,6 +64,8 @@ composition root knows its concrete adapters, so it does not need the port's nam
 
 FAKE_SEED = 1
 
+MICROSECONDS_PER_SECOND = 1_000_000
+
 NO_NOISE = 0.0
 
 NO_FAILURES = None
@@ -182,21 +184,51 @@ async def build_runtime(settings: Settings) -> Runtime:
 def build_gateway(settings: Settings, clock: Clock) -> OpenedPlatform:
     """Return the platform this process runs on.
 
+    **A gateway over a log that outlives the process gets a namespace for its platform ids**, for
+    the same reason `build_ids` stops seeding them: the gateway numbers messages from one in every
+    process, so a second process mints `web_000001` again, the fold already holds that id, and the
+    actor's duplicate guard drops the first message anybody sends after a restart. The namespace
+    is a reading of the clock, which no later process repeats.
+
     Args:
         settings: The run's settings, whose `gateway` decides this.
-        clock: The clock every message and post is stamped from.
+        clock: The clock every message and post is stamped from, and the namespace is read from.
 
     Returns:
         The gateway.
     """
     if settings.gateway == "web":
-        over_http: OpenedPlatform = WebGateway(clock)
+        over_http: OpenedPlatform = WebGateway(clock, _id_namespace_for(settings, clock))
 
         return over_http
 
     in_memory: OpenedPlatform = MemoryGateway(clock)
 
     return in_memory
+
+
+def _id_namespace_for(settings: Settings, clock: Clock) -> str:
+    """Return a per-process namespace for platform ids, or empty when the log cannot hold them.
+
+    Args:
+        settings: The run's settings, whose `store` says whether the log outlives this process.
+        clock: The clock the namespace is read from.
+
+    Returns:
+        The namespace, empty for a store that starts from nothing every run.
+    """
+    log_outlives_this_process = settings.store == "sqlite"
+
+    if not log_outlives_this_process:
+        return ""
+
+    started_at = clock.now()
+
+    microseconds = int(started_at.timestamp() * MICROSECONDS_PER_SECOND)
+
+    namespace = format(microseconds, "x")
+
+    return namespace
 
 
 def build_clock(settings: Settings) -> Clock:
