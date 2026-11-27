@@ -311,16 +311,19 @@ def test_every_boundary_can_kill_a_run(boundary: CrashBoundary, tmp_path: pathli
     Each attempt pins the crash to the first occurrence, since a later post or worker run is
     exactly the part that may never happen.
     """
-    found, runs_seen = asyncio.run(_scan_for_a_death(boundary, tmp_path))
+    found, runs_seen, pinned_to = asyncio.run(_scan_for_a_death(boundary, tmp_path))
 
-    detail = f"{boundary} killed nothing in a scan; worker runs started across it: {runs_seen}"
+    detail = (
+        f"{boundary} killed nothing in a scan; worker runs started across it: {runs_seen}; "
+        f"the run it was set to die on, per attempt: {sorted(set(pinned_to))}"
+    )
 
     assert found == boundary, detail
 
 
 async def _scan_for_a_death(
     boundary: CrashBoundary, directory: pathlib.Path
-) -> tuple[str | None, int]:
+) -> tuple[str | None, int, list[int]]:
     """Return the boundary once a seed dies at it, or None when the whole scan survived.
 
     The scan runs under one event loop for the same reason the sweep's fixture does: a crash
@@ -339,6 +342,8 @@ async def _scan_for_a_death(
     """
     runs_seen = 0
 
+    pinned_to: list[int] = []
+
     for one_seed in BOUNDARY_SCAN_SEEDS:
         for one_profile in EVERY_PROFILE:
             attempt_directory = directory / f"{boundary}-{one_seed}-{one_profile}"
@@ -349,7 +354,9 @@ async def _scan_for_a_death(
 
             runs_seen = runs_seen + outcome.worker_runs_started
 
-            if outcome.crashed:
-                return (outcome.boundary, runs_seen)
+            pinned_to.append(outcome.worker_crash_on_run)
 
-    return (None, runs_seen)
+            if outcome.crashed:
+                return (outcome.boundary, runs_seen, pinned_to)
+
+    return (None, runs_seen, pinned_to)

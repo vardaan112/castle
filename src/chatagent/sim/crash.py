@@ -509,6 +509,14 @@ class CrashOutcome:
 
     distinct_post_keys: int
 
+    worker_crash_on_run: int = 0
+    """Which worker run the harness was set to die on, carried out so a failure can say.
+
+    Locally the gate is unambiguous -- a worker that runs dies -- while CI reported 75 runs and no
+    deaths. The two cannot both be true of the same comparison, so the comparison itself has to be
+    reported rather than assumed.
+    """
+
     worker_runs_started: int = 0
     """How many worker runs the first half actually began.
 
@@ -822,6 +830,7 @@ async def run_crash_seed(
         profile=profile,
         boundary=boundary,
         crashed=died,
+        worker_crash_on_run=crashing_workers.crash_on_run,
         worker_runs_started=crashing_workers.runs_started,
         version_before=version_before,
         version_after=version_after,

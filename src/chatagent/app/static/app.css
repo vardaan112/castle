@@ -199,7 +199,9 @@ button:hover {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
+  justify-content: flex-end;
   gap: 12px;
+  min-height: 0;
 }
 
 .empty {

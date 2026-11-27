@@ -691,7 +691,10 @@ async def run_seed(
             from a clock that never moved.
         workers: The runner to answer with, or this driver's own fake. A crash seed passes one that
             dies mid-run, which is the only way to reach the ``mid_worker`` boundary.
-        stop_when: Checked after every message **and once more when the messages run out**.
+        stop_when: Checked after every message, when the messages run out, **and once more after
+            the drain**. A worker dies in a task of its own, so the moment it reports is not tied
+            to the loop at all: the drain is where the last runs finish, and checking only before
+            it left a run that really crashed recorded as surviving.
             Returning true stops the whole run at once, which
             is what a process death is. A crash seed needs this because the actor deliberately
             survives a worker that raises -- it becomes a ``WorkerErrored`` the retry rule reads --
@@ -815,6 +818,9 @@ async def run_seed(
             failure = await _drain_and_finish(
                 clock, registry, store, chat_ids, watchers, seed, profile, noise, steps
             )
+
+        if stop_when is not None and stop_when():
+            raise ProcessDied(MID_WORKER_BOUNDARY, steps)
     finally:
         await registry.aclose()
 
