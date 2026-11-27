@@ -28,6 +28,7 @@ from aiokafka.errors import TopicAlreadyExistsError
 from chatagent.domain.events import Event, dump_event, parse_event
 from chatagent.domain.ids import ChatId, make_chat_id
 from chatagent.ports.event_store import (
+    ChatMismatchError,
     ConcurrencyError,
     DuplicateEventError,
     EventStoreError,
@@ -150,6 +151,8 @@ class RedpandaEventStore:
 
         self._subscribers: list[asyncio.Queue[StoredEvent]] = []
 
+        self._append_lock = asyncio.Lock()
+
         self._event_ids_held: set[str] = set()
 
         for one_chat in events_by_chat.values():
@@ -193,6 +196,10 @@ class RedpandaEventStore:
         on the same key would be accepted and this one would never hear about it, which is the
         single-writer assumption this module's docstring states.
 
+        Within one process a lock is still needed. Sending to the broker is awaited, so two appends
+        that both passed the version check would otherwise interleave across that await and both
+        write, giving one chat two version 1s.
+
         Args:
             chat_id: The chat to append to.
             events: The events, in order.
@@ -207,6 +214,7 @@ class RedpandaEventStore:
         store contract caught against a real broker.
 
         Raises:
+            ChatMismatchError: If any event's chat_id is not `chat_id`.
             ConcurrencyError: If the chat has moved past `expected_version`.
             DuplicateEventError: If any event id is one this store already holds.
             EventStoreError: If the store is closed.
@@ -215,33 +223,62 @@ class RedpandaEventStore:
 
         key = str(chat_id)
 
-        already = self._events_by_chat.get(key, [])
+        async with self._append_lock:
+            already = self._events_by_chat.get(key, [])
 
-        if len(already) != expected_version:
-            raise ConcurrencyError(expected_version, len(already))
+            if len(already) != expected_version:
+                raise ConcurrencyError(expected_version, len(already))
 
-        self._refuse_an_id_already_held(events)
+            if len(events) == 0:
+                return expected_version
 
-        held = self._events_by_chat.setdefault(key, [])
+            self._refuse_an_event_belonging_to_another_chat(chat_id, events)
 
-        version = len(held)
+            self._refuse_an_id_already_held(events)
 
+            held = self._events_by_chat.setdefault(key, [])
+
+            version = len(held)
+
+            for one_event in events:
+                version = version + 1
+
+                payload = dump_event(one_event).encode(ENCODING)
+
+                await self._producer.send_and_wait(
+                    self._topic, value=payload, key=key.encode(ENCODING)
+                )
+
+                stored = StoredEvent(chat_id=chat_id, version=version, event=one_event)
+
+                held.append(stored)
+
+                self._event_ids_held.add(str(one_event.event_id))
+
+                self._tell_subscribers(stored)
+
+            return version
+
+    def _refuse_an_event_belonging_to_another_chat(
+        self, chat_id: ChatId, events: Sequence[Event]
+    ) -> None:
+        """Refuse a batch holding an event that names a different chat.
+
+        An event carries the chat it belongs to, so a batch mixing two chats would file one of them
+        under the other's key and read back as that chat's history. The whole batch is refused
+        rather than the stranger dropped, because a caller that mixed two chats is wrong about
+        something and a partial write would hide it.
+
+        Args:
+            chat_id: The chat being appended to.
+            events: The events the caller passed.
+
+        Raises:
+            ChatMismatchError: If any event's chat_id is not chat_id.
+        """
         for one_event in events:
-            version = version + 1
-
-            payload = dump_event(one_event).encode(ENCODING)
-
-            await self._producer.send_and_wait(self._topic, value=payload, key=key.encode(ENCODING))
-
-            stored = StoredEvent(chat_id=chat_id, version=version, event=one_event)
-
-            held.append(stored)
-
-            self._event_ids_held.add(str(one_event.event_id))
-
-            self._tell_subscribers(stored)
-
-        return version
+            if one_event.chat_id != chat_id:
+                raise ChatMismatchError(chat_id, one_event.chat_id)
 
     def _refuse_an_id_already_held(self, events: Sequence[Event]) -> None:
         """Refuse a batch carrying an event id this store already holds, or that repeats itself.
@@ -316,10 +353,14 @@ class RedpandaEventStore:
         return len(held)
 
     async def chats(self) -> list[ChatId]:
-        """Return every chat the topic holds, in the order this store first saw each.
+        """Return every chat the topic holds, sorted.
+
+        The port asks for a sorted list, so the topic's own order is not what a caller gets: a
+        Kafka topic's key order is however the partitions happened to be read back, which would
+        make `chats()` answer differently on two stores holding the same events.
 
         Returns:
-            The chat ids.
+            The chat ids, sorted.
 
         Raises:
             EventStoreError: If the store is closed.
@@ -328,21 +369,38 @@ class RedpandaEventStore:
 
         collected: list[ChatId] = []
 
-        for one_key in self._events_by_chat:
+        for one_key in sorted(self._events_by_chat):
             collected.append(make_chat_id(one_key))
 
         return collected
 
-    async def subscribe(self) -> AsyncIterator[StoredEvent]:
-        """Yield every event appended from now on, across every chat.
+    def subscribe(self) -> AsyncIterator[StoredEvent]:
+        """Return an iterator over every event appended from now on, across every chat.
 
-        Yields:
-            Each appended event.
+        The queue is registered here rather than inside the iterator, so an event appended between
+        this call and the first `anext` is already waiting. An async generator does not run a line
+        of its body until it is first awaited, which lost exactly those events.
+
+        Returns:
+            An async iterator of stored events, in append order.
         """
         waiting: asyncio.Queue[StoredEvent] = asyncio.Queue()
 
         self._subscribers.append(waiting)
 
+        drain = self._drain(waiting)
+
+        return drain
+
+    async def _drain(self, waiting: asyncio.Queue[StoredEvent]) -> AsyncIterator[StoredEvent]:
+        """Yield what one subscriber's queue holds until the store closes.
+
+        Args:
+            waiting: The queue registered for this subscriber.
+
+        Yields:
+            Each appended event.
+        """
         try:
             while not self._closed:
                 arrived = await waiting.get()
