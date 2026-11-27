@@ -18,6 +18,7 @@ from chatagent.domain.requests import CostClass, Ticker, is_terminal
 __all__ = [
     "BARE_REFERENCE_LEADS",
     "BARE_REFERENCE_PHRASES",
+    "BARE_REFERENCE_TAILS",
     "DEFAULT_BOT_HANDLE",
     "DEFAULT_BURST_WINDOW_MS",
     "DEFAULT_MAX_BURST_MESSAGES",
@@ -30,6 +31,7 @@ __all__ = [
     "RuleDecided",
     "RuleOutcome",
     "apply_rules",
+    "bare_reference_forms",
     "normalised_text",
     "text_is_a_bare_reference",
     "text_is_a_stop_phrase",
@@ -71,6 +73,22 @@ BARE_REFERENCE_LEADS: tuple[str, ...] = (
     "how about",
     "same for",
 )
+
+BARE_REFERENCE_TAILS: tuple[str, ...] = (
+    "now",
+    "then",
+    "too",
+    "as well",
+)
+"""Trailing qualifiers that name no new subject, so a reference carrying one is still bare.
+
+Added 2026-11-27 because the A2 ruling's grammar and the outcome it required disagreed. The
+ruling fixed the pattern as lead plus reference, and also said the `pronoun-only-ambiguous` eval
+case must become stable; that case is "how about it now?", whose trailing "now" the grammar as
+written cannot match, so the case stayed on the model's confidence and scored `chatter` live.
+Each tail is a word that qualifies *when*, not *what*, so it cannot turn a bare reference into an
+answerable question: the safety argument of matching the whole normalised text is unchanged.
+"""
 """The openings a pointing burst may carry in front of its reference, and the only ones.
 
 "and that one?" points at exactly what "that one" points at, so a lead belongs to the pattern
@@ -266,24 +284,47 @@ def text_is_a_bare_reference(raw: str) -> bool:
     """
     normalised = normalised_text(raw)
 
-    for one_phrase in BARE_REFERENCE_PHRASES:
-        if normalised == one_phrase:
-            phrase_matched = True
+    accepted_forms = bare_reference_forms()
 
-            return phrase_matched
+    for one_form in accepted_forms:
+        if normalised == one_form:
+            form_matched = True
+
+            return form_matched
+
+    nothing_matched = False
+
+    return nothing_matched
+
+
+def bare_reference_forms() -> list[str]:
+    """Return every normalised text the fixed pattern accepts, longest grammar first.
+
+    The grammar is an optional lead, one reference, and an optional trailing qualifier. Building
+    the forms and comparing is the same safety argument as before -- the whole normalised text must
+    equal one of them -- written once rather than as nested loops per shape.
+
+    Returns:
+        Every accepted form, each a normalised string.
+    """
+    forms: list[str] = []
+
+    for one_phrase in BARE_REFERENCE_PHRASES:
+        forms.append(one_phrase)
+
+        for one_tail in BARE_REFERENCE_TAILS:
+            forms.append(one_phrase + PHRASE_SEPARATOR + one_tail)
 
     for one_lead in BARE_REFERENCE_LEADS:
         for one_phrase in BARE_REFERENCE_PHRASES:
             led_phrase = one_lead + PHRASE_SEPARATOR + one_phrase
 
-            if normalised == led_phrase:
-                led_phrase_matched = True
+            forms.append(led_phrase)
 
-                return led_phrase_matched
+            for one_tail in BARE_REFERENCE_TAILS:
+                forms.append(led_phrase + PHRASE_SEPARATOR + one_tail)
 
-    nothing_matched = False
-
-    return nothing_matched
+    return forms
 
 
 def _live_request_ids_for(state: ChatState, sender: UserId) -> tuple[RequestId, ...]:

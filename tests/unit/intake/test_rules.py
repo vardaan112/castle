@@ -46,6 +46,7 @@ from chatagent.intake.rules import (
     RuleDecided,
     RuleOutcome,
     apply_rules,
+    bare_reference_forms,
     normalised_text,
     text_is_a_bare_reference,
 )
@@ -1537,7 +1538,6 @@ def test_a_lead_in_front_of_a_reference_is_still_a_bare_reference(text: str) -> 
 
 NOT_LED_BARE_REFERENCES = [
     "and that one over there",
-    "how about it now?",
     "what about NVDA?",
     "and then compare that to AMD",
     "same for it and NVDA",
@@ -1546,6 +1546,13 @@ NOT_LED_BARE_REFERENCES = [
     "but that one",
     "and that one and this one",
 ]
+"""Bursts a lead does not turn into a reference.
+
+"how about it now?" was in this list until 2026-11-27 and is now the opposite: a trailing
+qualifier that names no new subject leaves a reference bare, so it moved to
+`TRAILING_QUALIFIER_BURSTS` below. The case was moved rather than the assertion relaxed, because
+the behaviour genuinely changed and the A2 ruling's own required outcome is what changed it.
+"""
 
 
 @pytest.mark.parametrize("text", NOT_LED_BARE_REFERENCES)
@@ -1579,3 +1586,49 @@ def test_no_form_of_the_reference_pattern_is_also_a_stop_phrase() -> None:
                 overlapping.append(led_text)
 
     assert overlapping == [], f"these texts are both a stop phrase and a reference: {overlapping}"
+
+
+TRAILING_QUALIFIER_BURSTS = [
+    "how about it now?",
+    "how about it now",
+    "and that one too",
+    "what about this then",
+    "that one as well",
+    "it now",
+]
+
+
+@pytest.mark.parametrize("burst_text", TRAILING_QUALIFIER_BURSTS)
+def test_a_trailing_qualifier_leaves_a_reference_bare(burst_text: str) -> None:
+    """A word qualifying *when* names no new subject, so the reference is still bare.
+
+    The A2 ruling fixed the grammar as an optional lead plus a reference, and separately required
+    the `pronoun-only-ambiguous` eval case to become stable. That case is "how about it now?", so
+    the two could not both hold: the trailing "now" put it outside the grammar, which left it on
+    the model's confidence, and it scored `chatter` against a `clarify` label live.
+    """
+    assert text_is_a_bare_reference(burst_text)
+
+
+NOT_BARE_DESPITE_A_TAIL = [
+    "that one but for AMD",
+    "how about AMD now",
+    "what is the price of it and NVDA?",
+    "and that one now please tell me about margins",
+]
+
+
+@pytest.mark.parametrize("burst_text", NOT_BARE_DESPITE_A_TAIL)
+def test_a_tail_does_not_widen_the_pattern_to_real_questions(burst_text: str) -> None:
+    """The whole normalised text must still equal one accepted form, tail included."""
+    assert not text_is_a_bare_reference(burst_text)
+
+
+def test_every_accepted_form_is_itself_a_bare_reference() -> None:
+    """The form list and the matcher cannot disagree, since one is built from the other."""
+    accepted_forms = bare_reference_forms()
+
+    assert len(accepted_forms) > len(BARE_REFERENCE_PHRASES)
+
+    for one_form in accepted_forms:
+        assert text_is_a_bare_reference(one_form), one_form
