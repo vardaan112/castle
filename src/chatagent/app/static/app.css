@@ -1,7 +1,7 @@
 :root {
   --ink: #1b1d21;
   --inkSoft: #5c6370;
-  --inkFaint: #8b919c;
+  --inkFaint: #6f7682;
   --page: #f6f7f9;
   --card: #ffffff;
   --line: #e3e6ea;
@@ -108,6 +108,9 @@ body {
   gap: 8px;
   padding: 12px 16px;
   border-bottom: 1px solid var(--line);
+  max-width: 852px;
+  margin: 0 auto;
+  width: 100%;
 }
 
 .whoLabel {
@@ -147,7 +150,7 @@ textarea {
 }
 
 textarea {
-  resize: vertical;
+  resize: none;
   width: 100%;
 }
 
@@ -197,11 +200,22 @@ button:hover {
   margin: 0;
   padding: 16px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-top: 16px;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
   gap: 12px;
   min-height: 0;
+}
+
+.transcriptInner {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  max-width: 820px;
+  margin: 0 auto;
 }
 
 .empty {
@@ -273,11 +287,25 @@ button:hover {
 }
 
 .status .bubble {
-  background: transparent;
-  border: 1px dashed var(--line);
-  color: var(--inkSoft);
+  background: #fdf8ec;
+  border: 1px solid #efe0bd;
+  color: #6b5726;
   font-size: 13px;
-  font-style: italic;
+}
+
+.status .bubble .quote {
+  border-left-color: #e0cb9a;
+  color: #8a7440;
+}
+
+.footRow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.fromMember .footRow {
+  flex-direction: row-reverse;
 }
 
 .reactions {
@@ -294,12 +322,13 @@ button:hover {
 }
 
 .replyButton {
-  align-self: flex-start;
   border: 0;
   background: none;
   padding: 0;
   color: var(--inkFaint);
   font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .replyButton:hover {
@@ -311,6 +340,9 @@ button:hover {
 .composer {
   border-top: 1px solid var(--line);
   padding: 12px 16px;
+  max-width: 852px;
+  margin: 0 auto;
+  width: 100%;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   grid-template-areas:
@@ -378,6 +410,12 @@ button:hover {
   white-space: nowrap;
 }
 
+.requests th:nth-child(n + 4),
+.requests td:nth-child(n + 4) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 .requests th {
   color: var(--inkFaint);
   font-weight: 560;
@@ -414,6 +452,7 @@ button:hover {
 .events {
   list-style: none;
   margin: 0;
+  padding-top: 10px;
   padding: 0;
   display: flex;
   flex-direction: column;

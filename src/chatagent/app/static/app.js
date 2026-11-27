@@ -55,7 +55,7 @@ function timeOf(stamp) {
   if (Number.isNaN(when.getTime())) {
     return "";
   }
-  return when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
 function looksLikeAStatus(text) {
@@ -152,21 +152,25 @@ function buildTurn(entry) {
     el("message").focus();
   });
 
-  item.append(meta, bubble, reply);
+  const foot = document.createElement("div");
+  foot.className = "footRow";
+  foot.append(reply);
 
   const emojis = state.reactionsFor.get(entry.message_id);
   if (emojis && emojis.size > 0) {
-    const row = document.createElement("div");
-    row.className = "reactions";
+    const reactions = document.createElement("div");
+    reactions.className = "reactions";
     for (const one of emojis) {
       const chip = document.createElement("span");
       chip.className = "reaction";
       chip.textContent = one;
       chip.title = one === ACK_EMOJI ? "seen" : one === CANCEL_EMOJI ? "cancelled" : one;
-      row.append(chip);
+      reactions.append(chip);
     }
-    item.append(row);
+    foot.append(reactions);
   }
+
+  item.append(meta, bubble, foot);
   return item;
 }
 
@@ -182,10 +186,12 @@ function renderTranscript() {
     return;
   }
   const atBottom = holder.scrollHeight - holder.scrollTop - holder.clientHeight < 80;
-  holder.replaceChildren();
+  const inner = document.createElement("div");
+  inner.className = "transcriptInner";
   for (const entry of shown) {
-    holder.append(buildTurn(entry));
+    inner.append(buildTurn(entry));
   }
+  holder.replaceChildren(inner);
   if (atBottom) {
     holder.scrollTop = holder.scrollHeight;
   }

@@ -30,7 +30,7 @@ KEPT_VIDEO = pathlib.Path("docs/demo.webm")
 
 VIEWPORT_WIDTH = 1360
 
-VIEWPORT_HEIGHT = 820
+VIEWPORT_HEIGHT = 940
 
 DEMO_CHAT = "demo"
 
@@ -43,6 +43,8 @@ DEMO_SPEED = 0.25
 SETTLE_SECONDS = 2.5
 
 BEAT_SECONDS = 1.2
+
+SETTLE_FRAME_MS = 250
 
 ANSWER_TIMEOUT_MS = 25_000
 
@@ -215,12 +217,26 @@ def capture(page: Page, number: int, name: str) -> None:
     Taken by Playwright inside this script rather than by hand, so the pictures in `docs/` can be
     remade by running one command and cannot drift from what the demo actually does.
 
+    The transcript is scrolled fully down and the pointer moved off the page first. A review of
+    the first set found a message sliced in half by the top of the scroll area in two of three
+    pictures, an orphaned reaction whose message had scrolled away, and a button captured in its
+    hover state because the cursor had been left on it.
+
     Args:
         page: The browser page.
         number: Which screenshot this is, so the files sort in the order they were taken.
         name: What it shows.
     """
     SCREENSHOT_DIRECTORY.mkdir(parents=True, exist_ok=True)
+
+    page.mouse.move(0, 0)
+
+    page.evaluate(
+        "() => { const t = document.getElementById('transcript');"
+        " if (t) { t.scrollTop = t.scrollHeight; } }"
+    )
+
+    page.wait_for_timeout(SETTLE_FRAME_MS)
 
     where = SCREENSHOT_DIRECTORY / f"{number}-{name}.png"
 
