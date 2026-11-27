@@ -4,12 +4,11 @@ The table it prints is the only place the figures live. `docs/benchmark.md` expl
 and names this command; it does not copy the numbers, because a figure pasted into prose goes
 stale silently and nothing re-runs it.
 
-It lives under `sim/` rather than `cli/`, and not as a matter of taste. The "only the actor
-appends events" contract forbids `chatagent.cli` from reaching `ports.event_store` by any path,
-and counting the peak means reading a chat's log, so any store a command line touches breaks it --
-through the adapter, even with no mention of the port. `simulate.py` and `replay.py` are both
-one-line stubs for the same reason. `DECISIONS.md` carries that as a `NEEDS-REVIEW` row, since the
-spec has the CLI wiring a store; this module stays here until it is settled.
+It lived under `sim/` until 2026-11-27, because the "only the actor appends events" contract
+forbade `chatagent.cli` from reaching `ports.event_store` by **any** path, and counting the peak
+means reading a chat's log, so a command line touching a store broke the contract through the
+adapter even with no mention of the port. The A1 ruling set `allow_indirect_imports` on that
+contract alone, which is what lets this module sit where the spec puts it.
 """
 
 from __future__ import annotations

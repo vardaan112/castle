@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   check:
-    name: make ci (ruff, pyright, import-linter, pytest, coverage)
+    name: make ci (ruff, pyright, import-linter, pytest, coverage, 1,000 sim seeds)
     runs-on: ubuntu-latest
     timeout-minutes: 20
 

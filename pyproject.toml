@@ -39,6 +39,7 @@ packages = ["src/chatagent"]
 
 [project.scripts]
 eval-intake = "chatagent.cli.eval_intake:main"
+benchmark = "chatagent.cli.benchmark:main"
 
 [tool.ruff]
 line-length = 100

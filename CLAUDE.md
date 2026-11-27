@@ -1,16 +1,13 @@
 # CLAUDE.md — conventions for Claude Code
 
 Castle is a Python 3.12 asyncio group-chat agent: a bot answers many overlapping questions at once,
-keeps them ordered, and handles edits and cancels mid-run. Models judge; code decides whatever must be
-right. One `ChatActor` per chat is the only writer, every change is an appended event, state is a fold
-over events, and everything nondeterministic is an injected port with a fake.
+keeps them ordered, and handles edits and cancels mid-run. Models judge; code decides whatever must
+be right. One `ChatActor` per chat is the only writer, every change is an appended event, state is a
+fold over events, and everything nondeterministic is an injected port with a fake.
 
 **`SPEC.md` is the source of truth.** Read it before any part. Never edit it unless told to; if it
-and this file disagree, the spec wins.
-
-**One session per checkout.** A second session copies the tree.
-
-**This file's own cap is 200 lines.** Shorten prose to stay under it, never a rule.
+and this file disagree, the spec wins. **One session per checkout** — a second copies the tree.
+**This file's cap is 200 lines**: shorten prose to stay under it, never a rule.
 
 ## Commands
 
@@ -23,15 +20,22 @@ and this file disagree, the spec wins.
 | `make imports` | `lint-imports`, the eight import contracts |
 | `make test` | `pytest` with branch coverage |
 | `make coverage` | the five coverage gates, over the data `make test` left behind |
-| **`make check`** | lint + type + imports + test + coverage: the gate for every part |
-| `make deep` | the whole suite under the deep Hypothesis profile |
+| **`make check`** | lint + type + imports + test + coverage: the gate for every part, under 150 s |
+| `make ci` | `check` plus `sim-ci`: what CI runs, inside a 20-minute job timeout |
+| `make sim-ci` | 1,000 seeds and 250 crash seeds, `-o timeout=900`. Measured at 109 s |
+| `make sim` | 2,000 seeds and 500 crash seeds |
+| `make sim-big` | 10,000 seeds, `-o timeout=1800`, which it needs: the per-test default is 120 s |
+| `make deep` | the whole suite under the deep Hypothesis profile. Manual only, about 80 minutes |
+| `make bench` | the backlog benchmark, written to `.reports/benchmark.md` |
 
-Hypothesis profiles, chosen by `HYPOTHESIS_PROFILE`: `default` (derandomized, 200) keeps `make
-check` reproducible; `deep` (randomized, 2000) is `make deep`, and an unregistered name fails at
-conftest import. Neither sets a `deadline` and `too_slow` is suppressed: both judge one example in
-wall-clock time, so both fail on a loaded machine. A hang is caught by `pytest-timeout`, 120 s at
-the gate and 900 s for `deep`. A whole-chat-history property takes `@slow_property`: 40 under
-`default`, 2000 under `deep`. Never `@settings(max_examples=N)` — it **overrides** the profile.
+Hypothesis profiles, by `HYPOTHESIS_PROFILE`: `default` (derandomized, 200) keeps `make check`
+reproducible; `deep` (randomized, 2000) is `make deep`; an unregistered name fails at conftest
+import. Neither sets a `deadline` and `too_slow` is suppressed, so both judge an example in
+wall-clock time and both fail on a loaded machine. `pytest-timeout` catches a hang: 120 s per test,
+900 s for `deep` and `sim-ci`, 1800 s for `sim-big`. A whole-chat-history property takes
+`@slow_property`: 40 under `default`, 2000 under `deep`. Never `@settings(max_examples=N)` — it
+**overrides** the profile. **The gate's budget is 150 s of wall time on a quiet machine**, raised
+from 120 s on 2026-11-27 after one tree measured 103 s and 132 s minutes apart at load 18.
 
 ## The loop for every part
 
@@ -39,21 +43,21 @@ the gate and 900 s for `deep`. A whole-chat-history property takes `@slow_proper
 2. **Plan.** State which files will be touched and which tests will be written, before writing code.
 3. **Build + test.** Tests alongside the code. Pure code gets table-driven tests; anything with
    time gets a `FakeClock` test.
-4. **Sweep.** Three review subagents in parallel, each with fresh context and only the diff, the
-   named spec sections and this file: **spec checker** (every requirement met / missing / deviated,
+4. **Sweep.** Four review subagents in parallel, each with fresh context and only the diff, the
+   named spec sections and this file: **spec checker** (each requirement met / missing / deviated,
    with file:line), **test adversary** (behaviour no test would catch if it broke; adds a
-   failing-then-passing test), **conventions auditor** (the rules below, with file:line). From part
-   4.3 on add a fourth, **concurrency reviewer** (races, missing cancellation, unawaited tasks,
-   anything that could post twice). Every finding is fixed or explicitly declined with a reason.
+   failing-then-passing test), **conventions auditor** (the rules below, with file:line), and from
+   part 4.3 on a **concurrency reviewer** (races, missing cancellation, unawaited tasks, anything
+   that could post twice). Every finding is fixed or declined with a reason.
 5. **Gate.** `make check` must pass.
-6. **Decisions.** Append this part's rows **before** the report, and restatus any row it
-   supersedes. Which file is not a style choice: `DECISIONS.md` (`date | part | decision | reason |
-   status`) takes **spec deviations and design rulings**, plus a question nobody can answer yet,
-   marked `NEEDS-REVIEW`; `KNOWN_LIMITS.md` (`area | limit | why accepted | what would fix it`)
-   takes **declined sweep findings and known limits**.
-7. **Report.** Print the report in the exact format below, and write it to `.reports/part-X.Y.md`.
-   **`.reports/` is gitignored and never committed**: working notes, not a repo artifact; an
-   explicit `sl add` beats the ignore.
+6. **Decisions.** Append this part's rows **before** the report, restatusing any row it supersedes.
+   Which file is not a style choice: `DECISIONS.md` (`date | part | decision | reason | status`)
+   takes **spec deviations and design rulings**, plus a question nobody can answer yet, marked
+   `NEEDS-REVIEW`; `KNOWN_LIMITS.md` (`area | limit | why accepted | what would fix it`) takes
+   **declined sweep findings and known limits**, one row per mechanism per module.
+7. **Report.** Print it in the format below and write it to `.reports/part-X.Y.md`. **`.reports/`
+   is gitignored and never committed**: working notes, not a repo artifact, though an explicit
+   `sl add` beats the ignore.
 8. **Verify.** The report is checked, then the part is committed.
 
 ## Report format
@@ -70,15 +74,14 @@ the gate and 900 s for `deep`. A whole-chat-history property takes `@slow_proper
 - Open questions for Krish:
 ```
 
-Coverage bar, enforced by `make coverage` rather than by reading the report: **100% line and
-branch on `domain/`** and on **`ports/`**, **100% on the adapters a part names** (each part adds its
-own files to that run's `--include`), **90% overall**. A `--fail-under=100` must really be 100, so a
-single partial branch fails the gate. A part that promises 100% on a file puts that file in the gate. `outbox` has its own gate line. Adapters that hit the
-network are excluded and tested by contract tests with fakes.
+Coverage bar, enforced by `make coverage` rather than by reading the report: **100% line and branch
+on `domain/` and `ports/`**, **100% on the adapters a part names** (each part adds its own files to
+that run's `--include`), **90% overall**. A `--fail-under=100` must really be 100, so one partial
+branch fails the gate. A part promising 100% on a file puts that file in the gate; `outbox` has its
+own line; adapters that hit the network are excluded and covered by contract tests with fakes.
 
-This repo is **Sapling**, not git: there is no `.git`. The report format above is reproduced from
-the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; likewise `sl status` for
-`git status`.
+This repo is **Sapling**, not git: there is no `.git`. The report format above is the spec's
+verbatim, so read `git diff --stat` as `sl diff --stat` and `git status` as `sl status`.
 
 ## Design conventions
 
@@ -90,24 +93,22 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
   package by `test_conventions.py`. No dicts crossing module boundaries.
 - `model_construct()` runs no validation: build models through their constructors. A test may use
   it only for a deliberately invalid input, and says which rule it evades.
-- Tests build every domain value and event through `tests/builders.py`, the one place that names
-  a model's fields for a test of anything other than that model: a model's own unit test builds
-  its own subject, because the validation a builder routes around is what that test is about.
-  No builder has a default or a positional parameter: each caller passes every field, so the
-  choosing stays in the caller's own file, and `tests/unit/test_builders.py` holds the builders to
-  the models in both directions.
-- `model_copy(update=...)` does not re-validate the fields it replaces, so it is banned everywhere
-  under `src/chatagent/` by `test_conventions.py`, adapters included. Change a model with
-  `chatagent.domain.fields.evolve(model, **changes)`, which dumps it, overlays the changes and
-  re-validates, so every field alias and model validator runs again. A bare `model_copy()` replaces
-  nothing and stays allowed. It is an `ast` rule, so `model_copy(**changes)` with the update hidden
-  in a dict is evasion: a known limit rather than a defence.
+- Tests build every domain value and event through `tests/builders.py`, the one place naming a
+  model's fields for a test of anything but that model; a model's own unit test builds its subject,
+  since the validation a builder routes around is that test's subject. No builder has a default or
+  a positional parameter, and `tests/unit/test_builders.py` holds builders to models both ways.
+- `model_copy(update=...)` does not re-validate what it replaces, so `test_conventions.py` bans it
+  everywhere under `src/chatagent/`, adapters included. Change a model with
+  `chatagent.domain.fields.evolve(model, **changes)`, which dumps, overlays and re-validates, so
+  every alias and validator runs again. A bare `model_copy()` replaces nothing and stays allowed.
+  Being an `ast` rule, `model_copy(**changes)` with the update hidden in a dict is evasion: a
+  known limit, not a defence.
 - A new tool: a Pydantic input model, registration in `tools.py`, a `market_fake.py` fixture, a TTL.
 - New platform: implement `ChatGateway` and pass `tests/contracts/gateway_contract.py`. **Every
-  multi-adapter contract suite lives in `tests/contracts/`**, overriding `SPEC.md`'s path for that
-  one. Copy `event_store_contract.py`: module-level tests behind a factory fixture. Use the clock
-  suite's class-per-adapter shape only when adapters differ by a *method* the suite calls, and a
-  harness only when the port lacks an operation the suite needs.
+  multi-adapter contract suite lives in `tests/contracts/`**, overriding `SPEC.md`'s path. Copy
+  `event_store_contract.py`: module-level tests behind a factory fixture. The clock suite's
+  class-per-adapter shape is for adapters differing by a *method* the suite calls; a harness is
+  for a port lacking an operation the suite needs.
 
 ## Prose discipline
 
@@ -123,19 +124,20 @@ the spec verbatim, so where it says `git diff --stat`, run `sl diff --stat`; lik
 
 This repo follows **PEP 8 naming**, enforced by ruff's `N` rules, with one per-file ignore under
 `src/`: N818 on `domain/errors.py`, because the spec fixes the name `IllegalTransition` and a
-`# noqa` would be a comment. PEP 8 overrides any personal or global style rule: `snake_case` for
-functions, locals and parameters, `UPPER_SNAKE` for module constants, `CapWords` for classes.
+`# noqa` would be a comment. PEP 8 overrides any personal or global style rule, including a global
+`CLAUDE.md` that claims to override language style guides: `snake_case` for functions, locals and
+parameters, `UPPER_SNAKE` for module constants, `CapWords` for classes.
 
-Everything else about style still holds: no comments (docstrings are not comments), one operation
-per line with every intermediate value named, a named result returned rather than an expression,
+Every other style rule still holds: no comments (docstrings are not comments), one operation per
+line with every intermediate value named, a named result returned rather than an expression,
 beginner-level constructs only (no comprehensions, generator expressions, ternaries, lambdas, or
 chained builtins such as `any`/`all`/`zip`), and blank lines between logical blocks.
 
 ## Banned calls outside `src/chatagent/adapters/`
 
-Enforced by `tests/unit/test_conventions.py`, which parses every file under `src/`, `tests/sim/`,
-`tests/scenarios/` and `tests/golden/`, plus `builders.py`, `histories.py`, `strategies.py`,
-`outbox_harness.py` and `conftest.py` directly under `tests/`, with `ast`, resolving aliased,
+Enforced by `tests/unit/test_conventions.py`, which `ast`-parses every file under `src/`,
+`tests/sim/`, `tests/scenarios/` and `tests/golden/`, plus `builders.py`, `histories.py`,
+`strategies.py`, `outbox_harness.py` and `conftest.py` directly under `tests/`, resolving aliased,
 `from`-style, star and rebound imports (`tests/unit/` is deliberately not scanned):
 
 - `datetime.now`, `datetime.utcnow`, `datetime.today`, `date.today`
@@ -153,12 +155,11 @@ generator.
 ## `domain/` is stricter still
 
 `src/chatagent/domain/` additionally has **no `async def`, no `await`**, no `@types.coroutine` and
-no `open`/`print`/`input`. Its imports are an **allow-list**, not a deny-list: only `__future__`,
-`typing`, `enum`, `datetime`, `dataclasses`, `collections.abc`, `functools`, `re`, `pydantic` and
-`chatagent.domain.*` (a relative import may not leave the package). Anything else fails the
-conventions test, `math` and `json` included. Indirection (`getattr` with a computed attribute,
-`eval`, `exec`, `sys.modules`, `attrgetter`) defeats any `ast` scanner: a known limit, not a
-defended one.
+no `open`/`print`/`input`. Its imports are an **allow-list**: only `__future__`, `typing`, `enum`,
+`datetime`, `dataclasses`, `collections.abc`, `functools`, `re`, `pydantic` and `chatagent.domain.*`
+(a relative import may not leave the package). Anything else fails the conventions test, `math` and
+`json` included. Indirection (`getattr` with a computed attribute, `eval`, `exec`, `sys.modules`,
+`attrgetter`) defeats any `ast` scanner: a known limit, not a defended one.
 
 ## Import layering
 
@@ -176,25 +177,24 @@ inward. Only `app` and `cli` wire adapters. Eight `lint-imports` contracts in `p
 | only the outbox posts | `intake`, `workers` import no `ports.gateway` |
 | everything else depends inward | layers `app \| cli` > `actor` > `intake \| workers \| outbox` > `ports` > `domain`; no outward or sibling imports |
 
-Every subpackage must be named by at least one contract, and "domain is pure (project)" must
-forbid `domain` importing every other; `test_conventions.py` reads `pyproject.toml` and fails when
-one escapes. A directory with no `__init__.py` is invisible to it and `test_smoke_imports.py`
-catches that, so neither guard is redundant. `tests/conftest.py` fails any run in which `test_smoke_imports.py` or
-`test_conventions.py` is renamed, ignored, skipped or fully deselected, unless the run is `-m live`
-or names its own paths.
+Every subpackage must be named by a contract, and "domain is pure (project)" must forbid `domain`
+importing every other; `test_conventions.py` reads `pyproject.toml` and fails when one escapes. A
+directory with no `__init__.py` is invisible to it, which `test_smoke_imports.py` catches, so
+neither guard is redundant. `tests/conftest.py` fails any run where either is renamed, ignored,
+skipped or fully deselected, unless the run is `-m live` or names its own paths.
 
 ## Sweep scope
 
-- **Fix what an honest mistake would cause.** Deliberate evasion is a known limit, not a defence:
-  write the limit down rather than chase it.
+- **Fix what an honest mistake would cause.** Deliberate evasion is a known limit, not a defence.
 - **Keep tests proportional:** ~3 cases per rule, unless it has real branches.
+- **A plant that passes proves nothing.** Assert the anchor is unique and the file changed before
+  trusting a plant; an inert one reads exactly like a caught bug.
 
 ## Commits
 
-One conventional commit per spec part, shipped as granular stacked PRs with `sl pr submit`, written
-after the report is checked. Title
-`type(area): short description` — `type` is one of `feat`, `fix`, `migration`, `refactor`, `test`,
-`docs`, `chore`; `area` is short and lowercase; the description is a short lowercase phrase. Body is
-short bullets under exactly three headings: **Summary** (what changed), **Motivation** (why),
-**Tested** (how it was verified, said plainly if it could not be run). No trailers — never append
-`Co-Authored-By:` or `Claude-Session:` lines.
+One conventional commit per spec part, written after the report is checked, and **`make check` must
+pass at every commit, not only at a part boundary**. Landed by fast-forward push to main, never a
+force and no PRs. Title `type(area): short description` — `type` is one of `feat`, `fix`,
+`migration`, `refactor`, `test`, `docs`, `chore`; `area` is short and lowercase. Body is short
+bullets under exactly three headings: **Summary**, **Motivation**, **Tested** (said plainly if it
+could not be run). No trailers — never `Co-Authored-By:` or `Claude-Session:`.

@@ -3061,3 +3061,27 @@ def test_nothing_under_src_imports_the_test_tree() -> None:
                         offenders.append(f"{relative}:{one_node.lineno} imports {one_alias.name}")
 
     assert offenders == [], "src must not import tests: " + "; ".join(offenders)
+
+
+CLAUDE_MD_LINE_CAP = 200
+
+
+def test_claude_md_stays_under_its_own_line_cap() -> None:
+    """``CLAUDE.md`` sets itself a 200-line cap, and until now nothing held it to it.
+
+    The file's own words are "shorten prose to stay under it, never a rule", which only means
+    something if crossing the cap fails. It was 211 lines when this test was written, having drifted
+    over while nobody was counting, which is the same silent-slip failure the file warns about.
+    """
+    claude_md = pathlib.Path("CLAUDE.md")
+
+    assert claude_md.exists(), "CLAUDE.md is missing"
+
+    text = claude_md.read_text(encoding="utf-8")
+
+    line_count = len(text.splitlines())
+
+    assert line_count <= CLAUDE_MD_LINE_CAP, (
+        f"CLAUDE.md is {line_count} lines, over its own {CLAUDE_MD_LINE_CAP}-line cap by "
+        f"{line_count - CLAUDE_MD_LINE_CAP}; shorten prose to get under it, never a rule"
+    )

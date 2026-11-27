@@ -9,6 +9,14 @@ import sys
 
 import pytest
 
+from chatagent.cli.benchmark import (
+    EXIT_OK,
+    main,
+    parse_arguments,
+    render_chart,
+    render_report,
+    render_table,
+)
 from chatagent.sim.bench import (
     BACKLOG_SIZES,
     MIXED_SHAPE_NAME,
@@ -25,14 +33,6 @@ from chatagent.sim.bench import (
     quick_backlog,
     run_backlog,
     run_every_backlog,
-)
-from chatagent.sim.bench_report import (
-    EXIT_OK,
-    main,
-    parse_arguments,
-    render_chart,
-    render_report,
-    render_table,
 )
 from tests.unit.domain.test_events import union_member_names_of_event
 
