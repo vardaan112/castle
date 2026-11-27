@@ -2437,3 +2437,21 @@ async def test_a_loop_that_dies_of_a_base_exception_is_still_given_up_on() -> No
 
     with contextlib.suppress(ProcessLevelFailure):
         await harness.aclose()
+
+
+@pytest.mark.asyncio
+async def test_the_registry_hands_back_the_collaborators_it_was_built_with() -> None:
+    """The demo's control panel reaches the fake worker through here to change its speed.
+
+    Named for what wants it so nobody mistakes it for part of the decision path, and tested
+    because an accessor nothing covers is an accessor nobody knows still works.
+    """
+    harness = Harness()
+
+    harness.registry = harness.build_registry()
+
+    held = harness.registry.collaborators_for_demo()
+
+    await harness.aclose()
+
+    assert held is harness.collaborators

@@ -3,12 +3,105 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Castle Chat Agent</title>
+    <title>Castle</title>
+    <link rel="stylesheet" href="/static/app.css" />
   </head>
   <body>
-    <!-- TODO: part 10.2 builds the chat pane, part 10.3 the event panel and controls. -->
-    <main>
-      <h1>Castle Chat Agent</h1>
+    <header class="topbar">
+      <h1 class="brand">Castle</h1>
+      <p class="tagline">One bot, many questions at once.</p>
+      <button
+        id="panelToggle"
+        class="ghost"
+        type="button"
+        aria-expanded="true"
+        aria-controls="eventPanel"
+      >
+        Hide events
+      </button>
+    </header>
+
+    <main class="shell">
+      <section class="chat" aria-label="Group chat">
+        <div class="who">
+          <span class="whoLabel" id="senderLabel">Speaking as</span>
+          <div class="whoButtons" role="group" aria-labelledby="senderLabel" id="userSwitcher"></div>
+          <form class="addUser" id="addUserForm">
+            <label class="srOnly" for="newUser">New member's name</label>
+            <input id="newUser" name="newUser" type="text" placeholder="add user" maxlength="24" />
+            <button type="submit" class="ghost">Add</button>
+          </form>
+        </div>
+
+        <ol class="transcript" id="transcript" aria-live="polite" aria-label="Messages">
+          <li class="empty" id="emptyState">
+            No messages yet. Ask something, then ask something else before the first answer lands.
+          </li>
+        </ol>
+
+        <form class="composer" id="composer">
+          <div class="replyingTo hidden" id="replyingTo">
+            <span id="replyingText"></span>
+            <button type="button" class="ghost" id="cancelReply">Clear</button>
+          </div>
+          <label class="srOnly" for="message">Message</label>
+          <textarea
+            id="message"
+            name="message"
+            rows="2"
+            placeholder="Ask about a price, a return, a drawdown…"
+            required
+          ></textarea>
+          <button type="submit" class="primary" id="send">Send</button>
+        </form>
+      </section>
+
+      <aside class="panel" id="eventPanel" aria-label="Event panel">
+        <section class="panelBlock">
+          <h2>Live requests</h2>
+          <table class="requests" id="requests">
+            <caption class="srOnly">One row per request this chat is working on</caption>
+            <thead>
+              <tr>
+                <th scope="col">Request</th>
+                <th scope="col">Who</th>
+                <th scope="col">State</th>
+                <th scope="col">Rev</th>
+                <th scope="col">Cost</th>
+                <th scope="col">Tries</th>
+              </tr>
+            </thead>
+            <tbody id="requestRows">
+              <tr class="empty">
+                <td colspan="6">Nothing running.</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
+
+        <section class="panelBlock">
+          <h2>Event log</h2>
+          <ol class="events" id="events">
+            <li class="empty">No events yet.</li>
+          </ol>
+        </section>
+
+        <section class="panelBlock">
+          <h2>Controls</h2>
+          <div class="control">
+            <label for="speed">Fake worker speed</label>
+            <input id="speed" type="range" min="0.05" max="3" step="0.05" value="1" />
+            <output id="speedOut">1.00&times;</output>
+          </div>
+          <dl class="readOnly" id="readOnlyControls"></dl>
+          <p class="note">
+            Only the speed is settable. The rest were fixed when the process started, so changing
+            one would mean rebuilding the chat.
+          </p>
+        </section>
+      </aside>
     </main>
+
+    <script src="/static/app.js"></script>
   </body>
 </html>

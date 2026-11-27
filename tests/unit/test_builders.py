@@ -136,6 +136,13 @@ VALUE_BUILDER_EXEMPTIONS: dict[str, str] = {
     "SaidSomething": "a request body the server parses from JSON; its route's own tests post JSON",
     "FeedItem": "a response body the server renders; a test reads it back off the response",
     "FeedPage": "same, the page of items a poll returns",
+    "RequestRow": "a row the event panel draws; the route's own test reads it off the response",
+    "EventRow": "same, one line of the event log",
+    "ChatStatePage": "same, the panel's table in one response",
+    "EventPage": "same, the events a panel does not have yet",
+    "KnownUsers": "same, the members a switcher offers",
+    "Controls": "same, what a viewer may change and what they may only see",
+    "SpeedChange": "a request body the server parses from JSON",
 }
 """Models with no value builder, each with the reason there is none.
 

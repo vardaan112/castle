@@ -43,6 +43,8 @@ benchmark = "chatagent.cli.benchmark:main"
 castle-chat = "chatagent.cli.chat:main"
 simulate = "chatagent.cli.simulate:main"
 replay = "chatagent.cli.replay:main"
+castle-web = "chatagent.cli.web:main"
+calibrate = "chatagent.cli.calibrate:main"
 
 [tool.ruff]
 line-length = 100

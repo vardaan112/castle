@@ -420,6 +420,17 @@ class ActorRegistry:
 
         return failure
 
+    def collaborators_for_demo(self) -> ChatCollaborators:
+        """Return the collaborators this registry hands every actor.
+
+        Named for what wants it: the demo's control panel, which has to reach the fake worker to
+        change its speed while a chat is running. Nothing in the decision path uses this.
+
+        Returns:
+            The collaborators.
+        """
+        return self._collaborators
+
     def _give_up_on(self, chat_id: ChatId, failure: BaseException) -> None:
         """Let go of one chat, once, so what it was holding comes back to the other chats.
 

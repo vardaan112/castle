@@ -20,18 +20,35 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from chatagent.adapters.gateway_web import WebGateway
+from chatagent.adapters.market_fake import FAKE_PORTFOLIO_USER_IDS
 from chatagent.app.config import Settings
 from chatagent.app.wiring import Runtime, build_runtime
-from chatagent.domain.ids import make_chat_id, make_user_id
+from chatagent.domain.ids import make_chat_id, make_message_id, make_user_id
 from chatagent.domain.messages import MAX_TEXT_LENGTH, MIN_TEXT_LENGTH
+from chatagent.ports.gateway import RejectedSendError
+from chatagent.sim.worker_fake import FakeWorkerRunner
 
-__all__ = ["FeedPage", "RuntimeLifespan", "SaidSomething", "ServerState", "build_app"]
+__all__ = [
+    "ChatStatePage",
+    "Controls",
+    "EventPage",
+    "FeedPage",
+    "KnownUsers",
+    "RuntimeLifespan",
+    "SaidSomething",
+    "ServerState",
+    "SpeedChange",
+    "app_from_environment",
+    "build_app",
+]
 
 STATIC_DIRECTORY = pathlib.Path(__file__).parent / "static"
 
 NOT_FOUND = 404
 
 BAD_REQUEST = 400
+
+MAX_FAKE_SPEED = 10.0
 
 
 class SaidSomething(BaseModel):
@@ -72,6 +89,98 @@ class FeedPage(BaseModel):
     entries: tuple[FeedItem, ...]
 
     next_after: int
+
+
+class Controls(BaseModel):
+    """What a viewer may change, and what they may only see.
+
+    Only `fake_speed` is settable. The rest are read from the configuration the runtime was built
+    with: they live on frozen models the actors were handed at construction, so changing one would
+    mean rebuilding the runtime and losing the chat. Showing them read-only is honest -- a viewer
+    can see whether hedging is on without the page pretending it can switch it off.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    fake_speed: float = Field(gt=0.0)
+
+    mode: str
+
+    store: str
+
+    require_mention: bool
+
+    hedging_on: bool
+
+    fast_take_on: bool
+
+
+class SpeedChange(BaseModel):
+    """A new speed for the fake worker."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    fake_speed: float = Field(gt=0.0, le=MAX_FAKE_SPEED)
+
+
+class RequestRow(BaseModel):
+    """One live request, as the event panel's table shows it."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    request_id: str
+
+    requester: str
+
+    state: str
+
+    revision: int
+
+    cost_class: str
+
+    attempts: int
+
+    question: str
+
+
+class EventRow(BaseModel):
+    """One applied event, as the event log shows it."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    version: int
+
+    kind: str
+
+    request_id: str | None
+
+
+class ChatStatePage(BaseModel):
+    """What the panel needs to draw itself once."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    version: int
+
+    requests: tuple[RequestRow, ...]
+
+
+class EventPage(BaseModel):
+    """The events a panel does not have yet, with the position to ask from next."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    events: tuple[EventRow, ...]
+
+    next_after: int
+
+
+class KnownUsers(BaseModel):
+    """The members a demo can speak as."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    users: tuple[str, ...]
 
 
 class ServerState:
@@ -126,6 +235,23 @@ class ServerState:
             )
 
         return runtime.gateway
+
+
+def _speed_of(runtime: Runtime) -> float:
+    """Return the fake worker's current speed, or the settings' value when there is none.
+
+    Args:
+        runtime: The wired process.
+
+    Returns:
+        The speed.
+    """
+    workers = runtime.registry.collaborators_for_demo().workers
+
+    if isinstance(workers, FakeWorkerRunner):
+        return workers.speed()
+
+    return runtime.settings.fake_speed
 
 
 class RuntimeLifespan:
@@ -222,22 +348,34 @@ def build_app(settings: Settings, state: ServerState | None = None) -> FastAPI:
 
         Returns:
             The message as the platform recorded it.
+
+        Raises:
+            HTTPException: If `reply_to` names a message this platform has not seen, which is a
+                page quoting something that is not there rather than a fault in the server.
         """
         gateway = held.require_web_gateway()
 
-        accepted = gateway.inject(
-            make_chat_id(chat_id),
-            make_user_id(said.sender),
-            said.text,
-            None,
-        )
+        quoted = None
+
+        if said.reply_to is not None:
+            quoted = make_message_id(said.reply_to)
+
+        try:
+            accepted = gateway.inject(
+                make_chat_id(chat_id),
+                make_user_id(said.sender),
+                said.text,
+                quoted,
+            )
+        except RejectedSendError as refused:
+            raise HTTPException(status_code=BAD_REQUEST, detail=str(refused)) from refused
 
         item = FeedItem(
             kind="inbound",
             message_id=str(accepted.message_id),
             sender=str(accepted.sender),
             text=accepted.text,
-            reply_to=None,
+            reply_to=said.reply_to,
             at=accepted.received_at.isoformat(),
         )
 
@@ -279,6 +417,149 @@ def build_app(settings: Settings, state: ServerState | None = None) -> FastAPI:
 
         return page
 
+    @app.get("/users")
+    async def users() -> KnownUsers:
+        """Return the members the demo can speak as.
+
+        Returns:
+            Their names, so the switcher is not hard-coded in the page.
+        """
+        named: list[str] = []
+
+        for one_id in FAKE_PORTFOLIO_USER_IDS:
+            named.append(str(one_id))
+
+        return KnownUsers(users=tuple(named))
+
+    @app.get("/chats/{chat_id}/state")
+    async def chat_state(chat_id: str) -> ChatStatePage:
+        """Return the chat's live requests, which is the panel's table.
+
+        Args:
+            chat_id: The chat to read.
+
+        Returns:
+            The requests and the version they were folded at.
+        """
+        runtime = held.require()
+
+        actor = runtime.registry.actor_for(make_chat_id(chat_id))
+
+        if actor is None:
+            return ChatStatePage(version=0, requests=())
+
+        folded = actor.state
+
+        rows: list[RequestRow] = []
+
+        for one_request in folded.requests.values():
+            attempts = folded.attempts.get(one_request.request_id, 0)
+
+            rows.append(
+                RequestRow(
+                    request_id=str(one_request.request_id),
+                    requester=str(one_request.requester),
+                    state=str(one_request.state.value),
+                    revision=int(one_request.revision),
+                    cost_class=str(one_request.spec.cost_class),
+                    attempts=attempts,
+                    question=one_request.spec.question,
+                )
+            )
+
+        return ChatStatePage(version=folded.version, requests=tuple(rows))
+
+    @app.get("/chats/{chat_id}/events")
+    async def events(chat_id: str, after: int = 0) -> EventPage:
+        """Return the applied events a panel has not seen yet.
+
+        The log is read from the store rather than from the actor, because the store is what
+        actually happened: an actor's folded state is a summary and cannot say in what order.
+
+        Args:
+            chat_id: The chat to read.
+            after: The version the panel already has.
+
+        Returns:
+            The events after that version.
+        """
+        runtime = held.require()
+
+        if after < 0:
+            raise HTTPException(status_code=BAD_REQUEST, detail="after may not be negative")
+
+        stored = await runtime.store.read(make_chat_id(chat_id), after)
+
+        rows: list[EventRow] = []
+
+        highest = after
+
+        for one_stored in stored:
+            named_request = getattr(one_stored.event, "request_id", None)
+
+            request_text = None
+
+            if named_request is not None:
+                request_text = str(named_request)
+
+            rows.append(
+                EventRow(
+                    version=one_stored.version,
+                    kind=type(one_stored.event).__name__,
+                    request_id=request_text,
+                )
+            )
+
+            highest = one_stored.version
+
+        return EventPage(events=tuple(rows), next_after=highest)
+
+    @app.get("/controls")
+    async def controls() -> Controls:
+        """Return what a viewer may change and what they may only see.
+
+        Returns:
+            The controls.
+        """
+        runtime = held.require()
+
+        current = _speed_of(runtime)
+
+        return Controls(
+            fake_speed=current,
+            mode=runtime.settings.mode,
+            store=runtime.settings.store,
+            require_mention=runtime.settings.intake.require_mention,
+            hedging_on=True,
+            fast_take_on=True,
+        )
+
+    @app.post("/controls/speed")
+    async def set_speed(change: SpeedChange) -> Controls:
+        """Change how long the fake worker takes, which is the one control that really works.
+
+        Args:
+            change: The new speed.
+
+        Returns:
+            The controls as they now stand.
+
+        Raises:
+            HTTPException: If this runtime has no fake worker to slow down.
+        """
+        runtime = held.require()
+
+        workers = runtime.registry.collaborators_for_demo().workers
+
+        if not isinstance(workers, FakeWorkerRunner):
+            raise HTTPException(
+                status_code=BAD_REQUEST, detail="this runtime has no fake worker to speed up"
+            )
+
+        workers.set_speed(change.fake_speed)
+
+        return await controls()
+
     if STATIC_DIRECTORY.is_dir():
         app.mount("/static", StaticFiles(directory=STATIC_DIRECTORY), name="static")
 
@@ -292,3 +573,19 @@ def build_app(settings: Settings, state: ServerState | None = None) -> FastAPI:
             return FileResponse(STATIC_DIRECTORY / "index.html")
 
     return app
+
+
+def app_from_environment() -> FastAPI:
+    """Return an app built from the environment, which is what a server runner asks for.
+
+    `uvicorn --factory` wants a callable taking nothing, and `build_app` needs settings, so this
+    is the one line between them. It reads the same `CASTLE_` variables everything else does.
+
+    Returns:
+        The app.
+    """
+    settings = Settings()
+
+    made = build_app(settings)
+
+    return made

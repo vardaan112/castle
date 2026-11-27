@@ -190,6 +190,31 @@ class FakeWorkerRunner:
 
         self.fast_takes_started: list[StartFastTake] = []
 
+    def speed(self) -> float:
+        """Return the multiplier every duration is scaled by.
+
+        Returns:
+            The speed.
+        """
+        return self._speed
+
+    def set_speed(self, speed: float) -> None:
+        """Change the multiplier, so a demo can be sped up or slowed down while it runs.
+
+        Args:
+            speed: The new multiplier.
+
+        Raises:
+            ValueError: If the speed is not positive, which would make a run take no time or
+                run backwards.
+        """
+        if speed <= 0.0:
+            bad = f"a speed must be positive, got {speed}"
+
+            raise ValueError(bad)
+
+        self._speed = speed
+
     async def run(self, start: StartWorker, context: ChatContext) -> WorkerReported | WorkerErrored:
         """Spend this request's time and then answer it, or fail the way the script says.
 

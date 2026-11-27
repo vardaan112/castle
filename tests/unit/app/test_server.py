@@ -311,3 +311,122 @@ async def test_a_restarted_process_answers_a_new_question(tmp_path: pathlib.Path
     await second.aclose()
 
     assert posts_after == 1, f"restart answered nothing: routed={routed} dropped={dropped}"
+
+
+@pytest.mark.asyncio
+async def test_the_panel_can_read_the_requests_and_the_event_log() -> None:
+    """What the event panel draws itself from, in one place.
+
+    The log is read from the store rather than from the actor's folded state, because the store
+    is what actually happened and a fold is a summary that cannot say in what order.
+    """
+    app = build_app(web_settings())
+
+    with TestClient(app) as client:
+        client.post(f"/chats/{CHAT}/messages", json={"sender": "alice", "text": A_QUESTION})
+
+        wait_for_a_post(client, CHAT)
+
+        table = client.get(f"/chats/{CHAT}/state").json()
+
+        log = client.get(f"/chats/{CHAT}/events").json()
+
+    assert len(table["requests"]) == 1
+
+    row = table["requests"][0]
+
+    assert row["requester"] == "alice"
+
+    assert row["state"] == "POSTED"
+
+    assert row["attempts"] >= 1
+
+    assert len(log["events"]) > 0
+
+    assert log["next_after"] == log["events"][-1]["version"]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_chat_has_an_empty_table_rather_than_an_error() -> None:
+    """A panel opened before anybody speaks shows nothing, not a failure."""
+    app = build_app(web_settings())
+
+    with TestClient(app) as client:
+        table = client.get("/chats/nobody-here/state").json()
+
+    assert table["version"] == 0
+
+    assert table["requests"] == []
+
+
+@pytest.mark.asyncio
+async def test_the_switcher_is_offered_the_members_who_have_portfolios() -> None:
+    """The page does not hard-code the names, so a fixture change reaches the demo."""
+    app = build_app(web_settings())
+
+    with TestClient(app) as client:
+        known = client.get("/users").json()
+
+    assert known["users"] == ["alice", "bob", "carol"]
+
+
+@pytest.mark.asyncio
+async def test_the_speed_control_really_changes_the_fake_worker() -> None:
+    """The one control that is settable, held to actually setting something."""
+    app = build_app(web_settings())
+
+    with TestClient(app) as client:
+        before = client.get("/controls").json()
+
+        after = client.post("/controls/speed", json={"fake_speed": 2.5}).json()
+
+        read_back = client.get("/controls").json()
+
+    assert before["fake_speed"] != 2.5
+
+    assert after["fake_speed"] == 2.5
+
+    assert read_back["fake_speed"] == 2.5
+
+
+@pytest.mark.asyncio
+async def test_a_speed_of_zero_is_refused() -> None:
+    """A run that takes no time is not a faster demo, it is a broken one."""
+    app = build_app(web_settings())
+
+    with TestClient(app) as client:
+        refused = client.post("/controls/speed", json={"fake_speed": 0})
+
+    assert refused.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_a_reply_to_a_message_nobody_sent_is_refused() -> None:
+    """A page quoting something that is not there is the page's mistake, said plainly."""
+    app = build_app(web_settings())
+
+    with TestClient(app) as client:
+        refused = client.post(
+            f"/chats/{CHAT}/messages",
+            json={"sender": "alice", "text": A_QUESTION, "reply_to": "web_999999"},
+        )
+
+    assert refused.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_a_reply_carries_its_quote_back_to_the_page() -> None:
+    """The quote is what makes an amend readable, so the id has to survive the round trip."""
+    app = build_app(web_settings())
+
+    with TestClient(app) as client:
+        first = client.post(
+            f"/chats/{CHAT}/messages", json={"sender": "alice", "text": A_QUESTION}
+        ).json()
+
+        second = client.post(
+            f"/chats/{CHAT}/messages",
+            json={"sender": "bob", "text": "and AMD?", "reply_to": first["message_id"]},
+        ).json()
+
+    assert second["reply_to"] == first["message_id"]
