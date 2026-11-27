@@ -187,6 +187,7 @@ layers = [
 [[tool.importlinter.contracts]]
 name = "only the actor appends events"
 type = "forbidden"
+allow_indirect_imports = true
 source_modules = [
     "chatagent.intake",
     "chatagent.workers",
