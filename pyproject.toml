@@ -89,7 +89,6 @@ markers = [
 branch = true
 source = ["chatagent"]
 omit = [
-    "*/chatagent/adapters/market_massive.py",
     "*/chatagent/adapters/store_redpanda.py",
 ]
 

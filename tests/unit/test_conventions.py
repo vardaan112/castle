@@ -2389,10 +2389,6 @@ def test_every_coverage_gate_pattern_matches_a_file_that_exists() -> None:
 ADAPTERS_SOURCE_DIRECTORY = "src/chatagent/adapters"
 
 ADAPTER_COVERAGE_OMIT_REASONS = {
-    "market_massive.py": (
-        "the Massive MarketData adapter calls a paid HTTP API, so its behaviour is pinned by the "
-        "market fake and by live-marked tests rather than by coverage of the real client"
-    ),
     "store_redpanda.py": (
         "the Redpanda EventStore needs a broker, so the SQLite and memory stores carry the 100% "
         "bar and tests/contracts/event_store_contract.py carries the behaviour"

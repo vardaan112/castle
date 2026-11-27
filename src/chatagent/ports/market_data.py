@@ -23,6 +23,7 @@ __all__ = [
     "Bar",
     "Fundamentals",
     "Holding",
+    "MarketAuthError",
     "MarketData",
     "MarketDataError",
     "PortfolioSource",
@@ -31,6 +32,7 @@ __all__ = [
     "TickerField",
     "UnknownTickerError",
     "UnknownUserError",
+    "UnsupportedByPlanError",
     "normalised_ticker",
 ]
 
@@ -51,6 +53,23 @@ class MarketDataError(Exception):
 
 class UnknownTickerError(MarketDataError):
     """The source holds no data under that symbol, which is usually a typo in a question."""
+
+
+class MarketAuthError(MarketDataError):
+    """The source refused the credentials, which no retry and no other ticker will fix.
+
+    Separate from a transient refusal because the two want opposite handling: a worker should give
+    up and say so rather than spend its budget retrying a key the source will keep rejecting.
+    """
+
+
+class UnsupportedByPlanError(MarketDataError):
+    """The source has the data but this subscription may not read it.
+
+    Not an error in the question and not a fault in the key: a reader has to be able to tell "we
+    cannot look that up on this plan" from "that ticker does not exist", because only one of them
+    is worth rephrasing the question over.
+    """
 
 
 class UnknownUserError(MarketDataError):

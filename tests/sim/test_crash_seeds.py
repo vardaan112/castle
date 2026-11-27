@@ -311,12 +311,16 @@ def test_every_boundary_can_kill_a_run(boundary: CrashBoundary, tmp_path: pathli
     Each attempt pins the crash to the first occurrence, since a later post or worker run is
     exactly the part that may never happen.
     """
-    found = asyncio.run(_scan_for_a_death(boundary, tmp_path))
+    found, runs_seen = asyncio.run(_scan_for_a_death(boundary, tmp_path))
 
-    assert found == boundary, f"{boundary} killed nothing that a scan of the seeds could find"
+    detail = f"{boundary} killed nothing in a scan; worker runs started across it: {runs_seen}"
+
+    assert found == boundary, detail
 
 
-async def _scan_for_a_death(boundary: CrashBoundary, directory: pathlib.Path) -> str | None:
+async def _scan_for_a_death(
+    boundary: CrashBoundary, directory: pathlib.Path
+) -> tuple[str | None, int]:
     """Return the boundary once a seed dies at it, or None when the whole scan survived.
 
     The scan runs under one event loop for the same reason the sweep's fixture does: a crash
@@ -329,8 +333,12 @@ async def _scan_for_a_death(boundary: CrashBoundary, directory: pathlib.Path) ->
         directory: Where each attempt's store goes.
 
     Returns:
-        The boundary when one attempt died, otherwise None.
+        The boundary when one attempt died, otherwise None, and how many worker runs the whole
+        scan began. The count is what tells "started workers and did not crash" apart from
+        "never ran a worker at all", which is the shape CI kept failing in.
     """
+    runs_seen = 0
+
     for one_seed in BOUNDARY_SCAN_SEEDS:
         for one_profile in EVERY_PROFILE:
             attempt_directory = directory / f"{boundary}-{one_seed}-{one_profile}"
@@ -339,7 +347,9 @@ async def _scan_for_a_death(boundary: CrashBoundary, directory: pathlib.Path) ->
 
             outcome = await run_crash_seed(one_seed, one_profile, boundary, attempt_directory, True)
 
-            if outcome.crashed:
-                return outcome.boundary
+            runs_seen = runs_seen + outcome.worker_runs_started
 
-    return None
+            if outcome.crashed:
+                return (outcome.boundary, runs_seen)
+
+    return (None, runs_seen)

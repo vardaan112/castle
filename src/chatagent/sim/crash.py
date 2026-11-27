@@ -509,6 +509,15 @@ class CrashOutcome:
 
     distinct_post_keys: int
 
+    worker_runs_started: int = 0
+    """How many worker runs the first half actually began.
+
+    Reported because "this boundary killed nothing" has two very different causes: a run that
+    started workers and happened not to crash, or a run where **no worker ran at all**. CI showed
+    `mid_worker` killing nothing across 36 attempts while the same scan kills locally, and only
+    this number tells those two apart.
+    """
+
     failure: str | None = None
 
     ack_order_broken_by_the_crash: bool = False
@@ -813,6 +822,7 @@ async def run_crash_seed(
         profile=profile,
         boundary=boundary,
         crashed=died,
+        worker_runs_started=crashing_workers.runs_started,
         version_before=version_before,
         version_after=version_after,
         states_match=version_after >= version_before,
