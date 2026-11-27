@@ -27,6 +27,7 @@ from chatagent.actor.decide import ActorConfig
 from chatagent.actor.registry import ActorRegistry, ChatCollaborators, WindowedDebouncer
 from chatagent.actor.slots import SimpleSlotManager
 from chatagent.adapters.clock_fake import FakeClock
+from chatagent.adapters.clock_real import RealClock
 from chatagent.adapters.gateway_memory import MemoryGateway, TranscriptEntry
 from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.adapters.store_memory import MemoryEventStore
@@ -56,6 +57,8 @@ __all__ = [
 ]
 
 LOGGER = logging.getLogger(__name__)
+
+_REAL_CLOCK = RealClock()
 
 SIM_START = datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
 """One instant every run starts from, so a seed is the only thing that decides a run."""
@@ -240,6 +243,57 @@ def chat_ids_of(timeline: Timeline) -> dict[str, ChatId]:
     return mapped
 
 
+OFF_LOOP_WAIT_SECONDS = 0.01
+
+OFF_LOOP_WAIT_LIMIT = 2000
+
+
+async def _wait_for_off_loop_work(registry: ActorRegistry, waits_spent: int) -> bool:
+    """Spend a little **real** time when a chat is busy and the virtual clock has nothing to fire.
+
+    This is the state CI kept failing in: `pending_timers=0`, no worker, intake or delivery task
+    tracked, and a step marked half done. A step's only await is the event store's `append`, and
+    `SqliteEventStore` runs that on a thread, so the work is off the event loop entirely. A fake
+    clock cannot wait for a thread and `run_until_idle` returns the moment no callback is ready,
+    so the drain burned all 5000 of its rounds in milliseconds while the append was still in
+    flight -- a slower machine simply needs more wall time than zero.
+
+    The time comes from a `RealClock` rather than from `asyncio.sleep`, which is what the rule
+    about taking time from a clock is for, and the number of waits is capped so a genuine hang
+    still fails rather than waiting forever.
+
+    Args:
+        registry: The actors to check.
+        waits_spent: How many waits this drain has already spent.
+
+    Returns:
+        Whether a wait was spent.
+    """
+    if waits_spent >= OFF_LOOP_WAIT_LIMIT:
+        return False
+
+    for one_chat_id in registry.chat_ids():
+        one_actor = registry.actor_for(one_chat_id)
+
+        if one_actor is None:
+            continue
+
+        if one_actor.failure is not None:
+            continue
+
+        if one_actor.quiet():
+            continue
+
+        if one_actor.live_task_count() > 0:
+            continue
+
+        await _REAL_CLOCK.sleep(OFF_LOOP_WAIT_SECONDS)
+
+        return True
+
+    return False
+
+
 async def settle_until_quiet(clock: FakeClock, registry: ActorRegistry) -> bool:
     """Advance time until every chat has nothing left to do.
 
@@ -252,11 +306,18 @@ async def settle_until_quiet(clock: FakeClock, registry: ActorRegistry) -> bool:
     """
     rounds = 0
 
+    waits_spent = 0
+
     while rounds < DRAIN_ROUND_LIMIT:
         due_at = clock.next_due_at()
 
         if due_at is None:
             await clock.run_until_idle()
+
+            waited_for_work_off_the_loop = await _wait_for_off_loop_work(registry, waits_spent)
+
+            if waited_for_work_off_the_loop:
+                waits_spent = waits_spent + 1
         else:
             jump_seconds = (due_at - clock.now()).total_seconds()
 

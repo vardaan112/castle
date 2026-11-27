@@ -21,11 +21,13 @@ from chatagent.intake.classifier import ClassifierConfig
 from chatagent.intake.rules import IntakeConfig
 from chatagent.workers.worker import WorkerConfig
 
-__all__ = ["DEFAULT_FAKE_SPEED", "Settings"]
+__all__ = ["DEFAULT_FAKE_SPEED", "GatewayKind", "Settings"]
 
 RunMode = Literal["fake", "real"]
 
 StoreKind = Literal["memory", "sqlite"]
+
+GatewayKind = Literal["memory", "web"]
 
 DEFAULT_FAKE_SPEED = 0.1
 """What a fake worker's durations are multiplied by, so a deep answer takes 18 s rather than 300."""
@@ -41,6 +43,8 @@ class Settings(BaseSettings):
     mode: RunMode = "fake"
 
     store: StoreKind = "memory"
+
+    gateway: GatewayKind = "memory"
 
     sqlite_path: str = Field(default=DEFAULT_SQLITE_PATH, min_length=1)
 

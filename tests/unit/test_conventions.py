@@ -2389,10 +2389,6 @@ def test_every_coverage_gate_pattern_matches_a_file_that_exists() -> None:
 ADAPTERS_SOURCE_DIRECTORY = "src/chatagent/adapters"
 
 ADAPTER_COVERAGE_OMIT_REASONS = {
-    "gateway_web.py": (
-        "the WebSocket ChatGateway talks to a real platform, so it is tested by "
-        "tests/contracts/gateway_contract.py against MemoryGateway instead of by line coverage"
-    ),
     "market_massive.py": (
         "the Massive MarketData adapter calls a paid HTTP API, so its behaviour is pinned by the "
         "market fake and by live-marked tests rather than by coverage of the real client"

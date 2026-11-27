@@ -54,6 +54,7 @@ from hypothesis import strategies as st
 
 from chatagent.adapters.clock_fake import FakeClock
 from chatagent.adapters.gateway_memory import MemoryGateway
+from chatagent.adapters.gateway_web import WebGateway
 from chatagent.domain.ids import (
     ChatId,
     MessageId,
@@ -268,6 +269,102 @@ class MemoryGatewayHarness:
 HarnessFactory = Callable[[], AbstractAsyncContextManager[GatewayHarness]]
 
 
+class WebGatewayHarness:
+    """One web gateway under test, driven the way its own platform drives it."""
+
+    def __init__(self, gateway: WebGateway) -> None:
+        """Hold the gateway this harness drives.
+
+        Args:
+            gateway: The web gateway under test.
+        """
+        self._gateway = gateway
+
+    @property
+    def gateway(self) -> ChatGateway:
+        """Return the gateway itself, as the port describes it."""
+        under_test = self._gateway
+
+        return under_test
+
+    async def deliver(
+        self, *, chat_id: ChatId, sender: UserId, text: str, reply_to: MessageId | None
+    ) -> InboundMessage:
+        """Inject one message, which is how a message arrives from a browser.
+
+        Args:
+            chat_id: The chat the message arrives in.
+            sender: Who sent it.
+            text: What it says.
+            reply_to: The message it quotes, or None.
+
+        Returns:
+            The accepted message.
+        """
+        delivered = self._gateway.inject(chat_id, sender, text, reply_to)
+
+        return delivered
+
+    async def restart(self) -> None:
+        """Hand every unacked message back, which is this gateway's whole restart."""
+        self._gateway.redeliver()
+
+    def arm_accept_then_fail(self, count: int) -> None:
+        """Arm the next sends to be recorded and then raise.
+
+        Args:
+            count: How many sends are accepted and then raise.
+        """
+        self._gateway.fail_after_accept_next(count)
+
+    def records(self) -> tuple[GatewayRecord, ...]:
+        """Return every chat's feed in this suite's shape, in the order things happened.
+
+        Args:
+            None.
+
+        Returns:
+            The records.
+        """
+        collected: list[GatewayRecord] = []
+
+        for one_chat_id in self._gateway.chat_ids():
+            for one_entry in self._gateway.feed(make_chat_id(one_chat_id)):
+                one_record = GatewayRecord(
+                    kind=str(one_entry.kind),
+                    message_id=one_entry.message_id,
+                    chat_id=one_entry.chat_id,
+                    sender=one_entry.sender,
+                    body=one_entry.text,
+                    reply_to=one_entry.reply_to,
+                    post_key=one_entry.post_key,
+                )
+
+                collected.append(one_record)
+
+        frozen_records = tuple(collected)
+
+        return frozen_records
+
+
+@asynccontextmanager
+async def open_web_gateway() -> AsyncGenerator[GatewayHarness]:
+    """Open the web gateway on a fake clock held at one instant.
+
+    Yields:
+        A harness over a gateway that has seen nothing.
+    """
+    clock = FakeClock(BASE_TIME)
+
+    gateway = WebGateway(clock)
+
+    harness = WebGatewayHarness(gateway)
+
+    yield harness
+
+    await gateway.aclose()
+
+
 @asynccontextmanager
 async def open_memory_gateway() -> AsyncGenerator[GatewayHarness]:
     """Open the in-memory gateway on a fake clock held at one instant.
@@ -284,7 +381,10 @@ async def open_memory_gateway() -> AsyncGenerator[GatewayHarness]:
     yield harness
 
 
-GATEWAY_HARNESS_FACTORIES = [pytest.param(open_memory_gateway, id="memory")]
+GATEWAY_HARNESS_FACTORIES = [
+    pytest.param(open_memory_gateway, id="memory"),
+    pytest.param(open_web_gateway, id="web"),
+]
 
 
 @pytest.fixture(scope="module", params=GATEWAY_HARNESS_FACTORIES)

@@ -27,6 +27,7 @@ from chatagent.actor.scheduler import PriorityScheduler
 from chatagent.adapters.clock_fake import FakeClock
 from chatagent.adapters.clock_real import RealClock
 from chatagent.adapters.gateway_memory import MemoryGateway
+from chatagent.adapters.gateway_web import WebGateway
 from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.adapters.ids_real import UuidGen
 from chatagent.adapters.market_fake import FakeMarket, FakePortfolios
@@ -47,6 +48,9 @@ from chatagent.workers.tools import TOOL_DEFINITIONS, ToolRunner
 from chatagent.workers.worker import Worker
 
 LOGGER = logging.getLogger(__name__)
+
+type OpenedPlatform = MemoryGateway | WebGateway
+"""The two platforms this process can run on, both offering `inject` and a transcript."""
 
 type OpenedStore = MemoryEventStore | SqliteEventStore
 """The two stores this process can be built with, named as adapters rather than as the port.
@@ -79,7 +83,7 @@ class Runtime:
 
     registry: ActorRegistry
 
-    gateway: MemoryGateway
+    gateway: OpenedPlatform
     """The platform this process runs on.
 
     Named as the adapter rather than as `ChatGateway` because a terminal chat and a web server
@@ -149,7 +153,7 @@ async def build_runtime(settings: Settings) -> Runtime:
 
     store = await build_store(settings)
 
-    gateway = MemoryGateway(clock)
+    gateway = build_gateway(settings, clock)
 
     cache = ToolCache(clock)
 
@@ -174,6 +178,26 @@ async def build_runtime(settings: Settings) -> Runtime:
     return runtime
 
 
+def build_gateway(settings: Settings, clock: Clock) -> OpenedPlatform:
+    """Return the platform this process runs on.
+
+    Args:
+        settings: The run's settings, whose `gateway` decides this.
+        clock: The clock every message and post is stamped from.
+
+    Returns:
+        The gateway.
+    """
+    if settings.gateway == "web":
+        over_http: OpenedPlatform = WebGateway(clock)
+
+        return over_http
+
+    in_memory: OpenedPlatform = MemoryGateway(clock)
+
+    return in_memory
+
+
 def build_clock(settings: Settings) -> Clock:
     """Return the clock this mode runs on.
 
@@ -193,7 +217,14 @@ def build_clock(settings: Settings) -> Clock:
 
 
 def build_ids(settings: Settings, clock: Clock) -> IdGen:
-    """Return the id source: seeded in fake mode so a demo reproduces, uuid7 in real mode.
+    """Return the id source: seeded only when the log cannot already hold those ids.
+
+    A seeded generator restarts at the same id every time, so a second process over a **persistent**
+    log mints `evt_0001_00000000` again, the store refuses an id it already holds, and the actor is
+    given up on -- every question after a restart silently dropped. The crash simulation offsets
+    its seed for exactly this reason; a composition root cannot, because it does not know what a
+    file already contains. So reproducible ids are for a run that starts from nothing, and a log
+    that outlives the process gets ids that cannot collide.
 
     Args:
         settings: The run's settings.
@@ -202,14 +233,16 @@ def build_ids(settings: Settings, clock: Clock) -> IdGen:
     Returns:
         The id generator.
     """
-    if settings.mode == "fake":
+    log_outlives_this_process = settings.store == "sqlite"
+
+    if settings.mode == "fake" and not log_outlives_this_process:
         seeded: IdGen = SeededIdGen(FAKE_SEED)
 
         return seeded
 
-    real: IdGen = UuidGen(clock)
+    unique: IdGen = UuidGen(clock)
 
-    return real
+    return unique
 
 
 async def build_store(settings: Settings) -> OpenedStore:

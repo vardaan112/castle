@@ -1,0 +1,313 @@
+"""Tests for the web server: the round trip, the feed's paging, and the restart that must not
+post twice.
+
+The round trip is the claim part 10.1 exists for. The restart test is the one that would cost a
+member a duplicate answer if it broke, so it is measured over a real sqlite log rather than over
+one process's memory.
+"""
+
+import pathlib
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from chatagent.adapters.gateway_web import WebGateway
+from chatagent.app.config import Settings
+from chatagent.app.server import ServerState, build_app
+from chatagent.app.wiring import build_runtime
+from chatagent.domain.ids import make_chat_id, make_user_id
+
+A_QUESTION = "what is the price of NVDA?"
+
+CHAT = "c1"
+
+FAST_ENOUGH = 0.01
+
+ANSWER_TRIES = 120
+
+ANSWER_STEP = 0.05
+
+
+def web_settings(store: str = "memory", path: str = "") -> Settings:
+    """Return settings for a web-gateway run.
+
+    Args:
+        store: Which store to use.
+        path: The sqlite path, when the store is sqlite.
+
+    Returns:
+        The settings.
+    """
+    if store == "sqlite":
+        made = Settings(
+            mode="fake", store="sqlite", gateway="web", sqlite_path=path, fake_speed=FAST_ENOUGH
+        )
+
+        return made
+
+    in_memory = Settings(mode="fake", store="memory", gateway="web", fake_speed=FAST_ENOUGH)
+
+    return in_memory
+
+
+def wait_for_a_post(client: TestClient, chat_id: str) -> list[dict[str, str]]:
+    """Poll a chat's feed until an answer is posted, or give up.
+
+    Args:
+        client: The test client.
+        chat_id: The chat to poll.
+
+    Returns:
+        The entries the feed holds when it stops.
+    """
+    entries: list[dict[str, str]] = []
+
+    for _ in range(ANSWER_TRIES):
+        time.sleep(ANSWER_STEP)
+
+        answered = client.get(f"/chats/{chat_id}/feed", params={"after": 0})
+
+        entries = answered.json()["entries"]
+
+        for one_entry in entries:
+            if one_entry["kind"] == "post":
+                return entries
+
+    return entries
+
+
+def test_health_answers_without_a_runtime() -> None:
+    """A probe must not depend on the actors being up."""
+    app = build_app(web_settings())
+
+    with TestClient(app) as client:
+        answered = client.get("/health")
+
+    assert answered.status_code == 200
+
+    assert answered.json() == {"status": "ok"}
+
+
+def test_a_question_posted_over_http_comes_back_as_an_answer() -> None:
+    """The whole stack through the surface a browser uses."""
+    app = build_app(web_settings())
+
+    with TestClient(app) as client:
+        said = client.post(f"/chats/{CHAT}/messages", json={"sender": "alice", "text": A_QUESTION})
+
+        assert said.status_code == 200
+
+        entries = wait_for_a_post(client, CHAT)
+
+    kinds: list[str] = []
+
+    for one_entry in entries:
+        kinds.append(one_entry["kind"])
+
+    assert "inbound" in kinds
+
+    assert "post" in kinds
+
+    answered_text = ""
+
+    for one_entry in entries:
+        if one_entry["kind"] == "post":
+            answered_text = one_entry["text"]
+
+    assert "NVDA" in answered_text
+
+
+def test_the_feed_only_hands_back_what_the_page_does_not_have() -> None:
+    """The page polls from where it got to, so an entry is not sent twice."""
+    app = build_app(web_settings())
+
+    with TestClient(app) as client:
+        client.post(f"/chats/{CHAT}/messages", json={"sender": "alice", "text": A_QUESTION})
+
+        first = client.get(f"/chats/{CHAT}/feed", params={"after": 0}).json()
+
+        again = client.get(f"/chats/{CHAT}/feed", params={"after": first["next_after"]}).json()
+
+    assert first["next_after"] == len(first["entries"])
+
+    assert len(again["entries"]) == 0 or again["next_after"] > first["next_after"]
+
+
+def test_a_negative_position_is_refused() -> None:
+    """A page asking from before the beginning is a bug in the page, said plainly."""
+    app = build_app(web_settings())
+
+    with TestClient(app) as client:
+        answered = client.get(f"/chats/{CHAT}/feed", params={"after": -1})
+
+    assert answered.status_code == 400
+
+
+def test_a_runtime_on_another_platform_is_refused_rather_than_worked_around() -> None:
+    """The routes can only speak to a browser's platform.
+
+    A runtime built with the in-memory gateway is a configuration mistake, and saying so at the
+    request is better than reaching for a method the platform does not have.
+    """
+    settings = Settings(mode="fake", store="memory", gateway="memory", fake_speed=FAST_ENOUGH)
+
+    app = build_app(settings)
+
+    with TestClient(app) as client:
+        said = client.post(f"/chats/{CHAT}/messages", json={"sender": "alice", "text": A_QUESTION})
+
+        read = client.get(f"/chats/{CHAT}/feed")
+
+    assert said.status_code == 404
+
+    assert read.status_code == 404
+
+
+def test_the_routes_refuse_before_the_app_has_started() -> None:
+    """A request that beats startup gets an answer, not an attribute error."""
+    state = ServerState()
+
+    with pytest.raises(Exception, match="the server has no runtime"):
+        state.require()
+
+
+@pytest.mark.asyncio
+async def test_a_restart_over_the_same_log_does_not_post_the_answer_twice(
+    tmp_path: pathlib.Path,
+) -> None:
+    """The failure a crash is most likely to cause, through the web platform.
+
+    The gateway is per process, so a restart starts with an empty feed: if recovery decided from
+    the feed rather than from the log, the answer would go out again and a member would see it
+    twice. Measured over a real sqlite file, because that is the only part that outlives the
+    process.
+    """
+    database = str(tmp_path / "server.sqlite")
+
+    first = await build_runtime(web_settings("sqlite", database))
+
+    first_platform = first.gateway
+
+    assert isinstance(first_platform, WebGateway)
+
+    chat_id = make_chat_id(CHAT)
+
+    first_platform.inject(chat_id, make_user_id("alice"), A_QUESTION)
+
+    posts_before = 0
+
+    for _ in range(ANSWER_TRIES):
+        await first.clock.sleep(ANSWER_STEP)
+
+        posts_before = 0
+
+        for one_entry in first_platform.feed(chat_id):
+            if one_entry.kind == "post":
+                posts_before = posts_before + 1
+
+        if posts_before > 0:
+            break
+
+    await first.aclose()
+
+    assert posts_before == 1, "the first process should have posted exactly one answer"
+
+    second = await build_runtime(web_settings("sqlite", database))
+
+    second_platform = second.gateway
+
+    assert isinstance(second_platform, WebGateway)
+
+    await second.registry.recover_every_chat()
+
+    for _ in range(40):
+        await second.clock.sleep(ANSWER_STEP)
+
+    posts_after = 0
+
+    for one_entry in second_platform.feed(chat_id):
+        if one_entry.kind == "post":
+            posts_after = posts_after + 1
+
+    assert posts_after == 0, "a restart re-posted an answer the log already said was posted"
+
+    await second.aclose()
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "a process whose log already has content loses the first message routed to a chat: "
+        "routed_message_count is 1, dropped_message_count is 0, and the actor never records it. "
+        "Recorded in DECISIONS.md as NEEDS-REVIEW on 2026-11-27."
+    ),
+)
+@pytest.mark.asyncio
+async def test_a_restarted_process_answers_a_new_question(tmp_path: pathlib.Path) -> None:
+    """A restart has to go on serving the chat, which is what makes the test above mean anything.
+
+    Without this, `test_a_restart_over_the_same_log_does_not_post_the_answer_twice` would pass on
+    a second process that answered *nothing*: no answers means no duplicates. Writing that
+    liveness claim down is what found the defect, and it is marked `xfail(strict=True)` so it
+    fails the moment the defect is fixed rather than quietly passing.
+
+    What was measured: the first question after a restart is routed to the actor and never
+    recorded. Injecting any message first and waiting makes the next one work, so the loss is the
+    *first* message a folded actor receives, not the question itself.
+    """
+    database = str(tmp_path / "live.sqlite")
+
+    first = await build_runtime(web_settings("sqlite", database))
+
+    first_platform = first.gateway
+
+    assert isinstance(first_platform, WebGateway)
+
+    chat_id = make_chat_id(CHAT)
+
+    first_platform.inject(chat_id, make_user_id("alice"), A_QUESTION)
+
+    for _ in range(ANSWER_TRIES):
+        await first.clock.sleep(ANSWER_STEP)
+
+        answered = False
+
+        for one_entry in first_platform.feed(chat_id):
+            if one_entry.kind == "post":
+                answered = True
+
+        if answered:
+            break
+
+    await first.aclose()
+
+    second = await build_runtime(web_settings("sqlite", database))
+
+    second_platform = second.gateway
+
+    assert isinstance(second_platform, WebGateway)
+
+    second_platform.inject(chat_id, make_user_id("bob"), "what is the price of TSLA?")
+
+    posts_after = 0
+
+    for _ in range(ANSWER_TRIES):
+        await second.clock.sleep(ANSWER_STEP)
+
+        posts_after = 0
+
+        for one_entry in second_platform.feed(chat_id):
+            if one_entry.kind == "post":
+                posts_after = posts_after + 1
+
+        if posts_after > 0:
+            break
+
+    routed = second.registry.routed_message_count()
+
+    dropped = second.registry.dropped_message_count()
+
+    await second.aclose()
+
+    assert posts_after == 1, f"restart answered nothing: routed={routed} dropped={dropped}"

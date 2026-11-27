@@ -133,6 +133,9 @@ VALUE_BUILDER_EXEMPTIONS: dict[str, str] = {
     "PlannedFailure": "same: a seed decides it, and a hand-built one would describe no run",
     "PlannedCrash": "same",
     "Timeline": "same, and the whole point is that a seed reproduces it rather than a caller",
+    "SaidSomething": "a request body the server parses from JSON; its route's own tests post JSON",
+    "FeedItem": "a response body the server renders; a test reads it back off the response",
+    "FeedPage": "same, the page of items a poll returns",
 }
 """Models with no value builder, each with the reason there is none.
 

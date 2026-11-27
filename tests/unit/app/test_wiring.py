@@ -15,6 +15,7 @@ from chatagent.actor.intake_adapter import ModelBackedIntake
 from chatagent.actor.registry import ChatCollaborators
 from chatagent.actor.scheduler import PriorityScheduler
 from chatagent.adapters.clock_real import RealClock
+from chatagent.adapters.gateway_memory import MemoryGateway
 from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.adapters.ids_real import UuidGen
 from chatagent.adapters.market_fake import FakeMarket
@@ -91,7 +92,11 @@ async def test_a_fake_mode_runtime_answers_a_question_end_to_end() -> None:
 
     sender = make_user_id("alice")
 
-    runtime.gateway.inject(chat_id, sender, "what is the price of NVDA?")
+    platform = runtime.gateway
+
+    assert isinstance(platform, MemoryGateway)
+
+    platform.inject(chat_id, sender, "what is the price of NVDA?")
 
     posted: list[str] = []
 
@@ -100,7 +105,7 @@ async def test_a_fake_mode_runtime_answers_a_question_end_to_end() -> None:
 
         posted = []
 
-        for one_entry in runtime.gateway.transcript():
+        for one_entry in platform.transcript():
             if one_entry.kind == "post":
                 posted.append(one_entry.text)
 

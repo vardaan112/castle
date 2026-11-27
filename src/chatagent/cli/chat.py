@@ -15,7 +15,7 @@ import asyncio
 import sys
 from collections.abc import Iterable
 
-from chatagent.adapters.gateway_memory import TranscriptEntry
+from chatagent.adapters.gateway_memory import MemoryGateway, TranscriptEntry
 from chatagent.app.config import Settings
 from chatagent.app.wiring import Runtime, build_runtime
 from chatagent.domain.ids import make_chat_id, make_user_id
@@ -106,11 +106,14 @@ def render_entry(entry: TranscriptEntry) -> str:
     return f"  {entry.sender}> {entry.text}"
 
 
-async def drive_one_line(runtime: Runtime, chat_id: str, line: str, shown: int) -> int:
+async def drive_one_line(
+    runtime: Runtime, platform: MemoryGateway, chat_id: str, line: str, shown: int
+) -> int:
     """Inject one typed line, wait for what it produces, and print that.
 
     Args:
         runtime: The wired process.
+        platform: The in-memory platform this chat is spoken into.
         chat_id: The chat to speak into.
         line: The raw typed line.
         shown: How many transcript entries have already been printed.
@@ -123,14 +126,14 @@ async def drive_one_line(runtime: Runtime, chat_id: str, line: str, shown: int) 
     if text == "":
         return shown
 
-    runtime.gateway.inject(make_chat_id(chat_id), make_user_id(sender), text)
+    platform.inject(make_chat_id(chat_id), make_user_id(sender), text)
 
     printed = shown
 
     for _ in range(SETTLE_STEPS_PER_LINE):
         await runtime.clock.sleep(SETTLE_STEP_SECONDS)
 
-        entries = runtime.gateway.transcript()
+        entries = platform.transcript()
 
         while printed < len(entries):
             print(render_entry(entries[printed]), flush=True)
@@ -156,6 +159,15 @@ async def run_chat(settings: Settings, chat_id: str, lines: Iterable[str]) -> in
     """
     runtime = await build_runtime(settings)
 
+    platform = runtime.gateway
+
+    if not isinstance(platform, MemoryGateway):
+        wrong = "the terminal chat runs on the in-memory platform, not the web one"
+
+        await runtime.aclose()
+
+        raise ValueError(wrong)
+
     shown = 0
 
     try:
@@ -163,16 +175,16 @@ async def run_chat(settings: Settings, chat_id: str, lines: Iterable[str]) -> in
             if line_is_a_quit(one_line):
                 break
 
-            shown = await drive_one_line(runtime, chat_id, one_line, shown)
+            shown = await drive_one_line(runtime, platform, chat_id, one_line, shown)
 
-        shown = await drain_what_is_left(runtime, shown)
+        shown = await drain_what_is_left(runtime, platform, shown)
     finally:
         await runtime.aclose()
 
     return EXIT_OK
 
 
-async def drain_what_is_left(runtime: Runtime, shown: int) -> int:
+async def drain_what_is_left(runtime: Runtime, platform: MemoryGateway, shown: int) -> int:
     """Print whatever arrives after the last line, before the process goes away.
 
     Without this the last question's answer is lost: a person types two questions, quits, and the
@@ -181,6 +193,7 @@ async def drain_what_is_left(runtime: Runtime, shown: int) -> int:
 
     Args:
         runtime: The wired process.
+        platform: The in-memory platform to read.
         shown: How many entries have already been printed.
 
     Returns:
@@ -191,7 +204,7 @@ async def drain_what_is_left(runtime: Runtime, shown: int) -> int:
     for _ in range(DRAIN_STEPS):
         await runtime.clock.sleep(SETTLE_STEP_SECONDS)
 
-        entries = runtime.gateway.transcript()
+        entries = platform.transcript()
 
         while printed < len(entries):
             print(render_entry(entries[printed]), flush=True)
