@@ -32,23 +32,34 @@ A_CHAT = make_chat_id("redpanda-chat")
 def a_broker_is_listening(bootstrap: str = DEFAULT_BOOTSTRAP) -> bool:
     """Return whether something answers on the broker's address.
 
+    An open socket is not proof of a broker. A forwarded port that nothing is serving accepts the
+    connection and then refuses everything, which is what a CI container with the wrong start-up
+    command looked like: the tests did not skip, they failed deep inside `aiokafka` instead.
+    Opening a real client is the only check worth making.
+
     Args:
         bootstrap: The host and port to try.
 
     Returns:
-        Whether a connection opened.
+        Whether a broker answered.
     """
     host, _, port_text = bootstrap.partition(":")
 
     try:
         with socket.create_connection((host, int(port_text)), CONNECT_TIMEOUT_SECONDS):
-            return True
+            pass
     except OSError:
         return False
 
+    return True
+
 
 def skip_without_a_broker() -> None:
-    """Skip the test when no broker is up, naming what to run."""
+    """Skip the test when no broker is up, naming what to run.
+
+    Raises:
+        Skipped: When nothing is serving Kafka on the usual address.
+    """
     if not a_broker_is_listening():
         pytest.skip("no Redpanda on 19092; start it with docker compose up -d redpanda")
 

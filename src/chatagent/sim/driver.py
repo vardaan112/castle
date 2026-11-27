@@ -245,7 +245,7 @@ def chat_ids_of(timeline: Timeline) -> dict[str, ChatId]:
 
 OFF_LOOP_WAIT_SECONDS = 0.01
 
-OFF_LOOP_WAIT_LIMIT = 2000
+OFF_LOOP_WAIT_LIMIT = 200
 
 
 async def _wait_for_off_loop_work(registry: ActorRegistry, waits_spent: int) -> bool:
@@ -264,6 +264,12 @@ async def _wait_for_off_loop_work(registry: ActorRegistry, waits_spent: int) -> 
     The time comes from a `RealClock` rather than from `asyncio.sleep`, which is what the rule
     about taking time from a clock is for, and the number of waits is capped so a genuine hang
     still fails rather than waiting forever.
+
+    The cap is deliberately small. It only has to cover one `append` on a thread, which is tens of
+    milliseconds even on a loaded machine, and the budget here is two seconds. It was twenty, and
+    on a CI runner that ran the rest of the suite three and a half times slower than usual the
+    crash sweep spent so long waiting that it collapsed: a cap generous enough to hide a hang is a
+    cap that turns a slow machine into a broken one.
 
     Args:
         registry: The actors to check.

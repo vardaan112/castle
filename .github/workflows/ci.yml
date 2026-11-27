@@ -66,20 +66,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
-    services:
-      redpanda:
-        image: redpandadata/redpanda:v24.2.7
-        ports:
-          - 19092:19092
-        options: >-
-          --health-cmd "rpk cluster health | grep -q 'Healthy:.*true'"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
+
+      - name: Start Redpanda from the compose file
+        run: docker compose up -d --wait redpanda
 
       - name: Install uv and Python 3.12
         uses: astral-sh/setup-uv@v6
@@ -93,3 +85,7 @@ jobs:
 
       - name: Run the Redpanda tests
         run: make redpanda-test
+
+      - name: Stop Redpanda
+        if: always()
+        run: docker compose down -v
