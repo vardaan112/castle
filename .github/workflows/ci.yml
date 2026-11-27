@@ -35,3 +35,28 @@ jobs:
 
       - name: Run the gate
         run: make ci
+
+  ui:
+    name: make ui-test (Playwright against the demo page)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install the project and its dev dependencies
+        run: uv sync --locked
+
+      - name: Install the browser the UI tests drive
+        run: uv run playwright install --with-deps chromium
+
+      - name: Run the UI tests
+        run: make ui-test

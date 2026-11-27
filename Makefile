@@ -1,4 +1,4 @@
-.PHONY: sim sim-ci sim-big bench install fmt lint type imports test coverage deep check ci
+.PHONY: sim sim-ci sim-big bench ui-test install fmt lint type imports test coverage deep check ci
 
 install:
 	uv sync
@@ -34,6 +34,9 @@ deep:
 	HYPOTHESIS_PROFILE=deep uv run pytest -o timeout=900
 
 check: lint type imports test coverage
+
+ui-test:
+	uv run pytest tests/ui/ -m ui -q --no-cov -p no:randomly
 
 ci: check sim-ci
 

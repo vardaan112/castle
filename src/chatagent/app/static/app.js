@@ -1,6 +1,13 @@
 "use strict";
 
-const CHAT_ID = "demo";
+const DEFAULT_CHAT_ID = "demo";
+
+function chatIdFromUrl() {
+  const asked = new URLSearchParams(window.location.search).get("chat");
+  return asked && asked.trim() !== "" ? asked.trim() : DEFAULT_CHAT_ID;
+}
+
+const CHAT_ID = chatIdFromUrl();
 const POLL_MS = 400;
 const STATUS_PREFIXES = ["On it", "Updated", "Quick take", "Still working"];
 const ACK_EMOJI = "\u{1F440}";

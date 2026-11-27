@@ -28,6 +28,7 @@ dev = [
     "pyright",
     "import-linter",
     "pre-commit",
+    "pytest-playwright",
 ]
 
 [build-system]
@@ -81,9 +82,10 @@ timeout = 120
 timeout_method = "thread"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-addopts = "-m 'not live' --strict-markers --cov=chatagent --cov-report=term-missing"
+addopts = "-m 'not live and not ui' --strict-markers --cov=chatagent --cov-report=term-missing"
 markers = [
     "live: calls a real network service; deselected by default, run it with -m live",
+    "ui: drives the demo page in a real browser; needs chromium, run it with -m ui",
     "slow: takes a long time to run",
 ]
 
