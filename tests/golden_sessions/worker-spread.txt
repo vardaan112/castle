@@ -1,0 +1,20 @@
+# worker-spread
+------------------------------------------------------------------------
+Q: compare AAPL and MSFT on 2025 return
+A: As of 2 January 2026, AAPL had the stronger 2025, measured from 1 January to 31 December 2025:
+
+- **AAPL:** up 45.8%, from $157.73 to $230.00
+- **MSFT:** up 11.2%, from $284.92 to $316.86
+
+That puts AAPL about 34.6 percentage points ahead over the year. These are price returns only and don't include dividends.
+------------------------------------------------------------------------
+Q: what were QQQ's five largest holdings and how did each do in 2025?
+A: As of 2 January 2026, the five largest QQQ holdings were these. Returns run from 1 January to 31 December 2025:
+
+- NVDA (9.5% weight): up 40.8%, from $784.50 to $1,104.68
+- MSFT (8.2%): up 11.2%, from $284.92 to $316.86
+- AAPL (7.4%): up 45.8%, from $157.73 to $230.00
+- AMD (2.1%): up 37.5%, from $39.41 to $54.20
+- INTC (1.2%): up 8.7%, from $44.65 to $48.54
+
+These weights are from 2 January 2026, not from the start of 2025, so the top five during the year may have been different. The fund-holdings tool returned only these five names. I'd treat the list with some caution, because it's unusual for AMD and INTC to be so close to the top.

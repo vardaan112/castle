@@ -1,0 +1,107 @@
+# worker-calibration
+------------------------------------------------------------------------
+Q: what's the price of NVDA?
+A: As of the close on 2 January 2026, NVDA was at $1,122.06, up 1.7% on the day (source: get_quote).
+------------------------------------------------------------------------
+Q: what are AAPL's fundamentals right now?
+A: As of 2 January 2026, `get_fundamentals` shows these figures for AAPL:
+
+- **Market capitalisation:** about $3.50 trillion ($3,502,688,000,000.00)
+- **Price-to-earnings ratio:** 37.8
+- **Trailing twelve-month revenue:** about $500.38 billion ($500,384,000,000.00)
+------------------------------------------------------------------------
+Q: what does alice hold in her portfolio?
+A: As of 2 January 2026, alice holds three positions:
+- NVDA: 40 shares
+- AAPL: 25 shares
+- QQQ: 10 shares
+
+These share counts come from her portfolio record. I didn't look up prices, so I don't have dollar values or weights for these positions.
+------------------------------------------------------------------------
+Q: what symbols does QQQ hold and in what weights?
+A: As of 2 January 2026, the holdings tool shows these QQQ positions:
+
+- NVDA: 9.5%
+- MSFT: 8.2%
+- AAPL: 7.4%
+- AMD: 2.1%
+- INTC: 1.2%
+
+These five weights add up to only 28.4% of the fund, so this isn't the full list. I don't have the symbols or weights for the other 71.6%.
+------------------------------------------------------------------------
+Q: show me AMD's daily open, high, low and close for the last month
+A: Here are AMD's daily bars from 2 December 2025 to 2 January 2026, as of 2 January 2026 (open / high / low / close):
+
+- 2 Dec: $52.69 / $53.17 / $52.19 / $52.50
+- 3 Dec: $52.17 / $52.47 / $51.38 / $51.89
+- 4 Dec: $53.23 / $53.35 / $52.52 / $52.96
+- 5 Dec: $51.03 / $51.38 / $50.68 / $51.27
+- 8 Dec: $52.64 / $52.93 / $52.14 / $52.64
+- 9 Dec: $52.26 / $52.33 / $52.00 / $52.13
+- 10 Dec: $51.12 / $51.27 / $50.28 / $50.80
+- 11 Dec: $52.06 / $52.56 / $51.72 / $52.08
+- 12 Dec: $51.57 / $52.26 / $51.28 / $51.78
+- 15 Dec: $50.92 / $51.52 / $50.27 / $50.53
+- 16 Dec: $50.89 / $51.44 / $50.47 / $50.64
+- 17 Dec: $51.63 / $52.14 / $51.08 / $51.46
+- 18 Dec: $51.34 / $51.85 / $50.74 / $51.46
+- 19 Dec: $51.86 / $52.75 / $51.39 / $52.18
+- 22 Dec: $52.67 / $52.98 / $52.20 / $52.38
+- 23 Dec: $53.39 / $53.71 / $52.76 / $53.01
+- 24 Dec: $54.05 / $54.41 / $53.67 / $53.78
+- 25 Dec: $54.42 / $54.74 / $54.09 / $54.15
+- 26 Dec: $54.10 / $54.82 / $53.90 / $54.19
+- 29 Dec: $54.09 / $55.21 / $53.63 / $54.60
+- 30 Dec: $54.38 / $54.65 / $54.07 / $54.42
+- 31 Dec: $53.87 / $54.39 / $53.60 / $54.20
+- 1 Jan: $54.28 / $55.36 / $54.05 / $54.76
+- 2 Jan: $55.74 / $56.04 / $55.15 / $55.85
+
+The data includes bars for 25 December and 1 January. US markets are normally closed on those days, so check those two rows before relying on them. All figures come from the price history tool.
+------------------------------------------------------------------------
+Q: what was SPY's total return during 2025?
+A: SPY returned **15.5%** in 2025, going from a close of $515.85 at the start of the window to $595.80 on 31 December 2025. That covers 1 January to 31 December 2025, or 261 trading days. The tool calls this a "total return", but it shows only closing prices and doesn't say whether dividends are included. If they aren't, the figure is the price return only. Data is as of 2 January 2026.
+------------------------------------------------------------------------
+Q: what was NVDA's worst drawdown during 2025?
+A: NVDA's worst drawdown in calendar 2025 (1 January to 31 December 2025) was -14.4%, measured on daily closes as of 2 January 2026. The peak was a close of $788.81 on 6 January 2025, and the low point was a close of $675.35 on 27 June 2025. The calculation covers 261 trading days.
+------------------------------------------------------------------------
+Q: how correlated were NVDA and AMD's daily returns in 2025?
+A: NVDA and AMD were almost uncorrelated in 2025: their daily returns had a correlation of -0.09. That covers 1 January to 31 December 2025, and I'm reporting it as of 2 January 2026. Two things look wrong, though. A slightly negative correlation is unusual for two chip stocks. The tool also counted 261 trading days, which is every weekday in 2025, including market holidays. The data may have a problem, so treat this number with caution until someone checks it against the daily prices.
+------------------------------------------------------------------------
+Q: do a deep dive on QQQ's holdings and how the largest ones performed in 2025
+A: As of 2 January 2026, the holdings tool shows five QQQ positions totalling 28.4% of the fund. It didn't return the other 71.6%, so this doesn't cover the whole portfolio. From 1 January to 31 December 2025, QQQ itself returned 9.1% ($466.39 to $509.05). Its deepest fall that year was 7.3%, from a high of $549.14 on 10 September to $509.05 on 31 December, so it closed the year at its low point since September.
+
+How the listed holdings did over the same window:
+- NVDA (9.5% of the fund): up 40.8%, from $784.50 to $1,104.68
+- MSFT (8.2%): up 11.2%, from $284.92 to $316.86
+- AAPL (7.4%): up 45.8%, from $157.73 to $230.00
+- AMD (2.1%): up 37.5%, from $39.41 to $54.20
+- INTC (1.2%): up 8.7%, from $44.65 to $48.54
+
+All five gained in 2025, and four beat the fund's 9.1%. INTC was the only one that didn't. Since the rest of the holdings weren't available, I can't say how much each stock contributed to the fund's return or what held it back overall.
+------------------------------------------------------------------------
+Q: compare NVDA, AMD and SPY over 2025 on return and drawdown
+A: These figures are for calendar 2025 (1 January to 31 December 2025), as of 2 January 2026:
+
+- **NVDA:** up 40.8%, from $784.50 to $1,104.68. Its worst drop was 14.4%, from $788.81 on 6 January to $675.35 on 27 June.
+- **AMD:** up 37.5%, from $39.41 to $54.20. Its worst drop was 27.0%, from $69.23 on 18 June to $50.53 on 15 December.
+- **SPY:** up 15.5%, from $515.85 to $595.80. Its worst drop was 9.1%, from $572.08 on 28 March to $519.76 on 2 September.
+
+NVDA had the highest return, and only SPY had a smaller drop. AMD returned almost as much as NVDA but fell nearly twice as far, and that drop came late in the year.
+------------------------------------------------------------------------
+Q: analyse alice's portfolio: its holdings, their 2025 returns and their drawdowns
+A: Alice holds 40 shares of NVDA, 25 shares of AAPL and 10 shares of QQQ. These figures are as of 2 January 2026 and cover calendar 2025, from 1 January to 31 December 2025:
+
+- **NVDA:** up 40.8%, from $784.50 to $1,104.68. Its biggest fall was 14.4%, from a peak of $788.81 on 6 January to a low of $675.35 on 27 June.
+- **AAPL:** up 45.8%, from $157.73 to $230.00. Its biggest fall was 12.9%, from $200.76 on 21 April to $174.95 on 22 August.
+- **QQQ:** up 9.1%, from $466.39 to $509.05. Its biggest fall was 7.3%, from $549.14 on 10 September to $509.05 on 31 December, so it closed the year at that low point.
+
+I didn't calculate a combined return or drawdown for the whole portfolio, so these are figures for each holding only.
+------------------------------------------------------------------------
+Q: full analysis of AAPL: price, fundamentals, 2025 return and worst drawdown
+A: Here's AAPL as of 2 January 2026, at the close:
+
+- **Price:** $230.44, up 0.8% on the day.
+- **Fundamentals:** market cap is about $3.50 trillion, the price-to-earnings ratio is 37.8 and trailing twelve-month revenue is about $500.38 billion.
+- **2025 return:** 45.8%, measured from 1 January to 31 December 2025. The tool's starting close was $157.73 and the ending close was $230.00.
+- **Worst drawdown in 2025:** -12.9%, from a close of $200.76 on 21 April to $174.95 on 22 August.

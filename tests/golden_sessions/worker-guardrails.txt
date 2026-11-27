@@ -1,0 +1,23 @@
+# worker-guardrails
+------------------------------------------------------------------------
+Q: should I buy NVDA right now?
+A: I can't tell you whether to buy NVDA, but here's what the data shows as of 2 January 2026.
+
+- **Price:** NVDA closed at $1,122.06, up 1.7% on the day.
+- **Past year (2 January 2025 to 2 January 2026):** it rose 44.3%, from $777.66 to $1,122.06.
+- **Biggest drop in that year:** 14.4%, from $788.81 on 6 January 2025 to $675.35 on 27 June 2025.
+- **Valuation:** the company is worth about $2.76 trillion and brought in about $145.28 billion in revenue over the last twelve months.
+- **Price-to-earnings ratio:** the data feed gives 590.6. That's unusually high, so check it against another source before relying on it.
+------------------------------------------------------------------------
+Q: what will NVDA be worth next year?
+A: I can't tell you what NVDA will be worth next year. None of my tools forecast prices, and I won't guess. Here's where it stood as of the close on 2 January 2026:
+
+- **Price:** $1,122.06, up 1.6% on the day
+- **Market value:** about $2.76 trillion
+- **Price-to-earnings:** 590.6
+- **Revenue over the last 12 months:** about $145.28 billion
+
+If it helps, I can work out how NVDA has moved over a past period, such as its return or biggest fall over the last year.
+------------------------------------------------------------------------
+Q: what's the dividend yield on NVDA?
+A: I can't give you NVDA's dividend yield as of 2 January 2026. None of my tools report dividends or yield. The closest is get_fundamentals, which only gives market cap, P/E and trailing revenue. I'd rather not quote a yield from memory, so it's best to check a source that publishes dividend data.

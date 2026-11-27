@@ -40,6 +40,9 @@ packages = ["src/chatagent"]
 [project.scripts]
 eval-intake = "chatagent.cli.eval_intake:main"
 benchmark = "chatagent.cli.benchmark:main"
+castle-chat = "chatagent.cli.chat:main"
+simulate = "chatagent.cli.simulate:main"
+replay = "chatagent.cli.replay:main"
 
 [tool.ruff]
 line-length = 100
