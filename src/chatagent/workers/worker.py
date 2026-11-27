@@ -232,9 +232,9 @@ class Budget:
 
 DEFAULT_BUDGETS: Mapping[CostClass, Budget] = MappingProxyType(
     {
-        "quick": Budget(turns=4, tokens=12_000, wall_s=30.0),
-        "medium": Budget(turns=8, tokens=15_000, wall_s=90.0),
-        "deep": Budget(turns=16, tokens=22_000, wall_s=300.0),
+        "quick": Budget(turns=4, tokens=12_000, wall_s=20.0),
+        "medium": Budget(turns=8, tokens=15_000, wall_s=45.0),
+        "deep": Budget(turns=16, tokens=22_000, wall_s=120.0),
     }
 )
 """What a request of each cost class may spend before the run is given up on.
@@ -243,11 +243,13 @@ The token figures are calibrated from twelve live runs, four per class: the p95 
 up. ``deep`` keeps the sixteen turns that used to be the hard cap, so nothing is loosened, and the
 turn figures are unchanged because the measured p95 doubled sat below every one of them.
 
-**The wall figures are deliberately not calibrated.** The live runs read from ``FakeMarket``, which
-answers instantly, so their wall time excludes exactly the tool latency a real run spends. Fitting
-a wall budget to them would have cut ``deep`` from 300 seconds to 27. A wall budget also has to sit
-above ``status_after_s`` and above the p95 a hedge starts at, or it fires before either can happen.
-``.reports/budget-calibration.md`` has the numbers and the reasoning.
+The wall figures are now calibrated too, against ``MassiveMarket`` rather than the fixture. The
+earlier run declined to set them because it read from ``FakeMarket``, which answers instantly and
+so excludes exactly the tool latency a real run spends; part C3 measured the real thing. The rule
+is the p95 doubled and rounded up, with a floor per class, and each floor sits above
+``status_after_s`` and above the threshold a hedge starts at, or a budget would fire before either
+could happen. Every floor won, because a real run turned out far quicker than the old figures
+assumed. ``.reports/calibration-live.md`` has the measurements.
 """
 
 

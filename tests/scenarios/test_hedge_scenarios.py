@@ -21,13 +21,22 @@ from tests.scenarios.worker_loop import (
 
 NVDA_PRICE = "what's the price of NVDA?"
 
+HEDGE_THRESHOLD_UNDER_TEST = 10.0
+"""The threshold these two scenarios are about, pinned rather than taken from production.
+
+They read `DEFAULT_HEDGE_AFTER_S` until part C3 recalibrated it, and both goldens changed for a
+reason that was nothing to do with hedging behaviour. A scenario about a threshold has to state
+the threshold, or every recalibration rewrites it.
+"""
+
 SLOW_FETCH_SECONDS = 16.0
-"""Past the ten-second threshold, so the run is still going when the hedge falls due."""
+"""Past the threshold above, so the run is still going when the hedge falls due."""
 
 HEDGE_SLOW_WORKER = WorkerScenario(
     name="hedge_slow_worker",
     steps=(At(t_seconds=0.0, user="alice", text=NVDA_PRICE, label="q1"),),
     fetch_latency_seconds=SLOW_FETCH_SECONDS,
+    hedge_after_s=HEDGE_THRESHOLD_UNDER_TEST,
 )
 
 
@@ -58,6 +67,7 @@ FAST_THEN_FULL = WorkerScenario(
     name="fast_then_full",
     steps=(At(t_seconds=0.0, user="alice", text=DEEP_QQQ, label="q1"),),
     fetch_latency_seconds=SLOW_FETCH_SECONDS,
+    hedge_after_s=HEDGE_THRESHOLD_UNDER_TEST,
 )
 """A deep question, which gets a quick take while the real answer is still running.
 

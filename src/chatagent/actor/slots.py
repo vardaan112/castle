@@ -57,13 +57,15 @@ GRANTS_ARE_NOT_HEDGED = False
 HEDGED_COST_CLASS: CostClass = "quick"
 """The one cost class a hedge is ever offered for."""
 
-DEFAULT_HEDGE_AFTER_S = 10.0
+DEFAULT_HEDGE_AFTER_S = 5.5
 """How long a quick request may run before a second worker is offered alongside it.
 
-Ten seconds against a quick question's own two: a run that has taken five times what the class
-budgets for is one something has gone wrong with, and a second attempt is cheaper than waiting for
-the first to time out. Below that a hedge would be the common case rather than the exception, and
-every quick question would cost two model calls.
+Set to the measured p95 wall time of a live quick run, so roughly one quick question in twenty is
+hedged: a run slower than almost every other run is one something has gone wrong with, and a second
+attempt is cheaper than waiting for the first to time out. Tying it to the p95 rather than to a
+round number is what keeps a hedge the exception, since a threshold below the p95 would hedge the
+common case and cost two model calls for every quick question. ``.reports/calibration-live.md`` has
+the measurement.
 
 Only quick requests are hedged. A deep run takes minutes by design, so a second one would double
 the cost of the thing most expensive to run, and 7.2's fast take is what covers for the wait there.

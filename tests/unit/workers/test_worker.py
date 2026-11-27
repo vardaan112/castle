@@ -1106,9 +1106,9 @@ async def test_a_cancellation_inside_a_tool_call_is_re_raised() -> None:
 @pytest.mark.parametrize(
     ("cost_class", "turns", "tokens", "wall_s"),
     [
-        ("quick", 4, 12_000, 30.0),
-        ("medium", 8, 15_000, 90.0),
-        ("deep", 16, 22_000, 300.0),
+        ("quick", 4, 12_000, 20.0),
+        ("medium", 8, 15_000, 45.0),
+        ("deep", 16, 22_000, 120.0),
     ],
 )
 def test_the_table_names_one_budget_per_cost_class(

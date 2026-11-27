@@ -97,8 +97,14 @@ AMEND_DEEPENS_RESTARTS = WorkerScenario(
     ),
     fetch_latency_seconds=STEERABLE_FETCH_SECONDS,
     model_latency_seconds=PATIENT_MODEL_SECONDS,
+    hedge_after_s=STEERING_NOT_HEDGING,
 )
-"""Every timing here matches ``AMEND_STEER``, so only the cost class can change the outcome."""
+"""Every timing here matches ``AMEND_STEER``, so only the cost class can change the outcome.
+
+Its three siblings pin `hedge_after_s` and this one did not, which only showed when part C3
+recalibrated the production threshold: a steering scenario started hedging and its golden changed
+for a reason that has nothing to do with steering.
+"""
 
 EVERY_SCENARIO = (AMEND_STEER, AMEND_RESTART, AMEND_STEER_RACE, AMEND_DEEPENS_RESTARTS)
 
