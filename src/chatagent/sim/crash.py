@@ -650,6 +650,7 @@ async def run_crash_seed(
     profile: Profile,
     boundary: CrashBoundary,
     directory: pathlib.Path,
+    first_occurrence_only: bool = False,
 ) -> CrashOutcome:
     """Run one seed on a real file, kill it at a boundary, then rebuild from the file and check.
 
@@ -680,6 +681,12 @@ async def run_crash_seed(
         profile: How busy the chat is.
         boundary: Where the process dies.
         directory: Where this seed's file goes.
+        first_occurrence_only: Pin every boundary to its **first** occurrence rather than one
+            drawn from the seed. The drawn occurrence is what makes a sweep varied and also what
+            makes "this block reached every boundary" depend on the machine: a later worker run or
+            post only happens if the run got that far, which asyncio's scheduling decides. Every
+            run appends, posts and runs a worker at least once, so occurrence one is reachable
+            wherever the suite runs.
 
     Returns:
         What the seed left behind on both sides of the crash.
@@ -694,6 +701,13 @@ async def run_crash_seed(
 
     crash_after = 1 + (seed % append_count)
 
+    crash_on_run = 1 + (seed % EARLY_RUNS)
+
+    if first_occurrence_only:
+        crash_after = 1
+
+        crash_on_run = 1
+
     first_store = await SqliteEventStore.open(path)
 
     crashing = CrashingStore(inner=first_store, boundary=boundary, crash_on_append=crash_after)
@@ -707,8 +721,6 @@ async def run_crash_seed(
     crashing_platform = CrashingGateway(
         inner=platform, boundary=boundary, crash_on_post=crash_after
     )
-
-    crash_on_run = 1 + (seed % EARLY_RUNS)
 
     crashing_workers = CrashingWorkers(
         inner=FakeWorkerRunner(clock, SeededIdGen(seed), None, {}),

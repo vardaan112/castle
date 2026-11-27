@@ -512,6 +512,11 @@ class ActorRegistry:
         result rather than by testing ``exception()`` for None, because the loop never returns of
         its own accord and a branch for that outcome would be one no test could reach.
 
+        Every failure but cancellation is caught, `BaseException` included, which is what
+        ``_give_up_on`` has always been typed for. Catching only `Exception` left a loop that died
+        of a `BaseException` holding its slots with the registry still routing to it, while the
+        event loop logged the error from this callback and nothing acted on it.
+
         Args:
             chat_id: The chat whose loop ended.
             loop_task: The finished task.
@@ -522,7 +527,7 @@ class ActorRegistry:
             loop_task.result()
         except asyncio.CancelledError:
             return
-        except Exception as failure:
+        except BaseException as failure:
             self._give_up_on(chat_id, failure)
 
     async def _build_actor(self, chat_id: ChatId) -> ChatActor:

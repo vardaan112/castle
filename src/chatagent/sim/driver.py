@@ -16,6 +16,7 @@ cannot be replayed is a bug report nobody can act on, which is why every source 
 here is derived from the seed.
 """
 
+import logging
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -53,6 +54,8 @@ __all__ = [
     "run_seed",
     "settle_until_quiet",
 ]
+
+LOGGER = logging.getLogger(__name__)
 
 SIM_START = datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
 """One instant every run starts from, so a seed is the only thing that decides a run."""
@@ -283,7 +286,53 @@ async def settle_until_quiet(clock: FakeClock, registry: ActorRegistry) -> bool:
         if everything_is_quiet and nothing_is_scheduled:
             return True
 
+    LOGGER.error(
+        "settle gave up: chat_id=%s request_id=%s revision=%s rounds=%d pending_timers=%d "
+        "busy_chats=%s",
+        "-",
+        "-",
+        "-",
+        rounds,
+        clock.pending_count(),
+        describe_busy_chats(registry),
+    )
+
     return False
+
+
+def describe_busy_chats(registry: ActorRegistry) -> str:
+    """Return which chats were still not quiet when settling gave up, and what they held.
+
+    A bare `False` from `settle_until_quiet` says a run would not converge and nothing about why,
+    which is worth very little on a machine you cannot reach. CI hit this once at the
+    `mid_delivery` boundary on 2026-11-27 and 120 local seeds across all four boundaries could not
+    reproduce it, so the next occurrence should arrive with its cause attached.
+
+    Args:
+        registry: The actors to describe.
+
+    Returns:
+        A short description, one entry per chat that was still busy.
+    """
+    described: list[str] = []
+
+    for one_chat_id in registry.chat_ids():
+        one_actor = registry.actor_for(one_chat_id)
+
+        if one_actor is None:
+            continue
+
+        if one_actor.quiet():
+            continue
+
+        described.append(f"{one_chat_id}:not-quiet")
+
+    if len(described) == 0:
+        return "none"
+
+    joined = ",".join(described)
+
+    return joined
 
 
 async def _first_broken_invariant(

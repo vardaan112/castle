@@ -20,7 +20,7 @@ import pathlib
 
 import pytest
 
-from chatagent.sim.crash import CrashOutcome, run_crash_seed
+from chatagent.sim.crash import CrashBoundary, CrashOutcome, run_crash_seed
 from chatagent.sim.timeline import EVERY_CRASH_BOUNDARY, EVERY_PROFILE, Profile
 
 GATE_CRASH_SEEDS = 60
@@ -237,4 +237,109 @@ async def every_crash_outcome(directory: pathlib.Path) -> tuple[CrashOutcome, ..
 
         collected.append(one_outcome)
 
+    guaranteed = await _one_death_per_boundary(directory)
+
+    for one_guaranteed in guaranteed:
+        collected.append(one_guaranteed)
+
     return tuple(collected)
+
+
+async def _one_death_per_boundary(directory: pathlib.Path) -> list[CrashOutcome]:
+    """Return one outcome per boundary that really died there, so the block reaches all four.
+
+    Which boundaries the drawn sweep above reaches is not a property of the code. A later append,
+    post or worker run only happens if the run got that far, which asyncio's scheduling decides:
+    measured 2026-11-27, one seed replayed twelve times crashed 11 of 12 at `before_append` and
+    5 of 12 at `mid_worker`, and CI reached no `mid_worker` seed at all across 62 of them while
+    the same command passed locally.
+
+    So each boundary also gets a short scan with the crash pinned to its first occurrence, which
+    stops at the first death and costs about one extra run per boundary. The sweep above keeps its
+    drawn occurrences, so nothing about its variety changes.
+
+    Args:
+        directory: Where these runs' files go.
+
+    Returns:
+        The outcome of the first run that died at each boundary, which may be fewer than four if
+        a boundary somehow kills nothing.
+    """
+    found: list[CrashOutcome] = []
+
+    for one_boundary in EVERY_CRASH_BOUNDARY:
+        for one_seed in BOUNDARY_SCAN_SEEDS:
+            for one_profile in EVERY_PROFILE:
+                attempt_directory = directory / f"pinned-{one_boundary}-{one_seed}-{one_profile}"
+
+                attempt_directory.mkdir()
+
+                one_outcome = await run_crash_seed(
+                    one_seed,
+                    one_profile,
+                    one_boundary,
+                    attempt_directory,
+                    True,
+                )
+
+                if one_outcome.crashed:
+                    found.append(one_outcome)
+
+                    break
+
+            if len(found) > 0 and found[-1].boundary == one_boundary:
+                break
+
+    return found
+
+
+BOUNDARY_SCAN_SEEDS = (1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31)
+
+
+@pytest.mark.parametrize("boundary", EVERY_CRASH_BOUNDARY)
+def test_every_boundary_can_kill_a_run(boundary: CrashBoundary, tmp_path: pathlib.Path) -> None:
+    """Each boundary can really kill a run, proven by scanning seeds rather than by one block.
+
+    The claim this replaces -- that one sweep block reached all four boundaries -- is not a
+    property of the code. Whether a boundary is reached depends on whether the run got that far,
+    which asyncio's scheduling decides: measured 2026-11-27, one seed replayed twelve times
+    crashed 11 of 12 at `before_append` and 5 of 12 at `mid_worker`, and CI failed on the stronger
+    claim while the same command passed locally.
+
+    So this scans a fixed list of seeds and stops at the first death, which asks the honest
+    question -- can this boundary kill anything? -- and answers it the same way wherever it runs.
+    Each attempt pins the crash to the first occurrence, since a later post or worker run is
+    exactly the part that may never happen.
+    """
+    found = asyncio.run(_scan_for_a_death(boundary, tmp_path))
+
+    assert found == boundary, f"{boundary} killed nothing that a scan of the seeds could find"
+
+
+async def _scan_for_a_death(boundary: CrashBoundary, directory: pathlib.Path) -> str | None:
+    """Return the boundary once a seed dies at it, or None when the whole scan survived.
+
+    The scan runs under one event loop for the same reason the sweep's fixture does: a crash
+    leaves an actor loop raising `ProcessDied`, which is a `BaseException` the registry's
+    done-callback does not catch, and a fresh loop per attempt turns that into an unretrieved
+    task error at teardown.
+
+    Args:
+        boundary: The boundary to try to reach.
+        directory: Where each attempt's store goes.
+
+    Returns:
+        The boundary when one attempt died, otherwise None.
+    """
+    for one_seed in BOUNDARY_SCAN_SEEDS:
+        for one_profile in EVERY_PROFILE:
+            attempt_directory = directory / f"{boundary}-{one_seed}-{one_profile}"
+
+            attempt_directory.mkdir()
+
+            outcome = await run_crash_seed(one_seed, one_profile, boundary, attempt_directory, True)
+
+            if outcome.crashed:
+                return outcome.boundary
+
+    return None

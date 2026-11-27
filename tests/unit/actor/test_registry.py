@@ -7,6 +7,7 @@ was".
 """
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 
@@ -2330,3 +2331,109 @@ async def test_a_crash_mid_delivery_does_not_post_the_same_key_twice() -> None:
     )
 
     await harness.registry.aclose()
+
+
+class ProcessLevelFailure(BaseException):
+    """A failure that is not an `Exception`, the way the simulation's own `ProcessDied` is not."""
+
+
+class BaseExceptionIntake:
+    """A classifier that dies of something outside the `Exception` hierarchy."""
+
+    def __init__(self, inner: OracleIntake) -> None:
+        """Wrap a working classifier.
+
+        Args:
+            inner: The classifier every other burst is handed to.
+        """
+        self._inner = inner
+
+        self.explosions = 0
+
+    async def run(
+        self,
+        state: ChatState,
+        message_ids: tuple[MessageId, ...],
+        hint: RequestId | None,
+    ) -> IntakeResolved:
+        """Classify one burst, or raise a `BaseException` when the burst holds the trigger.
+
+        Args:
+            state: The chat as it stood when the effect was decided.
+            message_ids: The burst's messages, in arrival order.
+            hint: The request a reply resolved to.
+
+        Returns:
+            Whatever the wrapped classifier decided.
+
+        Raises:
+            ProcessLevelFailure: If any message in the burst is the trigger question.
+        """
+        for one_message_id in message_ids:
+            if one_message_id not in state.messages:
+                continue
+
+            if state.messages[one_message_id].text != EXPLODING_QUESTION:
+                continue
+
+            self.explosions = self.explosions + 1
+
+            raise ProcessLevelFailure(EXPLODING_QUESTION)
+
+        passed_on = await self._inner.run(state, message_ids, hint)
+
+        return passed_on
+
+
+@pytest.mark.asyncio
+async def test_a_loop_that_dies_of_a_base_exception_is_still_given_up_on() -> None:
+    """A chat whose loop dies of a `BaseException` is released, not left holding its slots.
+
+    `_give_up_on` has always been typed for `BaseException` while `_loop_ended` caught only
+    `Exception`, so such a loop kept its slots with the registry still routing to it and the event
+    loop logged the error from the callback with nothing acting on it. The guard in
+    `tests/orphan_tasks.py` fails this test if that report comes back, so no assertion here has to
+    name it.
+
+    Where the failure itself re-emerges -- out of `settle`, out of `aclose`, or not at all in a
+    given run -- is not what this holds, and it was observed to vary between runs. Both are
+    tolerated so the test turns on the one durable fact: the chat was given up on.
+    """
+    harness = Harness()
+
+    exploding = BaseExceptionIntake(harness.fake_intake)
+
+    harness.collaborators = ChatCollaborators(
+        intake=exploding,
+        workers=harness.workers,
+        slots=harness.slots,
+        debouncer=harness.debouncer,
+    )
+
+    harness.registry = harness.build_registry()
+
+    harness.registry.start()
+
+    harness.say(CHAT_A, ALICE, EXPLODING_QUESTION)
+
+    died_out_of_settle = False
+
+    try:
+        await harness.settle()
+    except ProcessLevelFailure:
+        died_out_of_settle = True
+
+    assert exploding.explosions == 1
+
+    observed = f"raised_out_of_settle={died_out_of_settle}"
+
+    assert harness.registry.failed_chat_ids() == (CHAT_A,), observed
+
+    actor_a = harness.registry.actor_for(CHAT_A)
+
+    assert actor_a is not None
+
+    assert not actor_a.is_running()
+
+    with contextlib.suppress(ProcessLevelFailure):
+        await harness.aclose()
