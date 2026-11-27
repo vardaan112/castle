@@ -243,6 +243,15 @@ def chat_ids_of(timeline: Timeline) -> dict[str, ChatId]:
     return mapped
 
 
+ROUNDS_BEFORE_WAITING = 50
+"""How many rounds of no progress go by before any real time is spent.
+
+The loop is cheap and the wait is not. Letting the wait fire on every busy round took `sim-ci`
+from under two minutes to over ten, because most busy rounds are chats the loop can still drive.
+Spinning fifty cheap rounds first costs nothing measurable and leaves the wait for the case it
+was written for: a chat that has stopped moving because something off the loop holds it.
+"""
+
 OFF_LOOP_WAIT_SECONDS = 0.01
 
 OFF_LOOP_WAIT_LIMIT = 200
@@ -271,6 +280,13 @@ async def _wait_for_off_loop_work(registry: ActorRegistry, waits_spent: int) -> 
     crash sweep spent so long waiting that it collapsed: a cap generous enough to hide a hang is a
     cap that turns a slow machine into a broken one.
 
+    A busy chat qualifies whatever its task count says. The first version skipped chats with a
+    live task, on the reasoning that a task is work the loop can drive -- but CI then failed with
+    a **delivery** task live and nothing moving, because that task was itself waiting on the store
+    running an append on a thread. `run_until_idle` has already drained everything the loop can
+    do by this point, so a chat still not quiet with no timer due is waiting on something the loop
+    cannot reach, whether or not it has a task of its own.
+
     Args:
         registry: The actors to check.
         waits_spent: How many waits this drain has already spent.
@@ -291,9 +307,6 @@ async def _wait_for_off_loop_work(registry: ActorRegistry, waits_spent: int) -> 
             continue
 
         if one_actor.quiet():
-            continue
-
-        if one_actor.live_task_count() > 0:
             continue
 
         await _REAL_CLOCK.sleep(OFF_LOOP_WAIT_SECONDS)
@@ -332,10 +345,11 @@ async def settle_until_quiet(clock: FakeClock, registry: ActorRegistry) -> bool:
 
         rounds = rounds + 1
 
-        waited_for_work_off_the_loop = await _wait_for_off_loop_work(registry, waits_spent)
+        if rounds % ROUNDS_BEFORE_WAITING == 0:
+            waited_for_work_off_the_loop = await _wait_for_off_loop_work(registry, waits_spent)
 
-        if waited_for_work_off_the_loop:
-            waits_spent = waits_spent + 1
+            if waited_for_work_off_the_loop:
+                waits_spent = waits_spent + 1
 
         everything_is_quiet = True
 

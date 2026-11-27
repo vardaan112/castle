@@ -29,6 +29,7 @@ from chatagent.domain.events import Event, dump_event, parse_event
 from chatagent.domain.ids import ChatId, make_chat_id
 from chatagent.ports.event_store import (
     ConcurrencyError,
+    DuplicateEventError,
     EventStoreError,
     StoredEvent,
 )
@@ -149,6 +150,12 @@ class RedpandaEventStore:
 
         self._subscribers: list[asyncio.Queue[StoredEvent]] = []
 
+        self._event_ids_held: set[str] = set()
+
+        for one_chat in events_by_chat.values():
+            for one_stored in one_chat:
+                self._event_ids_held.add(str(one_stored.event.event_id))
+
         self._closed = False
 
     @classmethod
@@ -201,6 +208,7 @@ class RedpandaEventStore:
 
         Raises:
             ConcurrencyError: If the chat has moved past `expected_version`.
+            DuplicateEventError: If any event id is one this store already holds.
             EventStoreError: If the store is closed.
         """
         self._refuse_when_closed()
@@ -211,6 +219,8 @@ class RedpandaEventStore:
 
         if len(already) != expected_version:
             raise ConcurrencyError(expected_version, len(already))
+
+        self._refuse_an_id_already_held(events)
 
         held = self._events_by_chat.setdefault(key, [])
 
@@ -227,9 +237,37 @@ class RedpandaEventStore:
 
             held.append(stored)
 
+            self._event_ids_held.add(str(one_event.event_id))
+
             self._tell_subscribers(stored)
 
         return version
+
+    def _refuse_an_id_already_held(self, events: Sequence[Event]) -> None:
+        """Refuse a batch carrying an event id this store already holds, or that repeats itself.
+
+        An event id is how a retry is told from a new event, so a store that accepts the same id
+        twice has lost the only thing that makes an append safe to repeat. Kafka will happily take
+        both, which is why the check is here rather than left to the broker.
+
+        Args:
+            events: The batch about to be appended.
+
+        Raises:
+            DuplicateEventError: On the first id that is not new.
+        """
+        in_this_batch: set[str] = set()
+
+        for one_event in events:
+            one_id = str(one_event.event_id)
+
+            if one_id in self._event_ids_held:
+                raise DuplicateEventError(one_event.event_id)
+
+            if one_id in in_this_batch:
+                raise DuplicateEventError(one_event.event_id)
+
+            in_this_batch.add(one_id)
 
     async def read(self, chat_id: ChatId, after: int = 0) -> list[StoredEvent]:
         """Return one chat's events after a version, oldest first.
