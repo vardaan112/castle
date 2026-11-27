@@ -35,6 +35,7 @@ __all__ = [
     "FAST_TAKE_SECONDS",
     "FAST_TAKE_TEXT",
     "MEDIUM_SECONDS",
+    "NORMAL_SPEED",
     "QUICK_SECONDS",
     "FakeWorkerRunner",
     "LiveRun",
@@ -69,6 +70,8 @@ DURATION_BY_COST_CLASS: Mapping[CostClass, float] = {
     "medium": MEDIUM_SECONDS,
     "deep": DEEP_SECONDS,
 }
+
+NORMAL_SPEED = 1.0
 
 STEER_BOUNDARIES = 4
 """How many chunks a run is divided into, and so how many chances it has to take an amendment.
@@ -143,12 +146,17 @@ class FakeWorkerRunner:
         ids: IdGen,
         durations: Mapping[str, float] | None = None,
         failures: Mapping[str, tuple[ScriptedFailure, ...]] | None = None,
+        speed: float = NORMAL_SPEED,
     ) -> None:
         """Start a runner with optional per-question durations and failure scripts.
 
         Args:
             clock: The only place time is spent.
             ids: Where each answer's model call id comes from.
+            speed: What every duration is multiplied by. A real clock needs this: the cost
+                classes are written in the seconds a real answer takes, and `deep` at 180 of them
+                is not a demo anybody watches. The simulation leaves it at one, because a virtual
+                clock spends 180 seconds instantly.
             durations: Seconds to spend, keyed by the question. A question not named here spends
                 its cost class's default.
             failures: The failures to script, keyed by the question. The nth entry is the nth
@@ -162,6 +170,8 @@ class FakeWorkerRunner:
 
         if durations is not None:
             self._durations = durations
+
+        self._speed = speed
 
         self._failures: Mapping[str, tuple[ScriptedFailure, ...]] = {}
 
@@ -199,7 +209,7 @@ class FakeWorkerRunner:
 
         question = start.spec.question
 
-        duration = self._duration_for(question, start.spec.cost_class)
+        duration = self._duration_for(question, start.spec.cost_class) * self._speed
 
         self._live_runs[start.worker_id] = LiveRun(
             spec=start.spec, revision=start.revision, chunks_left=STEER_BOUNDARIES

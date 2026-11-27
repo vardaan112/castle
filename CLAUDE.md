@@ -164,7 +164,7 @@ no `open`/`print`/`input`. Its imports are an **allow-list**: only `__future__`,
 ## Import layering
 
 `domain` imports nothing else from the project. `ports` imports only `domain`. Everything depends
-inward. Only `app` and `cli` wire adapters. Eight `lint-imports` contracts in `pyproject.toml`:
+inward. `app` holds the composition root and `cli` drives it. Eight contracts in `pyproject.toml`:
 
 | Contract | Rule |
 | --- | --- |
@@ -175,7 +175,7 @@ inward. Only `app` and `cli` wire adapters. Eight `lint-imports` contracts in `p
 | adapters stay at the edge | `adapters` imports no intake, workers, actor, outbox, app, cli |
 | only the actor appends events | `intake`, `workers`, `outbox`, `app`, `cli` import no `ports.event_store` |
 | only the outbox posts | `intake`, `workers` import no `ports.gateway` |
-| everything else depends inward | layers `app \| cli` > `actor` > `intake \| workers \| outbox` > `ports` > `domain`; no outward or sibling imports |
+| everything else depends inward | layers `cli` > `app` > `sim` > `actor` > `intake \| workers \| outbox` > `ports` > `domain`; no outward or sibling imports |
 
 Every subpackage must be named by a contract, and "domain is pure (project)" must forbid `domain`
 importing every other; `test_conventions.py` reads `pyproject.toml` and fails when one escapes. A

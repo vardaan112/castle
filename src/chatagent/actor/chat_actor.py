@@ -645,6 +645,48 @@ class ChatActor:
 
             await self._step(actor_input)
 
+    def step_in_progress(self) -> bool:
+        """Report whether a step is half done, which `quiet` treats as live work.
+
+        Returns:
+            Whether a step is in progress.
+        """
+        return self._step_in_progress
+
+    def inbox_size(self) -> int:
+        """Report how many inputs are waiting, which `quiet` treats as live work.
+
+        Returns:
+            The queue depth.
+        """
+        return self._inbox.qsize()
+
+    def worker_task_count(self) -> int:
+        """Report how many worker tasks are live.
+
+        Returns:
+            The count.
+        """
+        return len(self._worker_tasks)
+
+    def intake_task_count(self) -> int:
+        """Report how many intake tasks are live.
+
+        Returns:
+            The count.
+        """
+        return len(self._intake_tasks)
+
+    def delivery_is_live(self) -> bool:
+        """Report whether a delivery task is in flight.
+
+        Returns:
+            Whether the outbox is posting.
+        """
+        delivery_is_running = self._delivery_task is not None
+
+        return delivery_is_running
+
     def quiet(self) -> bool:
         """Report whether this actor has nothing left that could run without time passing.
 

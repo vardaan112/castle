@@ -2612,3 +2612,42 @@ async def test_steering_a_run_pushes_its_hedge_back_so_the_run_is_left_to_finish
     assert len(steered) == 1, "the steer never landed, so this test proves nothing"
 
     assert hedged == [], "the steer did not push the hedge back"
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_actor_reports_nothing_in_flight() -> None:
+    """The accessors `quiet` decides by, read one at a time.
+
+    They exist because "not quiet" is not a diagnosis. A crash sweep on CI reported chats that
+    were not quiet with **no pending timers**, which rules out a worker sleeping on the clock, and
+    telling a stuck worker from a stuck delivery needs the counts separately.
+    """
+    parts = build_parts()
+
+    actor = build_actor(parts)
+
+    assert not actor.step_in_progress()
+
+    assert actor.inbox_size() == 0
+
+    assert actor.worker_task_count() == 0
+
+    assert actor.intake_task_count() == 0
+
+    assert not actor.delivery_is_live()
+
+    assert actor.quiet()
+
+
+@pytest.mark.asyncio
+async def test_an_actor_with_a_queued_input_reports_its_inbox() -> None:
+    """An input that has not been picked up yet is live work, and the inbox is where it shows."""
+    parts = build_parts()
+
+    actor = build_actor(parts)
+
+    say(parts, actor, ALICE, LAST_YEAR)
+
+    assert actor.inbox_size() > 0
+
+    assert not actor.quiet()

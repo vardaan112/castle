@@ -274,7 +274,7 @@ def build_collaborators(
     if settings.mode == "fake":
         fake_intake = OracleIntake(ids, NO_NOISE, None)
 
-        fake_workers = FakeWorkerRunner(clock, ids, NO_DURATIONS, NO_FAILURES)
+        fake_workers = FakeWorkerRunner(clock, ids, NO_DURATIONS, NO_FAILURES, settings.fake_speed)
 
         fake_collaborators = ChatCollaborators(
             intake=fake_intake, workers=fake_workers, slots=slots, debouncer=debouncer

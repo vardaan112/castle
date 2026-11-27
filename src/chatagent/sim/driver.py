@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
-from chatagent.actor.chat_actor import WorkerRunner
+from chatagent.actor.chat_actor import ChatActor, WorkerRunner
 from chatagent.actor.decide import ActorConfig
 from chatagent.actor.registry import ActorRegistry, ChatCollaborators, WindowedDebouncer
 from chatagent.actor.slots import SimpleSlotManager
@@ -300,6 +300,36 @@ async def settle_until_quiet(clock: FakeClock, registry: ActorRegistry) -> bool:
     return False
 
 
+def describe_one_busy_chat(chat_id: ChatId, actor: ChatActor) -> str:
+    """Return why one chat is not quiet, in the terms `quiet` itself decides by.
+
+    "not quiet" was the first thing this said and it was not enough. CI showed chats not quiet
+    with **no pending timers**, which rules out a worker sleeping on the clock and means a task is
+    waiting on something that is not time, so which kind of task it is decides where to look.
+
+    Args:
+        chat_id: The chat.
+        actor: Its actor.
+
+    Returns:
+        One short description.
+    """
+    states: list[str] = []
+
+    for one_request in actor.state.requests.values():
+        states.append(str(one_request.state.value))
+
+    joined_states = "/".join(sorted(states))
+
+    described = (
+        f"{chat_id}[step={actor.step_in_progress()} inbox={actor.inbox_size()} "
+        f"workers={actor.worker_task_count()} intakes={actor.intake_task_count()} "
+        f"delivery={actor.delivery_is_live()} requests={joined_states}]"
+    )
+
+    return described
+
+
 def describe_busy_chats(registry: ActorRegistry) -> str:
     """Return which chats were still not quiet when settling gave up, and what they held.
 
@@ -325,7 +355,7 @@ def describe_busy_chats(registry: ActorRegistry) -> str:
         if one_actor.quiet():
             continue
 
-        described.append(f"{one_chat_id}:not-quiet")
+        described.append(describe_one_busy_chat(one_chat_id, one_actor))
 
     if len(described) == 0:
         return "none"

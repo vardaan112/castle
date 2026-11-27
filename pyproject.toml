@@ -177,7 +177,8 @@ forbidden_modules = [
 name = "everything else depends inward"
 type = "layers"
 layers = [
-    "chatagent.app | chatagent.cli",
+    "chatagent.cli",
+    "chatagent.app",
     "chatagent.sim",
     "chatagent.actor",
     "chatagent.intake | chatagent.workers | chatagent.outbox",
