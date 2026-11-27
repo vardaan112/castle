@@ -256,8 +256,12 @@ OFF_LOOP_WAIT_SECONDS = 0.01
 
 OFF_LOOP_WAIT_LIMIT = 200
 
+OFF_LOOP_WAIT_CEILING = 3000
 
-async def _wait_for_off_loop_work(registry: ActorRegistry, waits_spent: int) -> bool:
+NO_PROGRESS_YET = 0
+
+
+async def _wait_for_off_loop_work(registry: ActorRegistry) -> bool:
     """Spend a little **real** time when a chat is busy and the virtual clock has nothing to fire.
 
     This is the state CI kept failing in: a step marked half done with no worker, intake or
@@ -274,11 +278,15 @@ async def _wait_for_off_loop_work(registry: ActorRegistry, waits_spent: int) -> 
     about taking time from a clock is for, and the number of waits is capped so a genuine hang
     still fails rather than waiting forever.
 
-    The cap is deliberately small. It only has to cover one `append` on a thread, which is tens of
-    milliseconds even on a loaded machine, and the budget here is two seconds. It was twenty, and
-    on a CI runner that ran the rest of the suite three and a half times slower than usual the
-    crash sweep spent so long waiting that it collapsed: a cap generous enough to hide a hang is a
-    cap that turns a slow machine into a broken one.
+    **The cap counts fruitless waits, not wall time, and that is the whole point.** A wall-clock
+    budget was tried at two seconds and at twenty and broke the sweep at each end: two was not
+    enough for a loaded CI runner, which truncated runs so the crash never reached its chosen
+    append and the sweep reported almost nothing crashing; twenty was generous enough that a
+    genuinely stuck run spent the suite's whole timeout waiting. A budget that must be both big
+    enough for the slowest machine and small enough to catch a hang cannot exist. So the caller
+    resets the count whenever the wait bought progress -- see ``settle_until_quiet`` -- and a slow
+    machine simply takes more waits, each of which is paid for. Only a run making no progress at
+    all spends the cap down, which is what a hang looks like.
 
     A busy chat qualifies whatever its task count says. The first version skipped chats with a
     live task, on the reasoning that a task is work the loop can drive -- but CI then failed with
@@ -289,14 +297,10 @@ async def _wait_for_off_loop_work(registry: ActorRegistry, waits_spent: int) -> 
 
     Args:
         registry: The actors to check.
-        waits_spent: How many waits this drain has already spent.
 
     Returns:
         Whether a wait was spent.
     """
-    if waits_spent >= OFF_LOOP_WAIT_LIMIT:
-        return False
-
     for one_chat_id in registry.chat_ids():
         one_actor = registry.actor_for(one_chat_id)
 
@@ -316,6 +320,32 @@ async def _wait_for_off_loop_work(registry: ActorRegistry, waits_spent: int) -> 
     return False
 
 
+def _progress_so_far(registry: ActorRegistry) -> int:
+    """Return a number that rises whenever any chat applies another event.
+
+    It is what tells a wait that bought something from a wait that bought nothing, so the drain can
+    cap fruitless waiting without capping a slow machine. Versions count events applied, so the sum
+    over every chat only ever rises while the run is still moving.
+
+    Args:
+        registry: The actors to measure.
+
+    Returns:
+        The total of every chat's version.
+    """
+    total = NO_PROGRESS_YET
+
+    for one_chat_id in registry.chat_ids():
+        one_actor = registry.actor_for(one_chat_id)
+
+        if one_actor is None:
+            continue
+
+        total = total + one_actor.version
+
+    return total
+
+
 async def settle_until_quiet(clock: FakeClock, registry: ActorRegistry) -> bool:
     """Advance time until every chat has nothing left to do.
 
@@ -329,6 +359,8 @@ async def settle_until_quiet(clock: FakeClock, registry: ActorRegistry) -> bool:
     rounds = 0
 
     waits_spent = 0
+
+    waits_paid = 0
 
     while rounds < DRAIN_ROUND_LIMIT:
         due_at = clock.next_due_at()
@@ -346,10 +378,24 @@ async def settle_until_quiet(clock: FakeClock, registry: ActorRegistry) -> bool:
         rounds = rounds + 1
 
         if rounds % ROUNDS_BEFORE_WAITING == 0:
-            waited_for_work_off_the_loop = await _wait_for_off_loop_work(registry, waits_spent)
+            fruitless_waiting_is_spent = waits_spent >= OFF_LOOP_WAIT_LIMIT
 
-            if waited_for_work_off_the_loop:
-                waits_spent = waits_spent + 1
+            all_waiting_is_spent = waits_paid >= OFF_LOOP_WAIT_CEILING
+
+            if not fruitless_waiting_is_spent and not all_waiting_is_spent:
+                progress_before = _progress_so_far(registry)
+
+                waited_for_work_off_the_loop = await _wait_for_off_loop_work(registry)
+
+                if waited_for_work_off_the_loop:
+                    waits_paid = waits_paid + 1
+
+                    progress_after = _progress_so_far(registry)
+
+                    if progress_after > progress_before:
+                        waits_spent = NO_PROGRESS_YET
+                    else:
+                        waits_spent = waits_spent + 1
 
         everything_is_quiet = True
 
