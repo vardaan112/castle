@@ -218,7 +218,7 @@ FAKE_ETF_TICKERS = tuple(sorted(_ETF_HOLDING_WEIGHTS))
 _PORTFOLIO_SHARES: dict[str, tuple[tuple[str, float], ...]] = {
     "alice": (("NVDA", 40.0), ("AAPL", 25.0), ("QQQ", 10.0)),
     "bob": (("AMD", 150.0), ("INTC", 200.0), ("SPY", 12.0)),
-    "carol": (("MSFT", 30.0), ("TSM", 60.0), ("NVDA", 5.0)),
+    "carol": (("MSFT", 30.0), ("TSM", 60.0), ("NVDA", 5.0), ("QQQ", 18.0)),
 }
 
 

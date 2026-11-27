@@ -7,8 +7,8 @@ building an `ActorRegistry` is such a path.
 
 Two modes. `fake` is the simulation's own fakes driven by a `RealClock`, so a person can watch a
 demo at human speed with no API key and no network; `CASTLE_FAKE_SPEED` scales the fake worker's
-durations. `real` is the Anthropic classifier and the model-backed worker, with the Massive market
-when its key is present and `FakeMarket` otherwise.
+durations. `real` is the Anthropic classifier and the model-backed worker. The market is
+Massive when `MASSIVE_API_KEY` is present and `FakeMarket` otherwise.
 
 The slot manager is `PriorityScheduler`, not `SimpleSlotManager`. Part 7.1 built the priority
 queue, aging and shortest-job-first and part A4 found that nothing in `src/` ever constructed it,
@@ -31,6 +31,7 @@ from chatagent.adapters.gateway_web import WebGateway
 from chatagent.adapters.ids_fake import SeededIdGen
 from chatagent.adapters.ids_real import UuidGen
 from chatagent.adapters.market_fake import FakeMarket, FakePortfolios
+from chatagent.adapters.market_massive import MassiveMarket
 from chatagent.adapters.model_anthropic import AnthropicModelClient
 from chatagent.adapters.store_memory import MemoryEventStore
 from chatagent.adapters.store_sqlite import SqliteEventStore
@@ -264,18 +265,25 @@ async def build_store(settings: Settings) -> OpenedStore:
     return in_memory
 
 
-def build_market(settings: Settings) -> MarketData:
-    """Return the market data source.
+def build_market(settings: Settings, clock: Clock) -> MarketData:
+    """Return the market data source: Massive when its key is present, the fixture otherwise.
 
-    `FakeMarket` for now in both modes. Part 11.1 adds the Massive adapter and this is the one
-    line that chooses it, keyed on whether its API key is present.
+    One line decides this, so there is one place to look when an answer quotes a number nobody
+    expected. The fixture is not a lesser fallback: every scenario, golden and simulation runs on
+    it, so a run with no key still answers every question the demo asks.
 
     Args:
-        settings: The run's settings.
+        settings: The run's settings, whose `massive_api_key` decides this.
+        clock: The clock a backoff spends while the real source is throttling.
 
     Returns:
         The market.
     """
+    if settings.massive_api_key.strip() != "":
+        live: MarketData = MassiveMarket(settings.massive_api_key, clock)
+
+        return live
+
     fake: MarketData = FakeMarket()
 
     return fake
@@ -326,7 +334,7 @@ def build_collaborators(
 
     real_intake = ModelBackedIntake(real_runner)
 
-    market = build_market(settings)
+    market = build_market(settings, clock)
 
     worker = Worker(
         model,

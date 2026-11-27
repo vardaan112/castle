@@ -13,7 +13,7 @@ deep-copy, and a shared default would hand every process the same object anyway.
 
 from typing import Literal
 
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from chatagent.domain.policy import OutboxConfig
@@ -51,6 +51,16 @@ class Settings(BaseSettings):
     fake_speed: float = Field(default=DEFAULT_FAKE_SPEED, gt=0.0)
 
     api_key: str = ""
+
+    massive_api_key: str = Field(
+        default="", validation_alias=AliasChoices("CASTLE_MASSIVE_API_KEY", "MASSIVE_API_KEY")
+    )
+    """The Massive key, read from `MASSIVE_API_KEY` as well as the prefixed name.
+
+    The service's own variable is what a reader will already have exported, and insisting on
+    `CASTLE_MASSIVE_API_KEY` would mean a key present in the environment silently not being used,
+    which reads as "the market data is wrong" rather than as "the key was not found".
+    """
 
     outbox: OutboxConfig = Field(default_factory=OutboxConfig)
 

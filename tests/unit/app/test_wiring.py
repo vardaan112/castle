@@ -229,9 +229,15 @@ async def test_the_store_choice_follows_the_setting(tmp_path: pathlib.Path) -> N
     await on_disk.aclose()
 
 
-def test_the_market_is_the_fixture_until_part_11_1_lands() -> None:
-    """One line chooses the market, so there is one place for the Massive adapter to go."""
-    chosen = build_market(Settings(mode="fake", store="memory"))
+def test_the_market_is_the_fixture_when_no_massive_key_is_set() -> None:
+    """With no key the fixture answers, so a run with nothing exported still works.
+
+    Part 11.1 has landed, so this is no longer "until the adapter exists": the choice is real, and
+    `tests/unit/adapters/test_portfolio_lookthrough.py` holds the other half of it.
+    """
+    settings = Settings(mode="fake", store="memory", massive_api_key="")
+
+    chosen = build_market(settings, RealClock())
 
     assert isinstance(chosen, FakeMarket)
 
