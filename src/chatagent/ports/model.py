@@ -41,8 +41,10 @@ __all__ = [
     "ModelResponse",
     "ModelTimeoutError",
     "RateLimitedError",
+    "RedactedThinkingBlock",
     "ServerError",
     "TextBlock",
+    "ThinkingBlock",
     "ToolChoice",
     "ToolResultBlock",
     "ToolSpec",
@@ -138,6 +140,32 @@ class ToolUseBlock(BaseModel):
     input: JsonValue
 
 
+class ThinkingBlock(BaseModel):
+    """The model's own reasoning, which goes back to the model and nowhere else.
+
+    ``signature`` is the provider's proof that it wrote the block, and a turn that hands the
+    pair back altered is refused, so neither field is ever rewritten on this side.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    type: Literal["thinking"] = "thinking"
+
+    thinking: str
+
+    signature: str
+
+
+class RedactedThinkingBlock(BaseModel):
+    """Reasoning the provider encrypted, carried back unread so a tool loop keeps its place."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    type: Literal["redacted_thinking"] = "redacted_thinking"
+
+    data: str
+
+
 class ToolResultBlock(BaseModel):
     """What a tool returned, handed back to the model under the id it asked with."""
 
@@ -152,16 +180,20 @@ class ToolResultBlock(BaseModel):
     is_error: bool
 
 
-ContentBlock = Annotated[TextBlock | ToolUseBlock | ToolResultBlock, Field(discriminator="type")]
+ContentBlock = Annotated[
+    TextBlock | ToolUseBlock | ToolResultBlock | ThinkingBlock | RedactedThinkingBlock,
+    Field(discriminator="type"),
+]
 """One block of model content, told apart by its ``type`` key rather than by its shape.
 
 The discriminator is the house idiom from ``domain/events.py`` and it is load-bearing rather than
 decoration. A bare union resolves a payload by trying each arm, so a block with **no** ``type`` key
-at all is accepted and matched on field shape instead of being refused — measured, and today
-harmless only because the three arms happen to have disjoint required fields and the only writer is
-``model_dump_json``, which always emits ``type``. Add a fourth arm whose required fields duplicate
-an existing one's and a payload silently resolves to whichever pydantic prefers. A hand-written
-``tests/golden/*.jsonl`` is the plausible source of a ``type``-less block.
+at all is accepted and matched on field shape instead of being refused — measured, and harmless
+only while no two arms share their required fields, which five arms no longer make obvious. A
+hand-written ``tests/golden/*.jsonl`` is the plausible source of a ``type``-less block.
+
+The two thinking arms are the model's own reasoning, and they are here so a tool loop can hand a
+turn back exactly as it arrived, which the provider requires. Nothing else reads them.
 """
 
 CONTENT_BLOCK_ADAPTER: TypeAdapter[ContentBlock] = TypeAdapter(ContentBlock)

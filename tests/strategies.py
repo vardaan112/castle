@@ -126,7 +126,9 @@ from chatagent.ports.model import (
     ModelRequest,
     ModelResponse,
     NamedToolChoice,
+    RedactedThinkingBlock,
     TextBlock,
+    ThinkingBlock,
     ToolChoice,
     ToolResultBlock,
     ToolSpec,
@@ -154,6 +156,7 @@ from tests.builders import (
     make_post_failed,
     make_post_intended,
     make_reaction,
+    make_redacted_thinking_block,
     make_request,
     make_request_amended,
     make_request_cancelled,
@@ -164,6 +167,7 @@ from tests.builders import (
     make_result_discarded,
     make_result_ready,
     make_text_block,
+    make_thinking_block,
     make_tool_called,
     make_tool_result_block,
     make_tool_spec,
@@ -1572,6 +1576,28 @@ def draw_text_block(draw: st.DrawFn) -> TextBlock:
 
 
 @st.composite
+def draw_thinking_block(draw: st.DrawFn) -> ThinkingBlock:
+    """Draw one block of the model's own reasoning, with the signature it arrived with."""
+    thinking = draw(MODEL_TEXTS)
+
+    signature = draw(BLOCK_IDS)
+
+    block = make_thinking_block(thinking=thinking, signature=signature)
+
+    return block
+
+
+@st.composite
+def draw_redacted_thinking_block(draw: st.DrawFn) -> RedactedThinkingBlock:
+    """Draw one block of reasoning the provider encrypted on its way out."""
+    data = draw(BLOCK_IDS)
+
+    block = make_redacted_thinking_block(data=data)
+
+    return block
+
+
+@st.composite
 def draw_tool_use_block(draw: st.DrawFn) -> ToolUseBlock:
     """Draw the model asking for one tool, with arbitrary JSON arguments."""
     block_id = draw(BLOCK_IDS)
@@ -1605,9 +1631,23 @@ TOOL_USE_BLOCKS: SearchStrategy[ToolUseBlock] = draw_tool_use_block()
 
 TOOL_RESULT_BLOCKS: SearchStrategy[ToolResultBlock] = draw_tool_result_block()
 
+THINKING_BLOCKS: SearchStrategy[ThinkingBlock] = draw_thinking_block()
+
+REDACTED_THINKING_BLOCKS: SearchStrategy[RedactedThinkingBlock] = draw_redacted_thinking_block()
+
 CONTENT_BLOCKS: SearchStrategy[ContentBlock] = st.one_of(
-    TEXT_BLOCKS, TOOL_USE_BLOCKS, TOOL_RESULT_BLOCKS
+    TEXT_BLOCKS,
+    TOOL_USE_BLOCKS,
+    TOOL_RESULT_BLOCKS,
+    THINKING_BLOCKS,
+    REDACTED_THINKING_BLOCKS,
 )
+"""Every arm of the port's `ContentBlock` union, so a property over blocks sees all five.
+
+The two thinking arms were added on 2026-11-27 with the arms themselves. Leaving them out would
+have meant the round-trip property never drew one, which is the gap the A3 agent flagged and could
+not close from the files it owned.
+"""
 
 
 @st.composite

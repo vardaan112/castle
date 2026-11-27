@@ -217,7 +217,6 @@ REQUIRED_MODULE_NAMES = [
     "chatagent.ports.model",
     "chatagent.workers",
     "chatagent.workers.cache",
-    "chatagent.workers.scheduler",
     "chatagent.workers.tools",
     "chatagent.workers.worker",
 ]

@@ -2629,12 +2629,7 @@ def test_the_adapter_coverage_check_matches_a_whole_package_glob() -> None:
     assert omitted_names == []
 
 
-LEDGER_LITERALS_NOT_IN_THE_TREE: dict[str, str] = {
-    "Updated #<n>: \u2026": (
-        "a paraphrase of the shape a member sees, not a string the code holds: the code keeps "
-        "STATUS_UPDATED_PREFIX and interpolates the revision and the question around it"
-    ),
-}
+LEDGER_LITERALS_NOT_IN_THE_TREE: dict[str, str] = {}
 """Literals a live ledger row quotes that the tree is not expected to hold verbatim.
 
 A row may describe the *shape* a member sees rather than quote a constant. Those are exempt only
@@ -2814,16 +2809,9 @@ LEDGER_IDENTIFIER_SHAPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-
 
 LEDGER_NAMES_NOT_IN_THE_TREE: dict[str, str] = {
     "SystemExit": "a builtin exception, named by the row about a worker raising one",
-    "pytest_runtest_teardown(trylast=True)": "pytest's own hook, named as the exit for a limit",
     "object.__setattr__": "a standard library escape hatch the row names as a hazard",
     "operator.attrgetter": "a standard library indirection the ast scanner cannot see",
-    "asyncio.Lock.acquire": "a standard library method whose fast path the row reasons about",
-    "_get_loop()": "an asyncio internal the row names to explain why a limit is false",
-    "current_task() is None": "an asyncio call inside a condition the row quotes",
-    "gc.collect()": "a standard library call used in one of the row's measurements",
-    "sqlite3.DatabaseError": "a standard library exception this adapter lets through untyped",
-    "__del__": "a dunder the fix column proposes and the build deliberately does not write",
-    "split_to_budget": "the public name a limit row proposes for a module not written yet",
+    "anthropic._base_client": "the provider SDK's own module, named by the debug-logging row",
 }
 
 

@@ -65,7 +65,9 @@ from tests.builders import (
     make_model_response,
     make_named_tool_choice,
     make_recorded_call,
+    make_redacted_thinking_block,
     make_text_block,
+    make_thinking_block,
     make_tool_spec,
 )
 
@@ -437,6 +439,50 @@ async def test_a_saved_recording_loads_back_to_the_same_calls() -> None:
     loaded_calls = parse_recorded_calls(saved_text)
 
     assert list(loaded_calls) == list(sink)
+
+
+async def test_a_recording_keeps_the_model_s_thinking_and_replays_it() -> None:
+    """A recording is the one place reasoning is kept, so it survives the JSONL and comes back.
+
+    The chat never sees a thinking block, but a replay has to: a transcript that dropped the
+    reasoning would replay a turn the provider never answered and a tool loop never saw.
+    """
+    thinking_block = make_thinking_block(thinking="NVDA is the ticker", signature="sig_7")
+
+    redacted_block = make_redacted_thinking_block(data="EncRypTeD")
+
+    answer_block = make_text_block(text="out loud")
+
+    reasoned_response = make_model_response(
+        stop_reason="end_turn",
+        content=(thinking_block, redacted_block, answer_block),
+        input_tokens=11,
+        output_tokens=7,
+    )
+
+    steps: tuple[ScriptStep, ...] = (reasoned_response,)
+
+    scripted = ScriptedModel(steps)
+
+    sink: list[RecordedCall] = []
+
+    recorder = recorder_over(scripted, sink)
+
+    request = plain_request("what is NVDA worth?")
+
+    await recorder.create(request)
+
+    saved_text = dump_recorded_calls(sink)
+
+    assert "sig_7" in saved_text
+
+    assert "EncRypTeD" in saved_text
+
+    replaying = replayed_from(sink)
+
+    replayed_response = await replaying.create(request)
+
+    assert replayed_response.content == (thinking_block, redacted_block, answer_block)
 
 
 def test_an_empty_recording_round_trips_as_an_empty_recording() -> None:

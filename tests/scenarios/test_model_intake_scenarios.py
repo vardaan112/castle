@@ -198,7 +198,8 @@ CLARIFY_THEN_ANSWER = ModelScenario(
     name="clarify_then_answer",
     steps=(
         At(t_seconds=0.0, user="alice", text=QQQ_TODAY, label="q1"),
-        At(t_seconds=5.0, user="alice", text=BARE_REFERENCE, label="pointing"),
+        At(t_seconds=0.5, user="alice", text=DEEP_NVDA, label="q2"),
+        At(t_seconds=1.0, user="alice", text=BARE_REFERENCE, label="pointing"),
         At(t_seconds=10.0, user="alice", text=NAMED_THE_ONE, label="answer"),
     ),
     answers=(
@@ -232,9 +233,19 @@ CLARIFY_THEN_ANSWER = ModelScenario(
             cost_class="quick",
             confidence="high",
         ),
+        ScriptedAnswer(
+            when_text_holds=DEEP_NVDA,
+            kind="new",
+            target=None,
+            standalone_question=DEEP_NVDA,
+            tickers=("NVDA",),
+            depends_on=(),
+            cost_class="deep",
+            confidence="high",
+        ),
     ),
 )
-"""Alice says only "that one", is asked which, and answers.
+"""Alice says only "that one" with two of her questions live, is asked which, and answers.
 
 What it shows: validation turns the bare reference into a question rather than a request, the
 answer closes the question and intake runs again over both messages, and the request that comes
@@ -246,7 +257,11 @@ asks the question is validation and nothing else.
 
 CLARIFY_TIMEOUT = ModelScenario(
     name="clarify_timeout",
-    steps=(At(t_seconds=0.0, user="alice", text=BARE_REFERENCE, label="pointing"),),
+    steps=(
+        At(t_seconds=0.0, user="alice", text=QQQ_TODAY, label="q1"),
+        At(t_seconds=0.5, user="alice", text=DEEP_NVDA, label="q2"),
+        At(t_seconds=1.0, user="alice", text=BARE_REFERENCE, label="pointing"),
+    ),
     answers=(
         ScriptedAnswer(
             when_text_holds=BARE_REFERENCE,
@@ -256,6 +271,26 @@ CLARIFY_TIMEOUT = ModelScenario(
             tickers=(),
             depends_on=(),
             cost_class="quick",
+            confidence="high",
+        ),
+        ScriptedAnswer(
+            when_text_holds=QQQ_TODAY,
+            kind="new",
+            target=None,
+            standalone_question=QQQ_TODAY,
+            tickers=("QQQ",),
+            depends_on=(),
+            cost_class="quick",
+            confidence="high",
+        ),
+        ScriptedAnswer(
+            when_text_holds=DEEP_NVDA,
+            kind="new",
+            target=None,
+            standalone_question=DEEP_NVDA,
+            tickers=("NVDA",),
+            depends_on=(),
+            cost_class="deep",
             confidence="high",
         ),
     ),
@@ -523,9 +558,11 @@ async def test_the_clarified_request_quotes_the_message_that_was_queried() -> No
 
     created = events_of_type(run, RequestCreated)
 
-    assert len(created) == 2
+    requests_the_setup_made = 2
 
-    clarified = created[1].request
+    assert len(created) == requests_the_setup_made + 1
+
+    clarified = created[-1].request
 
     assert clarified.spec.question == CLARIFIED_QUESTION
 
@@ -573,7 +610,19 @@ async def test_clarify_timeout_drops_the_question_and_says_so_once() -> None:
 
     assert run.state.open_questions == {}
 
-    assert run.state.request_order == ()
+    setup_request_count = 2
+
+    assert len(run.state.request_order) == setup_request_count, (
+        "the bare reference must become a question rather than a request of its own, so only the "
+        "two questions that made the reference ambiguous may exist"
+    )
+
+    pointing_message_id = run.labels["pointing"]
+
+    for one_request_id in run.state.request_order:
+        one_request = run.state.requests[one_request_id]
+
+        assert one_request.origin_message_id != pointing_message_id
 
 
 async def test_the_timeout_notice_quotes_the_message_and_is_keyed_apart() -> None:

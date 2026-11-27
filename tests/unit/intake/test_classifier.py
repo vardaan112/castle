@@ -39,7 +39,6 @@ from chatagent.domain.requests import MAX_TICKERS, CostClass, Request, RequestSt
 from chatagent.intake.classifier import (
     AMBIGUOUS_TARGET_QUESTION,
     AMENDING_KINDS,
-    BARE_REFERENCE_QUESTION,
     CLASSIFY_MAX_TOKENS,
     CLASSIFY_PROMPT_FILE,
     CLASSIFY_SYSTEM_PROMPT,
@@ -1370,15 +1369,47 @@ def test_a_high_confidence_amend_with_two_plausible_targets_is_never_queried() -
     assert outcome.target_request_id == ALICE_SECOND_ID
 
 
-BARE_REFERENCE_BURSTS = ["that one", "It.", "this", "  the other one  "]
+BARE_REFERENCE_BURSTS = ["that one", "It.", "this", "  the other one  ", "and that one?"]
 
 
 @pytest.mark.parametrize("text", BARE_REFERENCE_BURSTS)
-def test_a_burst_that_is_only_a_reference_and_resolves_nothing_asks_which(text: str) -> None:
-    """There is no question in "that one" and nothing it points at, so neither is invented."""
+def test_a_burst_that_only_points_with_two_live_requests_asks_which(text: str) -> None:
+    """Two of her own and nothing in the words to choose between them, so she is asked which."""
+    state = two_live_requests_of_alices()
+
+    outcome = validate(a_raw_new(question=text), state, burst_of(text), None)
+
+    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+
+
+@pytest.mark.parametrize("text", BARE_REFERENCE_BURSTS)
+def test_a_burst_that_only_points_with_one_live_request_amends_it(text: str) -> None:
+    """One live request of hers is the only thing she can be pointing at, so it is amended."""
     outcome = validate(a_raw_new(question=text), alice_and_bob_state(), burst_of(text), None)
 
-    assert outcome == Clarify(question_text=BARE_REFERENCE_QUESTION)
+    assert isinstance(outcome, IntakeDecision), f"{text!r} was queried rather than resolved"
+
+    assert outcome.kind == "amend"
+
+    assert outcome.target_request_id == ALICE_FIRST_ID
+
+    assert outcome.standalone_question == text
+
+
+@pytest.mark.parametrize("text", BARE_REFERENCE_BURSTS)
+def test_a_burst_that_only_points_at_nothing_live_is_chatter(text: str) -> None:
+    """Nothing of hers is live, so there is nothing to point at and nothing worth asking."""
+    bobs = request_of(request_id=BOB_FIRST_ID, requester=BOB, state=RequestState.RUNNING, seq=0)
+
+    state = scripted_state(requests=(bobs,))
+
+    outcome = validate(a_raw_new(question=text), state, burst_of(text), None)
+
+    assert isinstance(outcome, IntakeDecision), f"{text!r} was queried rather than ignored"
+
+    assert outcome.kind == "chatter"
+
+    assert outcome.target_request_id is None
 
 
 NOT_ONLY_A_REFERENCE = [
@@ -1401,14 +1432,14 @@ def test_a_question_that_merely_contains_a_pronoun_is_answered(text: str) -> Non
 
 
 def test_a_bare_reference_whose_reply_resolved_a_target_is_not_queried() -> None:
-    """A reply names what the words do not, which is exactly a resolvable target."""
+    """A reply names what the words do not, so two live requests are no longer ambiguous."""
     hint = make_request_id(ALICE_FIRST_ID)
 
     outcome = validate(
-        a_raw_new(question="that one"), alice_and_bob_state(), burst_of("that one"), hint
+        a_raw_new(question="that one"), two_live_requests_of_alices(), burst_of("that one"), hint
     )
 
-    assert isinstance(outcome, IntakeDecision)
+    assert isinstance(outcome, IntakeDecision), "a reply-settled reference was queried"
 
     assert outcome.target_request_id == ALICE_FIRST_ID
 
@@ -1417,7 +1448,7 @@ def test_a_bare_reference_amending_the_senders_own_request_is_not_queried() -> N
     """A confident amend that named a live target of hers has resolved what the words did not."""
     raw = raw_decision(
         kind="amend",
-        target_request_id=ALICE_FIRST_ID,
+        target_request_id=ALICE_SECOND_ID,
         standalone_question="that one",
         tickers=(),
         depends_on=(),
@@ -1425,11 +1456,13 @@ def test_a_bare_reference_amending_the_senders_own_request_is_not_queried() -> N
         confidence="high",
     )
 
-    outcome = validate(raw, alice_and_bob_state(), burst_of("that one"), None)
+    outcome = validate(raw, two_live_requests_of_alices(), burst_of("that one"), None)
 
-    assert isinstance(outcome, IntakeDecision)
+    assert isinstance(outcome, IntakeDecision), "a named target was overridden by the state"
 
     assert outcome.kind == "amend"
+
+    assert outcome.target_request_id == ALICE_SECOND_ID
 
 
 def test_a_burst_whose_messages_are_only_a_reference_together_is_not_one() -> None:
@@ -1464,42 +1497,73 @@ def test_an_unreadable_classification_of_a_bare_reference_falls_back_rather_than
     assert fallback_shape(outcome, "that one")
 
 
-def test_a_burst_the_model_read_as_chatter_is_left_alone_even_if_it_is_a_reference() -> None:
-    """A model that says chatter has judged nothing is being asked, so nothing is asked back."""
-    raw = raw_decision(
-        kind="chatter",
-        target_request_id=NO_TARGET,
+def a_reference_read_as(kind: str, confidence: str, target: str) -> RawDecision:
+    """Return one reading of a pointing burst, which is the thing the state is meant to outrank."""
+    built = raw_decision(
+        kind=kind,
+        target_request_id=target,
         standalone_question="",
         tickers=(),
         depends_on=(),
         cost_class="quick",
-        confidence="high",
+        confidence=confidence,
     )
+
+    return built
+
+
+EVERY_READING_OF_A_REFERENCE = [
+    ("chatter", "high", NO_TARGET),
+    ("new", "high", NO_TARGET),
+    ("answer", "high", NO_TARGET),
+    ("amend", "low", NO_TARGET),
+    ("cancel", "low", NO_TARGET),
+    ("amend", "high", NO_TARGET),
+]
+
+
+@pytest.mark.parametrize(("kind", "confidence", "target"), EVERY_READING_OF_A_REFERENCE)
+def test_a_pointing_burst_is_settled_the_same_way_whatever_the_model_read_it_as(
+    kind: str, confidence: str, target: str
+) -> None:
+    """The flip-flop this replaced was one model answering chatter on one run and amend on the next.
+
+    Every reading of "that one" that leaves the target unresolved comes out as the same question,
+    because the sender's two live requests are what decide it and the reading is not.
+    """
+    raw = a_reference_read_as(kind, confidence, target)
+
+    outcome = validate(raw, two_live_requests_of_alices(), burst_of("that one"), None)
+
+    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+
+
+def test_a_chatter_reading_of_a_pointing_burst_amends_her_one_live_request() -> None:
+    """A model that called it chatter judged nothing: one live request of hers still resolves it."""
+    raw = a_reference_read_as("chatter", "high", NO_TARGET)
 
     outcome = validate(raw, alice_and_bob_state(), burst_of("that one"), None)
 
-    assert isinstance(outcome, IntakeDecision), "a chatter burst was queried"
+    assert isinstance(outcome, IntakeDecision), "a pointing burst was queried with one live"
 
-    assert outcome.kind == "chatter"
+    assert outcome.kind == "amend"
+
+    assert outcome.target_request_id == ALICE_FIRST_ID
+
+    assert outcome.standalone_question == "that one"
 
 
-def test_a_burst_the_model_read_as_an_answer_is_left_to_its_own_route() -> None:
-    """An ``answer`` is handled by closing a question, not by asking another one."""
-    raw = raw_decision(
-        kind="answer",
-        target_request_id=NO_TARGET,
-        standalone_question="it",
-        tickers=(),
-        depends_on=(),
-        cost_class="quick",
-        confidence="high",
-    )
+def test_an_answer_reading_of_a_pointing_burst_is_settled_by_the_state_too() -> None:
+    """A real answer never reaches here: rule 3 settles one while a question is open."""
+    raw = a_reference_read_as("answer", "high", NO_TARGET)
 
     outcome = validate(raw, alice_and_bob_state(), burst_of("it"), None)
 
     assert isinstance(outcome, IntakeDecision)
 
-    assert outcome.kind == "answer"
+    assert outcome.kind == "amend"
+
+    assert outcome.target_request_id == ALICE_FIRST_ID
 
 
 def test_a_clarification_with_no_question_cannot_be_built() -> None:
@@ -1508,15 +1572,11 @@ def test_a_clarification_with_no_question_cannot_be_built() -> None:
         Clarify(question_text="")
 
 
-def test_every_clarifying_question_fits_in_the_event_that_records_it() -> None:
+def test_the_clarifying_question_fits_in_the_event_that_records_it() -> None:
     """A question past the event's cap is never asked: the actor drops the whole input instead."""
-    too_long: list[str] = []
+    question_length = len(AMBIGUOUS_TARGET_QUESTION)
 
-    for one_question in (AMBIGUOUS_TARGET_QUESTION, BARE_REFERENCE_QUESTION):
-        if len(one_question) > MAX_CLARIFICATION_QUESTION_LENGTH:
-            too_long.append(one_question)
-
-    assert too_long == [], f"these questions could not be recorded: {too_long}"
+    assert question_length <= MAX_CLARIFICATION_QUESTION_LENGTH
 
 
 def test_a_clarification_longer_than_the_event_allows_cannot_be_built() -> None:
@@ -1536,9 +1596,9 @@ def test_a_clarification_exactly_at_the_cap_is_accepted() -> None:
     assert len(built.question_text) == MAX_CLARIFICATION_QUESTION_LENGTH
 
 
-def test_the_two_clarifying_questions_differ() -> None:
-    """They are shown to a member, so the one they get should say which problem it is."""
-    assert AMBIGUOUS_TARGET_QUESTION != BARE_REFERENCE_QUESTION
+def test_the_clarifying_question_asks_about_the_senders_own_questions() -> None:
+    """One question covers both arms now, so it has to read as "which of yours" either way."""
+    assert AMBIGUOUS_TARGET_QUESTION == "Which of your questions do you mean?"
 
 
 def test_an_amend_naming_a_request_that_is_no_longer_live_becomes_a_new_request() -> None:
@@ -1578,6 +1638,100 @@ def test_a_target_of_none_with_a_hint_uses_the_hint() -> None:
     assert decision.target_request_id == ALICE_FIRST_ID
 
 
+def test_a_low_confidence_amend_whose_reply_settled_a_target_amends_it() -> None:
+    """A reply is the one unambiguous signal intake has, so the model's own doubt cannot undo it."""
+    raw = a_raw_amend(target=NO_TARGET, confidence="low")
+
+    hint = make_request_id(ALICE_SECOND_ID)
+
+    outcome = validate(raw, two_live_requests_of_alices(), burst_of(A_BURST_TEXT), hint)
+
+    assert isinstance(outcome, IntakeDecision), "a reply-settled amend was queried"
+
+    assert outcome.kind == "amend"
+
+    assert outcome.target_request_id == ALICE_SECOND_ID
+
+
+def test_a_low_confidence_cancel_whose_reply_settled_a_target_cancels_it() -> None:
+    """The same for a cancel: she pointed at the request, so the words need not carry it."""
+    raw = a_raw_cancel(target=NO_TARGET, confidence="low")
+
+    hint = make_request_id(ALICE_SECOND_ID)
+
+    outcome = validate(raw, two_live_requests_of_alices(), burst_of(A_BURST_TEXT), hint)
+
+    assert isinstance(outcome, IntakeDecision), "a reply-settled cancel was queried"
+
+    assert outcome.kind == "cancel"
+
+    assert outcome.target_request_id == ALICE_SECOND_ID
+
+
+def test_a_reply_settles_a_pointing_burst_rather_than_the_state() -> None:
+    """Ruling one over ruling two: "that one" plus a reply is not ambiguous at all."""
+    raw = a_raw_amend(target=NO_TARGET, confidence="low")
+
+    hint = make_request_id(ALICE_SECOND_ID)
+
+    outcome = validate(raw, two_live_requests_of_alices(), burst_of("that one"), hint)
+
+    assert isinstance(outcome, IntakeDecision), "a reply-settled pointing burst was queried"
+
+    assert outcome.kind == "amend"
+
+    assert outcome.target_request_id == ALICE_SECOND_ID
+
+
+def test_a_reply_outranks_a_model_target_the_sender_does_not_own() -> None:
+    """The reply names a request of hers, so bob's is neither amended nor made a dependency."""
+    raw = a_raw_amend(target=BOB_FIRST_ID, confidence="high")
+
+    hint = make_request_id(ALICE_FIRST_ID)
+
+    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), hint)
+
+    assert decision.kind == "amend"
+
+    assert decision.target_request_id == ALICE_FIRST_ID
+
+    assert decision.depends_on == frozenset()
+
+
+def test_a_reply_to_someone_elses_request_settles_nothing() -> None:
+    """Bob's work is not something alice can amend, so her reply to it is no signal at all."""
+    raw = a_raw_amend(target=NO_TARGET, confidence="low")
+
+    hint = make_request_id(BOB_FIRST_ID)
+
+    outcome = validate(raw, two_live_requests_of_alices(), burst_of(A_BURST_TEXT), hint)
+
+    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+
+
+def test_a_reply_to_a_request_that_has_finished_settles_nothing() -> None:
+    """A finished request cannot be amended, so the reply falls back to the demotion."""
+    posted = request_of(
+        request_id=ALICE_FIRST_ID, requester=ALICE, state=RequestState.POSTED, seq=0
+    )
+
+    live = request_of(
+        request_id=ALICE_SECOND_ID, requester=ALICE, state=RequestState.RUNNING, seq=1
+    )
+
+    state = scripted_state(requests=(posted, live))
+
+    raw = a_raw_amend(target=NO_TARGET, confidence="low")
+
+    hint = make_request_id(ALICE_FIRST_ID)
+
+    decision = validated(raw, state, burst_of(A_BURST_TEXT), hint)
+
+    assert decision.kind == "new"
+
+    assert decision.target_request_id is None
+
+
 def test_a_target_of_none_with_no_hint_targets_nothing() -> None:
     raw = a_raw_new()
 
@@ -1602,7 +1756,13 @@ def test_a_hint_whose_request_has_since_finished_is_dropped() -> None:
     assert decision.target_request_id is None
 
 
-def test_a_named_target_wins_over_a_hint() -> None:
+def test_a_reply_wins_over_a_named_target() -> None:
+    """A reply is a fact the platform recorded; a named id is the model's copy of it.
+
+    The two disagreeing means one of them misread the burst, and the member pointing at a message
+    is the half that cannot have. On a ``new`` or an ``answer`` the hint still only fills the
+    string ``none``, because there the field is inert either way.
+    """
     alices_second = request_of(
         request_id=ALICE_SECOND_ID, requester=ALICE, state=RequestState.QUEUED, seq=2
     )
@@ -1613,7 +1773,7 @@ def test_a_named_target_wins_over_a_hint() -> None:
 
     decision = validated(a_raw_amend(target=ALICE_FIRST_ID), state, burst_of(A_BURST_TEXT), hint)
 
-    assert decision.target_request_id == ALICE_FIRST_ID
+    assert decision.target_request_id == ALICE_SECOND_ID
 
 
 def test_an_unknown_dependency_is_dropped() -> None:

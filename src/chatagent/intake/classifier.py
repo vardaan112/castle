@@ -10,8 +10,10 @@ and enforced here instead.
 Validation is the second half and the load-bearing one. The model's output is untrusted: an id it
 invented, a cancel aimed at someone else's work, a ticker in lower case or a kind this build has
 never heard of all arrive the same way, and every one of them resolves to an outcome the actor can
-carry out. Anything that cannot is a ``new`` request carrying the burst's own text, and the two
-cases where guessing would be worse than asking answer with a ``Clarify`` instead.
+carry out. Anything that cannot is a ``new`` request carrying the burst's own text. Two signals
+outrank the model's own words: a reply the rules resolved to a live request of the sender's settles
+the target, and for a burst that only points, the sender's live requests settle the whole decision,
+so a ``Clarify`` is asked from the chat's state rather than from a self-reported confidence.
 """
 
 from dataclasses import dataclass
@@ -45,7 +47,6 @@ from chatagent.ports.model import (
 __all__ = [
     "AMBIGUOUS_TARGET_QUESTION",
     "AMENDING_KINDS",
-    "BARE_REFERENCE_QUESTION",
     "CLASSIFY_MAX_TOKENS",
     "CLASSIFY_PROMPT_FILE",
     "CLASSIFY_SYSTEM_PROMPT",
@@ -101,7 +102,15 @@ NO_TARGET = "none"
 
 NEW_KIND: IntakeKind = "new"
 
+AMEND_KIND: IntakeKind = "amend"
+
+CHATTER_KIND: IntakeKind = "chatter"
+
 LOW_CONFIDENCE: Confidence = "low"
+
+REFERENCE_CONFIDENCE: Confidence = "high"
+
+NO_QUESTION = ""
 
 FALLBACK_COST_CLASS: CostClass = "quick"
 
@@ -180,11 +189,11 @@ LINE_SEPARATOR = "\n"
 
 EMPTY_BURST_MESSAGE = "a burst must hold at least one message"
 
+NO_LIVE_REQUESTS = 0
+
 ONE_LIVE_REQUEST = 1
 
 AMBIGUOUS_TARGET_QUESTION = "Which of your questions do you mean?"
-
-BARE_REFERENCE_QUESTION = "Which one do you mean?"
 
 
 class ClassifierOutputError(Exception):
@@ -1091,6 +1100,114 @@ def _plausible_targets_for(state: ChatState, sender: UserId) -> tuple[RequestId,
     return plausible_targets
 
 
+def _settled_by_a_reply(
+    state: ChatState, sender: UserId, live_ids: tuple[RequestId, ...], hint: RequestId | None
+) -> RequestId | None:
+    """Return the request a reply settled, when the reply settles one at all.
+
+    A reply is the one unambiguous signal intake has: the member pointed at a message and the
+    rules resolved that message to a request. It stands only for a request that is still live and
+    that this sender owns, because those are the only ones an amend or a cancel of theirs could
+    mean. Anything else comes back None, which leaves the model's own target in charge.
+
+    Args:
+        state: The chat as it stands.
+        sender: The member who sent the burst.
+        live_ids: The ids this chat has live.
+        hint: The request a reply resolved to, or None.
+
+    Returns:
+        The request the reply settled, or None when nothing was settled.
+    """
+    if hint is None:
+        no_reply = None
+
+        return no_reply
+
+    for one_live_id in live_ids:
+        if one_live_id != hint:
+            continue
+
+        one_request = state.requests[one_live_id]
+
+        sender_owns_it = one_request.requester == sender
+
+        if sender_owns_it:
+            settled = one_live_id
+
+            return settled
+
+    nothing_settled = None
+
+    return nothing_settled
+
+
+def _reference_outcome(
+    raw: RawDecision,
+    state: ChatState,
+    burst: tuple[ChatMessage, ...],
+    sender: UserId,
+    cost_class: CostClass,
+) -> IntakeOutcome:
+    """Return what a burst that only points at something means, read off the chat's own state.
+
+    The sender's live requests decide it and the model's confidence does not: two or more and
+    there is nothing to choose between, so the sender is asked which they mean; exactly one and
+    that is the only thing they could be pointing at, so it is amended; none and there is nothing
+    to point at, so the burst is chatter. The kind and the target are code's own conclusion, which
+    is why the confidence is high, and the amendment still carries the model's words.
+
+    Args:
+        raw: The seven values the model sent.
+        state: The chat as it stands.
+        burst: The messages the window collected.
+        sender: The member who sent the burst.
+        cost_class: The cost class the model reported.
+
+    Returns:
+        The decision the state settles on, or the question to put back when it settles nothing.
+    """
+    plausible_targets = _plausible_targets_for(state, sender)
+
+    target_count = len(plausible_targets)
+
+    if target_count > ONE_LIVE_REQUEST:
+        ambiguous = Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+
+        return ambiguous
+
+    if target_count == NO_LIVE_REQUESTS:
+        ignored = IntakeDecision(
+            kind=CHATTER_KIND,
+            target_request_id=None,
+            standalone_question=NO_QUESTION,
+            tickers=(),
+            depends_on=frozenset(),
+            cost_class=cost_class,
+            confidence=REFERENCE_CONFIDENCE,
+        )
+
+        return ignored
+
+    only_target = plausible_targets[0]
+
+    tickers = _normalised_tickers(raw.tickers)
+
+    question = _question_for(AMEND_KIND, raw.standalone_question, burst)
+
+    amended = IntakeDecision(
+        kind=AMEND_KIND,
+        target_request_id=only_target,
+        standalone_question=question,
+        tickers=tickers,
+        depends_on=frozenset(),
+        cost_class=cost_class,
+        confidence=REFERENCE_CONFIDENCE,
+    )
+
+    return amended
+
+
 def _fallback_decision(burst: tuple[ChatMessage, ...]) -> IntakeDecision:
     """Return the decision every illegal classification becomes.
 
@@ -1125,13 +1242,13 @@ def _decision_from(
 ) -> IntakeOutcome:
     """Return what one raw classification means, or raise when it means nothing legal.
 
-    The adjustments to an ``amend`` or a ``cancel`` are tried in one order: a low confidence asks
-    when the sender has more than one live request and demotes otherwise, a target that is no
-    longer live demotes, and a target someone else owns demotes and becomes a dependency. Low
-    confidence going first keeps a guess from coupling two users' work.
+    The adjustments to an ``amend`` or a ``cancel`` are tried in one order: a reply that settled a
+    live request of the sender's is believed and nothing more is asked, a low confidence otherwise
+    asks when the sender has more than one live request and demotes otherwise, a target that is no
+    longer live demotes, and a target someone else owns demotes and becomes a dependency.
 
-    The bare reference check runs last, on the kind and target the adjustments settled on, and
-    only for a ``new`` request: a burst the model read as chatter is left alone.
+    The reference check runs last, on the target the adjustments settled on, and for every kind: a
+    burst that only points and resolved nothing is settled by the sender's live requests alone.
 
     Args:
         raw: The seven values the model sent.
@@ -1160,10 +1277,15 @@ def _decision_from(
 
     dependencies = _kept_dependencies(raw.depends_on, live_ids)
 
+    replied_target = _settled_by_a_reply(state, sender, live_ids, hint)
+
     kind_touches_live_work = kind in AMENDING_KINDS
 
     if kind_touches_live_work:
-        if confidence == LOW_CONFIDENCE:
+        if replied_target is not None:
+            target = replied_target
+
+        elif confidence == LOW_CONFIDENCE:
             plausible_targets = _plausible_targets_for(state, sender)
 
             target_is_ambiguous = len(plausible_targets) > ONE_LIVE_REQUEST
@@ -1187,16 +1309,14 @@ def _decision_from(
 
             kind = NEW_KIND
 
-    kind_asks_something_new = kind == NEW_KIND
-
     nothing_was_resolved = target is None
 
     burst_only_points = text_is_a_bare_reference(_burst_text(burst))
 
-    if kind_asks_something_new and nothing_was_resolved and burst_only_points:
-        unresolved = Clarify(question_text=BARE_REFERENCE_QUESTION)
+    if nothing_was_resolved and burst_only_points:
+        settled_by_the_state = _reference_outcome(raw, state, burst, sender, cost_class)
 
-        return unresolved
+        return settled_by_the_state
 
     tickers = _normalised_tickers(raw.tickers)
 

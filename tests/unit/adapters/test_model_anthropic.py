@@ -41,8 +41,10 @@ from chatagent.ports.model import (
     ModelTimeoutError,
     NamedToolChoice,
     RateLimitedError,
+    RedactedThinkingBlock,
     ServerError,
     TextBlock,
+    ThinkingBlock,
     ToolChoice,
     ToolResultBlock,
     ToolSpec,
@@ -547,13 +549,12 @@ async def test_an_answer_comes_back_with_its_blocks_and_its_token_counts() -> No
     await adapter.aclose()
 
 
-async def test_a_block_this_build_cannot_read_is_dropped_and_logged(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A thinking block is not in the port's union, so it is dropped with a line naming it."""
+async def test_both_thinking_blocks_come_back_as_the_port_s_own_blocks() -> None:
+    """A turn that reasoned arrives whole: thinking, redacted thinking and text, in order."""
     body = message_body(
         [
-            {"type": "thinking", "thinking": "quietly", "signature": "sig"},
+            {"type": "thinking", "thinking": "quietly", "signature": "sig_1"},
+            {"type": "redacted_thinking", "data": "EncRypTeD"},
             {"type": "text", "text": "out loud"},
         ]
     )
@@ -562,12 +563,108 @@ async def test_a_block_this_build_cannot_read_is_dropped_and_logged(
 
     adapter = client_over(transcript)
 
-    with caplog.at_level("WARNING"):
-        response = await adapter.create(make_request())
+    response = await adapter.create(make_request())
 
-    assert response.content == (TextBlock(text="out loud"),)
+    expected = (
+        ThinkingBlock(thinking="quietly", signature="sig_1"),
+        RedactedThinkingBlock(data="EncRypTeD"),
+        TextBlock(text="out loud"),
+    )
 
-    assert "block_type=thinking" in caplog.text
+    assert response.content == expected
+
+    await adapter.aclose()
+
+
+async def test_a_thinking_block_goes_out_in_the_provider_s_spelling() -> None:
+    """Reasoning handed back on a later turn reaches the wire unaltered, signature and all."""
+    transcript = Transcript([text_reply()])
+
+    adapter = client_over(transcript)
+
+    assistant_turn = ModelMessage(
+        role="assistant",
+        content=(
+            ThinkingBlock(thinking="the ticker is NVDA", signature="sig_2"),
+            RedactedThinkingBlock(data="EncRypTeD"),
+            TextBlock(text="let me look"),
+        ),
+    )
+
+    request = make_request(messages=(assistant_turn,))
+
+    await adapter.create(request)
+
+    body = transcript.body_of(1)
+
+    assert body["messages"] == [
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "the ticker is NVDA", "signature": "sig_2"},
+                {"type": "redacted_thinking", "data": "EncRypTeD"},
+                {"type": "text", "text": "let me look"},
+            ],
+        }
+    ]
+
+    await adapter.aclose()
+
+
+async def test_no_log_line_of_this_build_carries_the_model_s_thinking_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Thinking is for the model, so nothing this package logs may quote it.
+
+    Only this package's own loggers are read. The provider's SDK logs the whole request body at
+    DEBUG, which no line of this repo can stop and which a deployment turns off by level.
+    """
+    secret_thinking = "the member is probably wrong about this"
+
+    body = message_body([{"type": "thinking", "thinking": secret_thinking, "signature": "sig_3"}])
+
+    transcript = Transcript([httpx2.Response(200, json=body)])
+
+    adapter = client_over(transcript)
+
+    assistant_turn = ModelMessage(
+        role="assistant",
+        content=(ThinkingBlock(thinking=secret_thinking, signature="sig_3"),),
+    )
+
+    with caplog.at_level("DEBUG"):
+        await adapter.create(make_request(messages=(assistant_turn,)))
+
+    own_lines: list[str] = []
+
+    for one_record in caplog.records:
+        if one_record.name.startswith("chatagent"):
+            own_lines.append(one_record.getMessage())
+
+    own_text = "\n".join(own_lines)
+
+    assert secret_thinking not in own_text
+
+    assert "sig_3" not in own_text
+
+    await adapter.aclose()
+
+
+async def test_a_block_this_build_cannot_read_is_a_server_error() -> None:
+    """Nothing is dropped any more: a block with no arm is a reply this build cannot read."""
+    body = message_body(
+        [
+            {"type": "text", "text": "out loud"},
+            {"type": "container_upload", "file_id": "file_1"},
+        ]
+    )
+
+    transcript = Transcript([httpx2.Response(200, json=body)])
+
+    adapter = client_over(transcript)
+
+    with pytest.raises(ServerError, match="container_upload"):
+        await adapter.create(make_request())
 
     await adapter.aclose()
 

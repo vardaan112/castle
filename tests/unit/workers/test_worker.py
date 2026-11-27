@@ -89,8 +89,10 @@ from chatagent.workers.worker import (
 from tests.builders import (
     make_chat_message,
     make_model_response,
+    make_redacted_thinking_block,
     make_request_spec,
     make_text_block,
+    make_thinking_block,
     make_tool_call_record,
     make_tool_result_block,
     make_tool_use_block,
@@ -118,6 +120,14 @@ ONE_SECOND = 1.0
 ONE_TOKEN = 1
 
 NO_TOKENS_AT_ALL = 0
+
+THINKING_TEXT = "the member probably means the chipmaker and not the fund"
+
+THINKING_SIGNATURE = "sig_a3"
+
+REDACTED_DATA = "EncRypTeD"
+
+SONNET_WORKER_MODEL = "claude-sonnet-5-5"
 
 
 def spec_for(
@@ -255,6 +265,37 @@ def expensive_quote_turn(call_id: str, input_tokens: int, output_tokens: int) ->
         content=(block,),
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+    )
+
+    return built
+
+
+def reasoned_quote_turn(call_id: str, ticker: str) -> ModelResponse:
+    """Return a turn that reasoned, had some reasoning redacted, and then asked for a quote."""
+    thinking = make_thinking_block(thinking=THINKING_TEXT, signature=THINKING_SIGNATURE)
+
+    redacted = make_redacted_thinking_block(data=REDACTED_DATA)
+
+    call = make_tool_use_block(id=call_id, name="get_quote", input={"ticker": ticker})
+
+    built = make_model_response(
+        stop_reason="tool_use",
+        content=(thinking, redacted, call),
+        input_tokens=10,
+        output_tokens=5,
+    )
+
+    return built
+
+
+def reasoned_text_turn(text: str) -> ModelResponse:
+    """Return a final turn that reasoned first and then said one piece of text."""
+    thinking = make_thinking_block(thinking=THINKING_TEXT, signature=THINKING_SIGNATURE)
+
+    said = make_text_block(text=text)
+
+    built = make_model_response(
+        stop_reason="end_turn", content=(thinking, said), input_tokens=10, output_tokens=5
     )
 
     return built
@@ -545,6 +586,15 @@ def test_the_default_configuration_names_the_worker_model() -> None:
     config = WorkerConfig()
 
     assert config.model == DEFAULT_WORKER_MODEL
+
+
+def test_the_default_worker_model_is_the_sonnet_the_wiring_names() -> None:
+    """One line decides which model every worker run calls, and this is the value it holds."""
+    assert DEFAULT_WORKER_MODEL == SONNET_WORKER_MODEL
+
+    config = WorkerConfig()
+
+    assert config.model == SONNET_WORKER_MODEL
 
 
 def test_a_steer_queue_hands_back_everything_put_in_it_once() -> None:
@@ -854,6 +904,65 @@ async def test_a_two_turn_conversation_runs_the_tool_and_answers_from_its_result
     assert result_block.is_error is False
 
     assert "NVDA" in result_block.content
+
+
+async def test_every_block_of_a_reasoned_turn_goes_back_in_the_next_turn() -> None:
+    """The model's own turn travels back whole: reasoning, redacted reasoning and the call.
+
+    The provider refuses a turn whose thinking was rewritten or dropped, so a loop that handed
+    back only the blocks it reads itself would break the next call rather than save a token.
+    """
+    first_turn = reasoned_quote_turn("call-1", "NVDA")
+
+    model = ScriptedModel((first_turn, text_turn("NVDA: read as of 2 January.")))
+
+    parts = parts_on(model, NO_LATENCY)
+
+    outcome = await parts.worker.run(a_job())
+
+    assert isinstance(outcome, WorkerAnswer)
+
+    second_call = model.calls[1]
+
+    assistant_message = second_call.messages[2]
+
+    assert assistant_message.role == "assistant"
+
+    assert assistant_message.content == first_turn.content
+
+
+async def test_an_answer_and_every_log_line_leave_the_thinking_behind(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Reasoning goes back to the model and nowhere else: not into the answer, not into a log."""
+    model = ScriptedModel(
+        (reasoned_quote_turn("call-1", "NVDA"), reasoned_text_turn("NVDA: read as of 2 January."))
+    )
+
+    parts = parts_on(model, NO_LATENCY)
+
+    with caplog.at_level("DEBUG"):
+        outcome = await parts.worker.run(a_job())
+
+    assert isinstance(outcome, WorkerAnswer)
+
+    assert outcome.answer == "NVDA: read as of 2 January."
+
+    assert THINKING_TEXT not in outcome.answer
+
+    own_lines: list[str] = []
+
+    for one_record in caplog.records:
+        if one_record.name.startswith("chatagent"):
+            own_lines.append(one_record.getMessage())
+
+    own_text = "\n".join(own_lines)
+
+    assert THINKING_TEXT not in own_text
+
+    assert THINKING_SIGNATURE not in own_text
+
+    assert REDACTED_DATA not in own_text
 
 
 async def test_two_calls_in_one_turn_run_together_and_come_back_in_order() -> None:

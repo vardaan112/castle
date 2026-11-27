@@ -33,6 +33,7 @@ from chatagent.domain.ids import (
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import Request, RequestState, is_terminal
 from chatagent.intake.rules import (
+    BARE_REFERENCE_LEADS,
     BARE_REFERENCE_PHRASES,
     DEFAULT_BOT_HANDLE,
     DEFAULT_BURST_WINDOW_MS,
@@ -1463,5 +1464,118 @@ def test_a_bare_reference_is_not_a_stop_phrase_and_a_stop_phrase_is_not_a_refere
     for one_phrase in BARE_REFERENCE_PHRASES:
         if one_phrase in stop_phrases:
             overlapping.append(one_phrase)
+
+    assert overlapping == [], f"these texts are both a stop phrase and a reference: {overlapping}"
+
+
+PHRASES_THE_LIST_HELD_BEFORE_THE_PATTERN = (
+    "that one",
+    "it",
+    "this",
+    "that",
+    "the other one",
+)
+"""Every reference the whole-text list held before the pattern widened it, written out here.
+
+A loop over ``BARE_REFERENCE_PHRASES`` would still pass if one of the five were quietly dropped
+from it, so they are named rather than read: the pattern has to go on catching everything the
+list it replaced caught.
+"""
+
+
+def test_every_phrase_the_list_held_before_the_pattern_is_still_a_bare_reference() -> None:
+    """The widening may add forms; losing one is a regression the eval would score as a miss."""
+    missed: list[str] = []
+
+    for one_phrase in PHRASES_THE_LIST_HELD_BEFORE_THE_PATTERN:
+        if not text_is_a_bare_reference(one_phrase):
+            missed.append(one_phrase)
+
+    assert missed == [], f"the pattern no longer reads these as references: {missed}"
+
+
+def test_every_reference_the_list_holds_is_a_bare_reference_on_its_own() -> None:
+    """A reference with no lead is the pattern's shortest form, for every reference there is."""
+    missed: list[str] = []
+
+    for one_phrase in BARE_REFERENCE_PHRASES:
+        if not text_is_a_bare_reference(one_phrase):
+            missed.append(one_phrase)
+
+    assert missed == [], f"these references match nothing: {missed}"
+
+
+def test_every_lead_in_front_of_every_reference_is_a_bare_reference() -> None:
+    """The pattern is the product of the two lists, so the whole product is checked."""
+    missed: list[str] = []
+
+    for one_lead in BARE_REFERENCE_LEADS:
+        for one_phrase in BARE_REFERENCE_PHRASES:
+            led_text = one_lead + " " + one_phrase
+
+            if not text_is_a_bare_reference(led_text):
+                missed.append(led_text)
+
+    assert missed == [], f"these led references match nothing: {missed}"
+
+
+LED_BARE_REFERENCE_FORMS = [
+    "and that one?",
+    "What about it?",
+    "how about this one!",
+    "same for the other one",
+    "  AND THAT  ",
+    "what about that one...",
+]
+
+
+@pytest.mark.parametrize("text", LED_BARE_REFERENCE_FORMS)
+def test_a_lead_in_front_of_a_reference_is_still_a_bare_reference(text: str) -> None:
+    """The case, the spaces and the trailing mark are normalised away before the pattern runs."""
+    assert text_is_a_bare_reference(text) is True
+
+
+NOT_LED_BARE_REFERENCES = [
+    "and that one over there",
+    "how about it now?",
+    "what about NVDA?",
+    "and then compare that to AMD",
+    "same for it and NVDA",
+    "and",
+    "what about",
+    "but that one",
+    "and that one and this one",
+]
+
+
+@pytest.mark.parametrize("text", NOT_LED_BARE_REFERENCES)
+def test_a_lead_does_not_make_a_longer_sentence_a_reference(text: str) -> None:
+    """A lead counts only immediately in front of a whole reference and nothing after it."""
+    assert text_is_a_bare_reference(text) is False, f"{text!r} was read as a bare reference"
+
+
+def test_every_configured_lead_is_already_normalised() -> None:
+    """A lead that is not normalised is compared against text that is, and matches nothing."""
+    unnormalised: list[str] = []
+
+    for one_lead in BARE_REFERENCE_LEADS:
+        if normalised_text(one_lead) != one_lead:
+            unnormalised.append(one_lead)
+
+    assert unnormalised == [], f"these leads would match nothing: {unnormalised}"
+
+
+def test_no_form_of_the_reference_pattern_is_also_a_stop_phrase() -> None:
+    """A text read as both would cancel work and ask about it, so the two tables stay disjoint."""
+    stop_phrases: tuple[str, ...] = DEFAULT_STOP_PHRASES
+
+    overlapping: list[str] = []
+
+    for one_lead in BARE_REFERENCE_LEADS:
+        for one_phrase in BARE_REFERENCE_PHRASES:
+            led_text = one_lead + " " + one_phrase
+
+            if led_text in stop_phrases:
+                overlapping.append(led_text)
 
     assert overlapping == [], f"these texts are both a stop phrase and a reference: {overlapping}"

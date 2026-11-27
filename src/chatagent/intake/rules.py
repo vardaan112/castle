@@ -16,6 +16,7 @@ from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import CostClass, Ticker, is_terminal
 
 __all__ = [
+    "BARE_REFERENCE_LEADS",
     "BARE_REFERENCE_PHRASES",
     "DEFAULT_BOT_HANDLE",
     "DEFAULT_BURST_WINDOW_MS",
@@ -50,17 +51,35 @@ DEFAULT_STOP_PHRASES = (
 
 BARE_REFERENCE_PHRASES: tuple[str, ...] = (
     "that one",
+    "this one",
+    "the other one",
     "it",
     "this",
     "that",
-    "the other one",
 )
-"""The texts that point at something without naming it, which a clarification is the answer to.
+"""The references that point at something without naming it: the core of the bare pattern.
 
-Compared against the whole normalised text, never searched for inside it, for the same reason
-``DEFAULT_STOP_PHRASES`` is: "what's the price of it and NVDA?" is a question, not a reference,
-and a substring test would hijack it.
+A reference is compared against the whole normalised text, never searched for inside it, for the
+same reason ``DEFAULT_STOP_PHRASES`` is: "what's the price of it and NVDA?" is a question, not a
+reference, and a substring test would hijack it. One of ``BARE_REFERENCE_LEADS`` may stand in
+front of it, and nothing else may stand anywhere.
 """
+
+BARE_REFERENCE_LEADS: tuple[str, ...] = (
+    "and",
+    "what about",
+    "how about",
+    "same for",
+)
+"""The openings a pointing burst may carry in front of its reference, and the only ones.
+
+"and that one?" points at exactly what "that one" points at, so a lead belongs to the pattern
+rather than making the burst a question nobody could answer. The list is deliberately short: a
+lead matches only immediately in front of a whole reference, so no sentence that merely mentions
+"it" or "that" becomes a reference by carrying a word from this list.
+"""
+
+PHRASE_SEPARATOR = " "
 
 DEFAULT_BURST_WINDOW_MS = 600
 
@@ -233,15 +252,17 @@ def text_is_a_stop_phrase(raw: str, config: IntakeConfig) -> bool:
 def text_is_a_bare_reference(raw: str) -> bool:
     """Report whether the whole of one text is a reference that names nothing.
 
-    Equality against the normalised text is the whole safety argument, exactly as it is for a stop
-    phrase: a pronoun inside a longer sentence leaves normalised text longer than any phrase, so
-    "what's the price of it and NVDA?" matches nothing and is answered rather than queried.
+    The pattern is fixed and tiny: an optional lead from ``BARE_REFERENCE_LEADS``, then one
+    reference from ``BARE_REFERENCE_PHRASES``, and nothing else. Matching the whole normalised
+    text is the safety argument, exactly as it is for a stop phrase: "what's the price of it and
+    NVDA?" is longer than any form of the pattern, so it is answered rather than queried.
+    Normalising is also what makes the trailing "?" or "!" of "and that one?" optional.
 
     Args:
         raw: The text to judge, which for a burst is all of its messages joined.
 
     Returns:
-        True when the normalised text equals one of the bare reference phrases.
+        True when the normalised text is one reference, with or without one lead.
     """
     normalised = normalised_text(raw)
 
@@ -250,6 +271,15 @@ def text_is_a_bare_reference(raw: str) -> bool:
             phrase_matched = True
 
             return phrase_matched
+
+    for one_lead in BARE_REFERENCE_LEADS:
+        for one_phrase in BARE_REFERENCE_PHRASES:
+            led_phrase = one_lead + PHRASE_SEPARATOR + one_phrase
+
+            if normalised == led_phrase:
+                led_phrase_matched = True
+
+                return led_phrase_matched
 
     nothing_matched = False
 

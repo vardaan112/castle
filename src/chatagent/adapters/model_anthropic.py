@@ -22,7 +22,9 @@ from anthropic.types import (
     AssistantMessageParam,
     Message,
     MessageParam,
+    RedactedThinkingBlockParam,
     TextBlockParam,
+    ThinkingBlockParam,
     ToolChoiceAnyParam,
     ToolChoiceAutoParam,
     ToolChoiceNoneParam,
@@ -34,7 +36,9 @@ from anthropic.types import (
     ToolUseBlockParam,
     UserMessageParam,
 )
+from anthropic.types import RedactedThinkingBlock as SdkRedactedThinkingBlock
 from anthropic.types import TextBlock as SdkTextBlock
+from anthropic.types import ThinkingBlock as SdkThinkingBlock
 from anthropic.types import ToolUseBlock as SdkToolUseBlock
 from pydantic import JsonValue
 
@@ -49,8 +53,10 @@ from chatagent.ports.model import (
     ModelTimeoutError,
     NamedToolChoice,
     RateLimitedError,
+    RedactedThinkingBlock,
     ServerError,
     TextBlock,
+    ThinkingBlock,
     ToolChoice,
     ToolSpec,
     ToolUseBlock,
@@ -102,6 +108,15 @@ REQUEST_TIMEOUT_STATUS = 408
 FIRST_SERVER_STATUS = 500
 
 PortStopReason = Literal["end_turn", "tool_use", "max_tokens", "refusal"]
+
+ProviderBlockParam = (
+    TextBlockParam
+    | ToolUseBlockParam
+    | ToolResultBlockParam
+    | ThinkingBlockParam
+    | RedactedThinkingBlockParam
+)
+"""Every block this adapter can put on the wire, which is every arm of the port's union."""
 
 STOP_REASONS: Mapping[str, PortStopReason] = {
     "end_turn": "end_turn",
@@ -271,10 +286,11 @@ def _tool_use_input(block: ToolUseBlock) -> dict[str, object]:
     return narrowed
 
 
-def _content_block_param(
-    block: ContentBlock,
-) -> TextBlockParam | ToolUseBlockParam | ToolResultBlockParam:
+def _content_block_param(block: ContentBlock) -> ProviderBlockParam:
     """Return one block of content in the provider's spelling.
+
+    A thinking block goes back with its signature and its text untouched, because the provider
+    checks the pair and refuses a turn whose reasoning was rewritten on the way out.
 
     Args:
         block: The block to send.
@@ -299,6 +315,18 @@ def _content_block_param(
 
         return use_param
 
+    if isinstance(block, ThinkingBlock):
+        thinking_param = ThinkingBlockParam(
+            type="thinking", thinking=block.thinking, signature=block.signature
+        )
+
+        return thinking_param
+
+    if isinstance(block, RedactedThinkingBlock):
+        redacted_param = RedactedThinkingBlockParam(type="redacted_thinking", data=block.data)
+
+        return redacted_param
+
     result_param = ToolResultBlockParam(
         type="tool_result",
         tool_use_id=block.tool_use_id,
@@ -321,7 +349,7 @@ def _message_param(message: ModelMessage) -> MessageParam:
     Raises:
         BadRequestError: If one of its blocks cannot be sent.
     """
-    blocks: list[TextBlockParam | ToolUseBlockParam | ToolResultBlockParam] = []
+    blocks: list[ProviderBlockParam] = []
 
     for one_block in message.content:
         blocks.append(_content_block_param(one_block))
@@ -369,13 +397,20 @@ def _stop_reason_of(message: Message) -> PortStopReason:
 
 
 def _content_of(message: Message) -> tuple[ContentBlock, ...]:
-    """Return the blocks of one answer this system can read, dropping the rest with a line.
+    """Return every block of one answer, in the order the provider sent them.
+
+    Nothing is dropped. A block the port has no arm for is a reply this build cannot read, and a
+    tool loop that quietly lost one of the model's own blocks would hand back a turn the provider
+    refuses, so an unknown type is a ``ServerError`` rather than a warning nobody acts on.
 
     Args:
         message: What the provider returned.
 
     Returns:
-        The text and tool-call blocks, in the order the provider sent them.
+        The blocks, one per block the provider sent.
+
+    Raises:
+        ServerError: If the provider sent a block type this build has no arm for.
     """
     kept: list[ContentBlock] = []
 
@@ -392,15 +427,22 @@ def _content_of(message: Message) -> tuple[ContentBlock, ...]:
 
             continue
 
-        LOGGER.warning(
-            "dropped a content block this build cannot read: chat_id=%s request_id=%s "
-            "revision=%s block_type=%s message_id=%s",
-            MISSING_FIELD,
-            MISSING_FIELD,
-            MISSING_FIELD,
-            one_block.type,
-            message.id,
+        if isinstance(one_block, SdkThinkingBlock):
+            kept.append(ThinkingBlock(thinking=one_block.thinking, signature=one_block.signature))
+
+            continue
+
+        if isinstance(one_block, SdkRedactedThinkingBlock):
+            kept.append(RedactedThinkingBlock(data=one_block.data))
+
+            continue
+
+        unreadable_message = (
+            f"the provider returned a {one_block.type!r} block in message {message.id!r}, "
+            f"which this build cannot read"
         )
+
+        raise ServerError(unreadable_message)
 
     content = tuple(kept)
 
@@ -417,7 +459,8 @@ def _response_of(message: Message) -> ModelResponse:
         The response, with its token counts.
 
     Raises:
-        ServerError: If the message carries no readable stop reason.
+        ServerError: If the message carries no readable stop reason, or a block this build
+            has no arm for.
     """
     stop_reason = _stop_reason_of(message)
 

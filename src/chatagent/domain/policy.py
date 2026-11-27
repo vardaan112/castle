@@ -980,39 +980,38 @@ def _answer_plans(state: ChatState, config: OutboxConfig) -> tuple[AnswerPlan, .
         if not request_is_ready:
             continue
 
-        result_is_held = one_request_id in state.results
+        held_result = state.results.get(one_request_id)
 
-        if not result_is_held:
-            continue
+        result_is_held = held_result is not None
 
-        held_result = state.results[one_request_id]
-
-        result_is_current = held_result.revision == one_request.revision
-
-        if not result_is_current:
-            continue
+        result_is_current = result_is_held and held_result.revision == one_request.revision
 
         dependencies_have_finished = _every_dependency_is_terminal(state, one_request)
 
-        if not dependencies_have_finished:
-            continue
+        answer_key = post_key_for(one_request_id, one_request.revision, "full")
+
+        answer_is_undecided = not _post_key_is_taken(state, answer_key)
+
+        requester_is_in_order = True
 
         if config.order_per_requester:
             requester_is_in_order = _earlier_questions_from_this_requester_are_done(
                 state, one_request
             )
 
-            if not requester_is_in_order:
-                continue
+        is_releasable = (
+            result_is_current
+            and dependencies_have_finished
+            and answer_is_undecided
+            and requester_is_in_order
+        )
 
-        answer_key = post_key_for(one_request_id, one_request.revision, "full")
-
-        answer_is_decided = _post_key_is_taken(state, answer_key)
-
-        if answer_is_decided:
+        if not is_releasable:
             continue
 
-        posted_text = _answer_text(one_request, held_result.answer)
+        releasable_result = state.results[one_request_id]
+
+        posted_text = _answer_text(one_request, releasable_result.answer)
 
         chunks = _chunk_answer(posted_text, post_limit)
 

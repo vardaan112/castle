@@ -1,13 +1,28 @@
 scenario: clarify_timeout
 
 -- chat --
-[09:00:00] msg_000001 alice: that one
-[09:00:00] msg_000002 bot [clarify:evt_0001_00000002] (reply to msg_000001 "that one"): Which one do you mean?
-[09:02:00] msg_000003 bot [clarify:evt_0001_00000005] (reply to msg_000001 "that one"): Dropping this one. Ask again any time.
+[09:00:00] msg_000001 alice: how did QQQ do today
+[09:00:00] msg_000001 bot [req_0001_00000000:1:ack] reacted 👀
+[09:00:00] msg_000002 alice: do a deep dive on NVDA margins
+[09:00:00] msg_000002 bot [req_0001_00000001:1:ack] reacted 👀
+[09:00:01] msg_000003 alice: that one
+[09:00:01] msg_000004 bot [clarify:evt_0001_00000016] (reply to msg_000003 "that one"): Which of your questions do you mean?
+[09:00:02] msg_000005 bot [req_0001_00000000:1:full] (reply to msg_000001 "how did QQQ do today"): Answer to: how did QQQ do today (rev 1)
+[09:00:02] msg_000006 bot [req_0001_00000001:1:full] (reply to msg_000002 "do a deep dive on NVDA margins"): Answer to: how did QQQ do today (rev 1)
+[09:02:01] msg_000007 bot [clarify:evt_0001_00000025] (reply to msg_000003 "that one"): Dropping this one. Ask again any time.
 
 -- requests --
-
+req_0001_00000000 alice seq=0 rev=1 POSTED quick "how did QQQ do today"
+req_0001_00000001 alice seq=1 rev=1 POSTED quick "how did QQQ do today"
 
 -- log --
-[09:00:00] ClarificationAsked alice expires_at=+120s "Which one do you mean?"
-[09:02:00] ClarificationExpired alice
+[09:00:00] IntakeDecided msg_000001 source=model kind=new
+[09:00:00] RequestCreated req_0001_00000000 rev=1 state=QUEUED
+[09:00:00] WorkerStarted req_0001_00000000 rev=1 attempt=1 worker=wrk_0001_00000000
+[09:00:00] IntakeDecided msg_000002 source=model kind=new
+[09:00:00] RequestCreated req_0001_00000001 rev=1 state=QUEUED
+[09:00:00] WorkerStarted req_0001_00000001 rev=1 attempt=1 worker=wrk_0001_00000001
+[09:00:01] ClarificationAsked alice expires_at=+121s "Which of your questions do you mean?"
+[09:00:02] ResultReady req_0001_00000000 rev=1 attempt=1
+[09:00:02] ResultReady req_0001_00000001 rev=1 attempt=1
+[09:02:01] ClarificationExpired alice

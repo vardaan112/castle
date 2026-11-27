@@ -91,7 +91,9 @@ from chatagent.ports.model import (
     ModelRequest,
     ModelResponse,
     NamedToolChoice,
+    RedactedThinkingBlock,
     TextBlock,
+    ThinkingBlock,
     ToolChoice,
     ToolResultBlock,
     ToolSpec,
@@ -129,6 +131,24 @@ def make_tool_use_block(*, id: str, name: str, input: JsonValue) -> ToolUseBlock
     tool_use_block = ToolUseBlock(**arguments)
 
     return tool_use_block
+
+
+def make_thinking_block(*, thinking: str, signature: str) -> ThinkingBlock:
+    """Return one block of the model's own reasoning, with the signature it arrived with."""
+    arguments: dict[str, Any] = {"thinking": thinking, "signature": signature}
+
+    thinking_block = ThinkingBlock(**arguments)
+
+    return thinking_block
+
+
+def make_redacted_thinking_block(*, data: str) -> RedactedThinkingBlock:
+    """Return one block of reasoning the provider encrypted on its way out."""
+    arguments: dict[str, Any] = {"data": data}
+
+    redacted_thinking_block = RedactedThinkingBlock(**arguments)
+
+    return redacted_thinking_block
 
 
 def make_tool_result_block(*, tool_use_id: str, content: str, is_error: bool) -> ToolResultBlock:

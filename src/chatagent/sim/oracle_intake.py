@@ -632,9 +632,12 @@ def _is_small_talk(text: str) -> bool:
     is that a classifier reading the words and one reading the label agree by construction. A
     second copy here would be a second thing to keep in step.
 
-    A pronoun-only line counts as talk: on its own it resolves to nothing, and the real classifier
-    answers one with a clarification rather than a request. The simulation has no clarification to
-    give, so silence is the closest honest answer.
+    A pronoun-only line counts as talk, and since the A2 ruling of 2026-11-27 that is what the
+    real classifier does too when the sender holds no live request: a bare reference is chatter
+    with none, amends with exactly one, and asks "which of your questions do you mean?" with two
+    or more. This oracle models only the first of the three, which is the case the timeline
+    generates, and a request built from "what about it?" would be a question no worker could
+    answer.
 
     Args:
         text: The burst's whole text.

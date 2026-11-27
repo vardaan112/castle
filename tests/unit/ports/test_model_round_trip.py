@@ -28,7 +28,9 @@ from chatagent.ports.model import (
     ModelRequest,
     ModelResponse,
     NamedToolChoice,
+    RedactedThinkingBlock,
     TextBlock,
+    ThinkingBlock,
     ToolChoice,
     ToolResultBlock,
     ToolSpec,
@@ -58,6 +60,8 @@ COVERED_PORT_MODEL_NAMES = {
     "TextBlock",
     "ToolUseBlock",
     "ToolResultBlock",
+    "ThinkingBlock",
+    "RedactedThinkingBlock",
     "ModelMessage",
     "ToolSpec",
     "NamedToolChoice",
@@ -142,10 +146,10 @@ def test_a_tool_choice_round_trips_through_json(tool_choice: ToolChoice) -> None
 
 
 def test_each_block_type_is_read_back_as_the_class_its_type_key_names() -> None:
-    """The three block types are told apart by the ``type`` key, one case each.
+    """The five block types are told apart by the ``type`` key, one case each.
 
     The property above draws blocks and would pass if two arms were confused in a way the draws
-    happened not to reach, so the three cases are also named here: a tool result read back as a
+    happened not to reach, so the five cases are also named here: a tool result read back as a
     tool use would be a silently wrong replay.
     """
     text_block = TextBlock(text="hello")
@@ -154,9 +158,25 @@ def test_each_block_type_is_read_back_as_the_class_its_type_key_names() -> None:
 
     tool_result_block = ToolResultBlock(tool_use_id="toolu_01", content="done", is_error=False)
 
-    blocks: list[ContentBlock] = [text_block, tool_use_block, tool_result_block]
+    thinking_block = ThinkingBlock(thinking="let me check the price", signature="sig_01")
 
-    expected_types: list[type[ContentBlock]] = [TextBlock, ToolUseBlock, ToolResultBlock]
+    redacted_block = RedactedThinkingBlock(data="EncRypTeD")
+
+    blocks: list[ContentBlock] = [
+        text_block,
+        tool_use_block,
+        tool_result_block,
+        thinking_block,
+        redacted_block,
+    ]
+
+    expected_types: list[type[ContentBlock]] = [
+        TextBlock,
+        ToolUseBlock,
+        ToolResultBlock,
+        ThinkingBlock,
+        RedactedThinkingBlock,
+    ]
 
     block_count = len(blocks)
 
@@ -168,6 +188,38 @@ def test_each_block_type_is_read_back_as_the_class_its_type_key_names() -> None:
         loaded_block = CONTENT_BLOCK_ADAPTER.validate_json(dumped_bytes.decode())
 
         assert type(loaded_block) is expected_types[one_index]
+
+
+def test_both_thinking_arms_round_trip_with_every_field_intact() -> None:
+    """A recorded thinking block has to come back byte for byte, signature included.
+
+    The drawn property above cannot reach these two arms, because the shared strategy module does
+    not draw them, so the trip is asserted here by hand. The provider refuses a thinking block
+    whose signature no longer matches its text, so a replay that lost either field is a 400.
+    """
+    thinking_block = ThinkingBlock(thinking="NVDA is the ticker asked about", signature="sig_99")
+
+    thinking_bytes = CONTENT_BLOCK_ADAPTER.dump_json(thinking_block)
+
+    loaded_thinking = CONTENT_BLOCK_ADAPTER.validate_json(thinking_bytes.decode())
+
+    assert loaded_thinking == thinking_block
+
+    assert isinstance(loaded_thinking, ThinkingBlock)
+
+    assert loaded_thinking.signature == "sig_99"
+
+    redacted_block = RedactedThinkingBlock(data="RedACTed==")
+
+    redacted_bytes = CONTENT_BLOCK_ADAPTER.dump_json(redacted_block)
+
+    loaded_redacted = CONTENT_BLOCK_ADAPTER.validate_json(redacted_bytes.decode())
+
+    assert loaded_redacted == redacted_block
+
+    assert isinstance(loaded_redacted, RedactedThinkingBlock)
+
+    assert loaded_redacted.data == "RedACTed=="
 
 
 def test_an_unknown_block_type_is_refused_rather_than_guessed_at() -> None:
@@ -220,7 +272,7 @@ def declared_port_model_names() -> set[str]:
 
 
 def test_every_port_model_is_covered_by_a_round_trip_property() -> None:
-    """A ninth model on the port fails here rather than shipping with no round trip at all."""
+    """An eleventh model on the port fails here rather than shipping with no round trip."""
     declared_names = declared_port_model_names()
 
     assert declared_names == COVERED_PORT_MODEL_NAMES

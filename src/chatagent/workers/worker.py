@@ -130,7 +130,7 @@ Each is a phrase spec section 8 requires the prompt to state. A reworded prompt 
 fails at import, which is the only way a prose rule can be enforced at all.
 """
 
-DEFAULT_WORKER_MODEL = "claude-opus-5-5"
+DEFAULT_WORKER_MODEL = "claude-sonnet-5-5"
 
 DEFAULT_MAX_TOKENS = 2000
 
@@ -798,6 +798,10 @@ def answer_of(response: ModelResponse) -> str:
 
 def assistant_message_of(response: ModelResponse) -> ModelMessage:
     """Return the model's own turn, to be handed back with the tool results.
+
+    Every block travels back, in order and unchanged: a turn that kept only the blocks this loop
+    reads would strip the model's reasoning, and the provider refuses a thinking block whose
+    signature no longer matches the text it was written for.
 
     Args:
         response: What the model returned.
