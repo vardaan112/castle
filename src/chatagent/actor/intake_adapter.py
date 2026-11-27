@@ -12,9 +12,11 @@ own, counted from ``WorkerStarted``, and the runner's is about model calls insid
 """
 
 from chatagent.actor.inputs import IntakeResolved
-from chatagent.intake.runner import ResolvedBurst
+from chatagent.domain.chat_state import ChatState
+from chatagent.domain.ids import MessageId, RequestId
+from chatagent.intake.runner import ModelIntakeRunner, ResolvedBurst
 
-__all__ = ["as_actor_input"]
+__all__ = ["ModelBackedIntake", "as_actor_input"]
 
 
 def as_actor_input(resolved: ResolvedBurst) -> IntakeResolved:
@@ -34,3 +36,43 @@ def as_actor_input(resolved: ResolvedBurst) -> IntakeResolved:
     )
 
     return actor_input
+
+
+class ModelBackedIntake:
+    """Presents a `ModelIntakeRunner` as the `IntakeRunner` the actor's queue expects.
+
+    The runner answers with a `ResolvedBurst` because `intake` sits below `actor` and cannot name
+    the actor's input, so something above both has to convert. The scenarios have carried their own
+    copy of this wrapper; the composition root needs the same thing in `src/`, and one wrapper is
+    better than two that can drift.
+    """
+
+    def __init__(self, runner: ModelIntakeRunner) -> None:
+        """Wrap one model-backed runner.
+
+        Args:
+            runner: The classifier every burst is handed to.
+        """
+        self._runner = runner
+
+    async def run(
+        self,
+        state: ChatState,
+        message_ids: tuple[MessageId, ...],
+        hint: RequestId | None,
+    ) -> IntakeResolved:
+        """Classify one burst and hand back the actor's own input type.
+
+        Args:
+            state: The chat as it stood when the effect was decided.
+            message_ids: The burst's messages, in arrival order.
+            hint: The request a reply resolved to.
+
+        Returns:
+            What the actor's queue takes.
+        """
+        resolved = await self._runner.run(state, message_ids, hint)
+
+        actor_input = as_actor_input(resolved)
+
+        return actor_input
