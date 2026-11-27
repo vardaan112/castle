@@ -194,6 +194,11 @@ class RedpandaEventStore:
         Returns:
             The chat's new version.
 
+        A refused append leaves no trace. Reading the chat's events with `get` and only creating
+        the list once the version matches is what makes that true: the first version registered
+        the chat before checking, so a refusal made an empty chat appear in `chats()`, which the
+        store contract caught against a real broker.
+
         Raises:
             ConcurrencyError: If the chat has moved past `expected_version`.
             EventStoreError: If the store is closed.
@@ -202,10 +207,12 @@ class RedpandaEventStore:
 
         key = str(chat_id)
 
-        held = self._events_by_chat.setdefault(key, [])
+        already = self._events_by_chat.get(key, [])
 
-        if len(held) != expected_version:
-            raise ConcurrencyError(expected_version, len(held))
+        if len(already) != expected_version:
+            raise ConcurrencyError(expected_version, len(already))
+
+        held = self._events_by_chat.setdefault(key, [])
 
         version = len(held)
 

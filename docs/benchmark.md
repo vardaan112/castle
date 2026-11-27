@@ -32,14 +32,52 @@ was found. Both columns get the identical arrival pattern, so the gap costs each
 make bench
 ```
 
-That writes `.reports/benchmark.md` — the table and a chart for both shapes. The figures live
-there and not in this file on purpose: `CLAUDE.md` keeps measurements in `.reports/` because a
-number pasted into prose goes stale silently and nothing re-runs it. `.reports/` is gitignored, so
-run the command to see the figures rather than looking for them here.
+That writes `.reports/benchmark.md` — the table and a chart for both shapes.
+
+The mixed-workload figures are repeated below, because this is the document a reader opens to see
+the claim. `CLAUDE.md` keeps measurements out of docstrings and ledger cells for a good reason: a
+number pasted into prose goes stale silently and nothing re-runs it. The answer here is not to
+hide the number but to make something re-run it — `tests/unit/test_readme_numbers.py` holds each
+figure below against the report that produced it, so a measurement that moves fails the build
+until this file moves too.
+
+## The mixed workload, measured
+
+| questions | serial, last answer | parallel, last answer | speedup | peak |
+| --- | --- | --- | --- | --- |
+| 1 | 2.6s | 2.6s | 1.00x | 1 |
+| 2 | 22.6s | 21.6s | 1.05x | 2 |
+| 4 | 44.6s | 23.6s | 1.89x | 3 |
+| 8 | 88.6s | 27.6s | 3.21x | 5 |
+| 16 | 176.6s | 36.6s | 4.83x | 8 |
+
+```
+last answer, simulated seconds (lower is better)
+
+n=1   serial   ##                                       2.6
+      parallel ##                                       2.6  (1.00x)
+
+n=2   serial   ######                                   22.6
+      parallel ######                                   21.6  (1.05x)
+
+n=4   serial   ###########                              44.6
+      parallel ######                                   23.6  (1.89x)
+
+n=8   serial   #####################                    88.6
+      parallel #######                                  27.6  (3.21x)
+
+n=16  serial   ######################################## 176.6
+      parallel #########                                36.6  (4.83x)
+
+```
+
+A quick question arriving behind a medium one waits the full twenty seconds in the serial column
+and does not wait at all in the parallel one. That gap is the whole design, and it widens with
+the backlog: 1.05x at two questions, 4.83x at sixteen.
 
 ## What the numbers say, and what they do not
 
-Read the real table from `make bench`. The shape of it, as of 2026-11-26:
+Both shapes are in `.reports/benchmark.md` after `make bench`. What they show:
 
 - **All quick**: the speedup climbs with the backlog but flattens below 2x. That ceiling is the
   arrival gap, not the scheduler: questions arriving a second apart and taking two seconds each

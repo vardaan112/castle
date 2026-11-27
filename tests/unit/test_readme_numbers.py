@@ -22,6 +22,8 @@ REPORTS = REPO_ROOT / ".reports"
 
 BENCHMARK = REPORTS / "benchmark.md"
 
+BENCHMARK_DOC = REPO_ROOT / "docs" / "benchmark.md"
+
 INTAKE_EVAL = REPORTS / "intake-eval.md"
 
 CALIBRATION = REPORTS / "calibration-live.md"
@@ -68,6 +70,22 @@ def test_every_benchmark_figure_is_in_the_benchmark_report(quoted: str) -> None:
 
     assert quoted in report_or_skip(BENCHMARK), (
         f"the README quotes {quoted} and the benchmark report does not say it"
+    )
+
+
+@pytest.mark.parametrize("quoted", ["176.6s", "36.6s", "4.83x", "1.05x"])
+def test_the_benchmark_doc_matches_its_own_report(quoted: str) -> None:
+    """`docs/benchmark.md` repeats the mixed table, so it is held to the same source.
+
+    Repeating a measurement in prose is only safe when something re-runs it. That is the whole
+    argument the document itself makes, so it had better be true of the document.
+    """
+    said = BENCHMARK_DOC.read_text(encoding="utf-8")
+
+    assert quoted in said, f"the benchmark doc no longer quotes {quoted}"
+
+    assert quoted in report_or_skip(BENCHMARK), (
+        f"the benchmark doc quotes {quoted} and the report does not say it"
     )
 
 
