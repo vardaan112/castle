@@ -65,7 +65,7 @@ from chatagent.intake.rules import DEFAULT_BURST_WINDOW_MS, IntakeConfig
 from chatagent.ports.event_store import NEW_CHAT_VERSION, StoredEvent
 from chatagent.sim.oracle_intake import OracleIntake
 from chatagent.sim.worker_fake import FakeWorkerRunner
-from tests.builders import make_chat_message, make_inbound_message
+from tests.builders import make_chat_message, make_inbound_message, make_message_received
 
 START = datetime(2026, 1, 1, 9, 0, 0, tzinfo=UTC)
 
@@ -2584,5 +2584,68 @@ async def test_a_cancellation_from_one_actor_s_close_is_passed_on_not_kept() -> 
     assert cancelling.cancelled == 1
 
     assert harness.registry.shutdown_failures() == ()
+
+    await harness.registry.aclose()
+
+
+@pytest.mark.asyncio
+async def test_recovery_decides_a_message_the_dead_process_recorded_but_never_settled() -> None:
+    """A `before_append` crash can leave a `MessageReceived` whose `IntakeDecided` never landed.
+
+    Invariant 6 holds that every message the log recorded was decided by intake, so such a log
+    breaks it until recovery re-decides that message. `_on_recover` hands every recorded but
+    unsettled message back to the debouncer, which is the only way back: `BurstCollected` folds to
+    no changes, so the fold keeps no record that a window ever closed. The sweep reaches this shape
+    only when scheduling lets it, which is why it is built here directly instead.
+    """
+    harness = Harness()
+
+    orphan = make_chat_message(
+        message_id="msg_000001",
+        chat_id=str(CHAT_A),
+        sender=str(ALICE),
+        text=NVDA_PRICE,
+        reply_to=None,
+        received_at=START,
+        seq=0,
+    )
+
+    recorded = make_message_received(
+        event_id=str(harness.ids.new_event_id()),
+        chat_id=str(CHAT_A),
+        at=START,
+        causation_id=None,
+        message=orphan,
+    )
+
+    version = await harness.store.append(CHAT_A, [recorded], 0)
+
+    assert version == 1
+
+    before = await stored_event_types(harness, CHAT_A)
+
+    assert before == ["MessageReceived"], "the log must start as a crash left it"
+
+    registry = harness.build_registry()
+
+    harness.registry = registry
+
+    registry.start()
+
+    recovered = await registry.recover_every_chat()
+
+    assert recovered == 1
+
+    await harness.settle()
+
+    after = await stored_event_types(harness, CHAT_A)
+
+    assert "IntakeDecided" in after, f"recovery never decided the orphaned message: {after}"
+
+    actor_a = registry.actor_for(CHAT_A)
+
+    assert actor_a is not None
+
+    assert orphan.message_id in actor_a.state.settled_messages
 
     await harness.registry.aclose()
