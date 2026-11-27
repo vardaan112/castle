@@ -654,7 +654,15 @@ class ActorRegistry:
         self._stream = None
 
     async def _close_every_actor(self) -> None:
-        """Close every actor, keeping each failure rather than letting one stop the rest."""
+        """Close every actor, keeping each failure rather than letting one stop the rest.
+
+        **Only an `Exception` is kept, and that is load-bearing rather than an oversight.** The
+        simulation's ``ProcessDied`` inherits `BaseException` precisely so that no handler on the
+        way down mistakes a dead process for an application error; widening this to `BaseException`
+        makes the crash sweep stop counting crashes, which is how that was found. So a chat that
+        dies of a `BaseException` lets it out of ``aclose``, and a caller that wants the shutdown
+        to finish anyway closes again -- every handle is forgotten only once its thing has ended.
+        """
         actors: list[ChatActor] = []
 
         for one_chat_id in self._actors:

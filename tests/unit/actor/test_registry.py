@@ -7,7 +7,6 @@ was".
 """
 
 import asyncio
-import contextlib
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime
 
@@ -579,6 +578,61 @@ class RefusingDetachDebouncer:
             self.refused = self.refused + 1
 
             raise RefusingAcloseError("this debouncer will not let go of that chat")
+
+        self._inner.detach(chat_id)
+
+    def add(self, message: ChatMessage) -> None:
+        """Collect one message, exactly as the wrapped debouncer would.
+
+        Args:
+            message: The message to collect.
+        """
+        self._inner.add(message)
+
+    async def aclose(self) -> None:
+        """Close the wrapped debouncer."""
+        await self._inner.aclose()
+
+
+class CancellingDetachDebouncer:
+    """A debouncer whose first detach raises `CancelledError`, as a cancelled closer would."""
+
+    def __init__(self, inner: WindowedDebouncer) -> None:
+        """Wrap a working debouncer and arm one cancellation.
+
+        Args:
+            inner: The debouncer that does the collecting.
+        """
+        self._inner = inner
+
+        self._armed = True
+
+        self.cancelled = 0
+
+    def attach(self, chat_id: ChatId, sink: InputSink) -> None:
+        """Attach one chat, exactly as the wrapped debouncer would.
+
+        Args:
+            chat_id: The chat being served.
+            sink: Where to put that chat's inputs.
+        """
+        self._inner.attach(chat_id, sink)
+
+    def detach(self, chat_id: ChatId) -> None:
+        """Raise a cancellation the first time, and detach properly after that.
+
+        Args:
+            chat_id: The chat to forget.
+
+        Raises:
+            asyncio.CancelledError: The first time this is called.
+        """
+        if self._armed:
+            self._armed = False
+
+            self.cancelled = self.cancelled + 1
+
+            raise asyncio.CancelledError
 
         self._inner.detach(chat_id)
 
@@ -2395,9 +2449,12 @@ async def test_a_loop_that_dies_of_a_base_exception_is_still_given_up_on() -> No
     `tests/orphan_tasks.py` fails this test if that report comes back, so no assertion here has to
     name it.
 
-    Where the failure itself re-emerges -- out of `settle`, out of `aclose`, or not at all in a
-    given run -- is not what this holds, and it was observed to vary between runs. Both are
-    tolerated so the test turns on the one durable fact: the chat was given up on.
+    **Where the failure re-emerges is pinned rather than tolerated.** It comes out of ``aclose``
+    and never out of ``settle``, which only advances the clock and never awaits a chat's own
+    tasks: measured 30 runs out of 30. Keeping it for ``shutdown_failures`` instead was tried and
+    reverted -- the simulation's ``ProcessDied`` inherits `BaseException` so that nothing on the
+    way down swallows a dead process, and catching it here stopped the crash sweep counting
+    crashes at all.
     """
     harness = Harness()
 
@@ -2435,8 +2492,12 @@ async def test_a_loop_that_dies_of_a_base_exception_is_still_given_up_on() -> No
 
     assert not actor_a.is_running()
 
-    with contextlib.suppress(ProcessLevelFailure):
+    assert not died_out_of_settle, "a chat's death reached the caller out of settle"
+
+    with pytest.raises(ProcessLevelFailure):
         await harness.aclose()
+
+    await harness.aclose()
 
 
 @pytest.mark.asyncio
@@ -2488,3 +2549,40 @@ async def test_a_loop_task_abandoned_before_it_starts_is_not_left_pending() -> N
     await second.aclose()
 
     assert second.loop_task_count() == 0, "a loop task that never started was left pending"
+
+
+@pytest.mark.asyncio
+async def test_a_cancellation_from_one_actor_s_close_is_passed_on_not_kept() -> None:
+    """A cancellation raised while closing a chat belongs to the closer, not to the chat.
+
+    Every other failure on the way down is kept for ``shutdown_failures`` so the rest still
+    closes, `BaseException` included. A `CancelledError` is the one that must not be: swallowing it
+    would leave an enclosing timeout waiting for a shutdown that had reported itself finished.
+    """
+    harness = Harness()
+
+    cancelling = CancellingDetachDebouncer(harness.debouncer)
+
+    harness.collaborators = ChatCollaborators(
+        intake=harness.fake_intake,
+        workers=harness.workers,
+        slots=harness.slots,
+        debouncer=cancelling,
+    )
+
+    harness.registry = harness.build_registry()
+
+    harness.registry.start()
+
+    harness.say(CHAT_A, ALICE, NVDA_PRICE)
+
+    await harness.settle()
+
+    with pytest.raises(asyncio.CancelledError):
+        await harness.registry.aclose()
+
+    assert cancelling.cancelled == 1
+
+    assert harness.registry.shutdown_failures() == ()
+
+    await harness.registry.aclose()
