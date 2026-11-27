@@ -38,7 +38,9 @@ DEFAULT_SQLITE_PATH = "castle.sqlite"
 class Settings(BaseSettings):
     """One process's configuration, with a default for every field."""
 
-    model_config = SettingsConfigDict(env_prefix="CASTLE_", frozen=True, extra="forbid")
+    model_config = SettingsConfigDict(
+        env_prefix="CASTLE_", frozen=True, extra="forbid", populate_by_name=True
+    )
 
     mode: RunMode = "fake"
 
@@ -50,7 +52,16 @@ class Settings(BaseSettings):
 
     fake_speed: float = Field(default=DEFAULT_FAKE_SPEED, gt=0.0)
 
-    api_key: str = ""
+    api_key: str = Field(
+        default="", validation_alias=AliasChoices("CASTLE_API_KEY", "ANTHROPIC_API_KEY")
+    )
+    """The Anthropic key, read from `ANTHROPIC_API_KEY` as well as the prefixed name.
+
+    Found by trying to start real mode from a `.env` that followed the README: the README says to
+    set `ANTHROPIC_API_KEY`, every other setting takes the `CASTLE_` prefix, and this one read only
+    the prefixed name -- so a key that was present was ignored and real mode refused to start. The
+    same fix `massive_api_key` already carried.
+    """
 
     massive_api_key: str = Field(
         default="", validation_alias=AliasChoices("CASTLE_MASSIVE_API_KEY", "MASSIVE_API_KEY")
