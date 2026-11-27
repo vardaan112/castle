@@ -251,8 +251,11 @@ OFF_LOOP_WAIT_LIMIT = 2000
 async def _wait_for_off_loop_work(registry: ActorRegistry, waits_spent: int) -> bool:
     """Spend a little **real** time when a chat is busy and the virtual clock has nothing to fire.
 
-    This is the state CI kept failing in: `pending_timers=0`, no worker, intake or delivery task
-    tracked, and a step marked half done. A step's only await is the event store's `append`, and
+    This is the state CI kept failing in: a step marked half done with no worker, intake or
+    delivery task tracked. It was first seen with no timers pending, so the wait was put in that
+    branch alone -- and CI then failed the same way with `pending_timers=1`, because a stuck step
+    is stuck whether or not some other chat has a timer due. The wait now runs every round and
+    decides for itself. A step's only await is the event store's `append`, and
     `SqliteEventStore` runs that on a thread, so the work is off the event loop entirely. A fake
     clock cannot wait for a thread and `run_until_idle` returns the moment no callback is ready,
     so the drain burned all 5000 of its rounds in milliseconds while the append was still in
@@ -313,11 +316,6 @@ async def settle_until_quiet(clock: FakeClock, registry: ActorRegistry) -> bool:
 
         if due_at is None:
             await clock.run_until_idle()
-
-            waited_for_work_off_the_loop = await _wait_for_off_loop_work(registry, waits_spent)
-
-            if waited_for_work_off_the_loop:
-                waits_spent = waits_spent + 1
         else:
             jump_seconds = (due_at - clock.now()).total_seconds()
 
@@ -327,6 +325,11 @@ async def settle_until_quiet(clock: FakeClock, registry: ActorRegistry) -> bool:
             await clock.advance(jump_seconds)
 
         rounds = rounds + 1
+
+        waited_for_work_off_the_loop = await _wait_for_off_loop_work(registry, waits_spent)
+
+        if waited_for_work_off_the_loop:
+            waits_spent = waits_spent + 1
 
         everything_is_quiet = True
 
