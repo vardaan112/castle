@@ -40,10 +40,12 @@ from chatagent.intake.debounce import ClockDebouncer
 from chatagent.intake.rules import IntakeConfig
 from chatagent.ports.event_store import EventStore, StoredEvent
 from chatagent.sim.driver import (
+    DRAIN_ROUND_LIMIT,
     NO_NOISE,
     SIM_START,
     ProcessDied,
     chat_ids_of,
+    describe_busy_chats,
     run_seed,
     settle_until_quiet,
 )
@@ -614,7 +616,16 @@ async def recover_only(
         settled = await settle_until_quiet(clock, registry)
 
         if not settled:
-            return "recovery would not settle"
+            pending_timers = clock.pending_count()
+
+            busy = describe_busy_chats(registry)
+
+            unsettled = (
+                f"recovery would not settle after {DRAIN_ROUND_LIMIT} rounds: "
+                f"pending_timers={pending_timers} busy_chats={busy}"
+            )
+
+            return unsettled
 
         for one_name in sorted(chat_ids):
             one_chat_id = chat_ids[one_name]

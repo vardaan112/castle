@@ -196,7 +196,13 @@ async def test_recovery_that_will_not_settle_is_reported_rather_than_waited_on(
         store, {"a": CRASH_CHAT}, 7, clock, MemoryGateway(clock)
     )
 
-    assert found == "recovery would not settle"
+    assert found is not None
+
+    assert found.startswith("recovery would not settle")
+
+    assert "pending_timers=" in found
+
+    assert "busy_chats=" in found
 
 
 @pytest.mark.anyio
