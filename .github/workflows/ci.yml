@@ -60,3 +60,36 @@ jobs:
 
       - name: Run the UI tests
         run: make ui-test
+
+  redpanda:
+    name: make redpanda-test (event store contract against a real broker)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      redpanda:
+        image: redpandadata/redpanda:v24.2.7
+        ports:
+          - 19092:19092
+        options: >-
+          --health-cmd "rpk cluster health | grep -q 'Healthy:.*true'"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install the project and its dev dependencies
+        run: uv sync --locked
+
+      - name: Run the Redpanda tests
+        run: make redpanda-test

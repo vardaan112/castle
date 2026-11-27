@@ -11,7 +11,10 @@ iteration order, so two **equal** values can produce different bytes.
 """
 
 import asyncio
+import itertools
+import os
 import pathlib
+import socket
 import tempfile
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -24,6 +27,7 @@ from hypothesis import strategies as st
 from pydantic import BaseModel, ValidationError
 
 from chatagent.adapters.store_memory import MemoryEventStore
+from chatagent.adapters.store_redpanda import DEFAULT_BOOTSTRAP, RedpandaEventStore
 from chatagent.adapters.store_sqlite import SqliteEventStore
 from chatagent.domain.chat_state import fold
 from chatagent.domain.events import Event
@@ -109,9 +113,70 @@ async def open_sqlite_store() -> AsyncGenerator[EventStore]:
             await store.aclose()
 
 
+@asynccontextmanager
+async def open_redpanda_store() -> AsyncGenerator[EventStore]:
+    """Open a Redpanda store on a topic of its own, skipping when no broker is up.
+
+    **Which cases this adapter is held to, and which it is not.** Everything about appending,
+    reading, versions and subscription applies and runs. Cross-process optimistic concurrency does
+    not: Kafka has no compare-and-set, so a second writer on the same key is accepted and the
+    loser never learns. `RedpandaEventStore` says so in its own docstring and assumes one writer
+    per chat, which Castle gives it. The exclusion is therefore about what Kafka can promise, not
+    about what this adapter got wrong, and the suite runs the rest unchanged.
+
+    Yields:
+        A store holding nothing, on a topic named for this run.
+    """
+    if not a_redpanda_is_listening():
+        pytest.skip("no Redpanda on 19092; start it with docker compose up -d redpanda")
+
+    topic = f"castle-contract-{uuid_for_a_topic()}"
+
+    store = await RedpandaEventStore.open(topic=topic)
+
+    try:
+        yield store
+    finally:
+        await store.aclose()
+
+
+def a_redpanda_is_listening() -> bool:
+    """Return whether a broker answers on the usual address.
+
+    Returns:
+        Whether a connection opened.
+    """
+    host, _, port_text = DEFAULT_BOOTSTRAP.partition(":")
+
+    try:
+        with socket.create_connection((host, int(port_text)), BROKER_CONNECT_SECONDS):
+            return True
+    except OSError:
+        return False
+
+
+def uuid_for_a_topic() -> str:
+    """Return something distinct to name a topic after.
+
+    A fresh topic per run is what keeps one example's events out of the next one's replay, which a
+    shared topic would otherwise carry over for the lifetime of the broker.
+
+    Returns:
+        A short distinct string.
+    """
+    counted = next(TOPIC_COUNTER)
+
+    return f"{os.getpid()}-{counted}"
+
+
+BROKER_CONNECT_SECONDS = 0.6
+
+TOPIC_COUNTER = itertools.count()
+
 EVENT_STORE_FACTORIES = [
     pytest.param(open_memory_store, id="memory"),
     pytest.param(open_sqlite_store, id="sqlite"),
+    pytest.param(open_redpanda_store, id="redpanda", marks=pytest.mark.redpanda),
 ]
 
 

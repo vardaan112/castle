@@ -1,4 +1,4 @@
-.PHONY: sim sim-ci sim-big bench ui-test install fmt lint type imports test coverage deep check ci
+.PHONY: sim sim-ci sim-big bench ui-test redpanda-test install fmt lint type imports test coverage deep check ci
 
 install:
 	uv sync
@@ -37,6 +37,9 @@ check: lint type imports test coverage
 
 ui-test:
 	uv run pytest tests/ui/ -m ui -q --no-cov -p no:randomly
+
+redpanda-test:
+	uv run pytest tests/unit/adapters/test_store_redpanda.py tests/contracts/event_store_contract.py -m redpanda -q --no-cov -p no:randomly
 
 ci: check sim-ci
 
