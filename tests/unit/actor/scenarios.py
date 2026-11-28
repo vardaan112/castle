@@ -422,6 +422,7 @@ def clarification_asked_at(
         message_ids=(f"msg-{message_index}",),
         question="which one?",
         about=about,
+        model_call_id=None,
         expires_at=START + timedelta(seconds=expires_in_s),
     )
 

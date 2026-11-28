@@ -3699,6 +3699,45 @@ def test_a_clarify_resolution_asks_the_sender_and_records_no_intake_decision() -
     assert asked.expires_at == START + timedelta(seconds=CLARIFY_TIMEOUT_S)
 
 
+def test_a_question_the_model_asked_names_the_call_that_asked_it() -> None:
+    """A clarification is a model output, and nothing else in the log links it to its call."""
+    scenario = chat_with_messages(2, ALICE)
+
+    chat = ClarifyChat(state=scenario.state, scenario=scenario, ids=SeededIdGen(SEED))
+
+    step = advance(chat, clarify_of(A_CLARIFYING_QUESTION, scenario.message_ids[1]))
+
+    asked = asked_clarifications(step)[0]
+
+    assert asked.model_call_id == make_model_call_id("mc_0001_00000000")
+
+
+def test_a_question_a_rule_asked_names_no_call() -> None:
+    """The rules spend nothing, so a call id on one would point at a call that never happened."""
+    shared_ids = EventIds()
+
+    ambiguous_state = state_from(
+        [
+            message_at(0, ALICE, "how did NVDA do?", None),
+            message_at(1, ALICE, "and the last 5 years?", None),
+            request_created_at(shared_ids, "req-one", 0, ALICE, "quick", frozenset(), None),
+            request_created_at(shared_ids, "req-two", 1, ALICE, "quick", frozenset(), None),
+            message_at(2, ALICE, "never mind", None),
+        ]
+    )
+
+    step = run(
+        ambiguous_state,
+        BurstClosed(user_id=make_user_id(ALICE), message_ids=(make_message_id("msg-2"),)),
+    )
+
+    asked = asked_clarifications(step)[0]
+
+    assert asked.model_call_id is None
+
+    assert asked.about == "cancel"
+
+
 def test_the_question_is_posted_quoting_the_message_it_is_about() -> None:
     """A clarification with no quote reads as a non sequitur in a chat with four threads in it."""
     scenario = chat_with_messages(2, ALICE)
@@ -3972,6 +4011,7 @@ def chat_where_bob_owes_a_question_about_alices_request() -> ChatState:
         message_ids=(BOBS_ANSWER_MESSAGE_ID,),
         question="which five years?",
         about="question",
+        model_call_id=None,
         expires_at=START + timedelta(seconds=CLARIFY_TIMEOUT_S),
     )
 
@@ -4029,6 +4069,7 @@ def test_an_answer_to_a_question_naming_a_request_this_chat_never_created_become
         message_ids=(BOBS_ANSWER_MESSAGE_ID,),
         question="which five years?",
         about="question",
+        model_call_id=None,
         expires_at=START + timedelta(seconds=CLARIFY_TIMEOUT_S),
     )
 
@@ -4072,6 +4113,7 @@ def test_an_answer_to_a_question_naming_the_senders_own_request_is_still_applied
         message_ids=(BOBS_ANSWER_MESSAGE_ID,),
         question="which five years?",
         about="question",
+        model_call_id=None,
         expires_at=START + timedelta(seconds=CLARIFY_TIMEOUT_S),
     )
 

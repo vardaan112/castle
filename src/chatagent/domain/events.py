@@ -872,6 +872,8 @@ class ClarificationAsked(EventBase):
 
     about: ClarificationAbout
 
+    model_call_id: ModelCallIdField | None
+
     expires_at: UtcDatetime
 
     @model_validator(mode="after")

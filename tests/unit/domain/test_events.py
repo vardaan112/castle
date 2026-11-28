@@ -617,6 +617,8 @@ def build_clarification_asked_arguments() -> dict[str, Any]:
 
     arguments["about"] = "question"
 
+    arguments["model_call_id"] = "call-1"
+
     arguments["expires_at"] = EXPIRES_AT
 
     return arguments

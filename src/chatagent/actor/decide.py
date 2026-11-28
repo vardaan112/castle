@@ -86,6 +86,7 @@ from chatagent.domain.ids import (
     FIRST_REVISION,
     EventId,
     MessageId,
+    ModelCallId,
     RequestId,
     Seq,
     UserId,
@@ -1043,6 +1044,7 @@ def _ask_for_clarification(
     now: datetime,
     config: ActorConfig,
     ids: IdGen,
+    model_call_id: ModelCallId | None,
 ) -> None:
     """Put intake's question back to the sender, unless they already owe us an answer.
 
@@ -1058,6 +1060,7 @@ def _ask_for_clarification(
         now: The time to stamp the events at.
         config: The tunables, which carry how long the question waits.
         ids: Where the event ids come from.
+        model_call_id: The call whose answer asked this, or None when a rule asked it.
     """
     sender = burst[-1].sender
 
@@ -1082,6 +1085,7 @@ def _ask_for_clarification(
         message_ids=_message_ids_of(burst),
         question=clarify.question_text,
         about=clarify.about,
+        model_call_id=model_call_id,
         expires_at=expires_at,
     )
 
@@ -1472,7 +1476,7 @@ def _on_burst_closed(
     if isinstance(outcome, RuleClarify):
         asked_by_rule = Clarify(question_text=outcome.question_text, about="cancel")
 
-        _ask_for_clarification(run, asked_by_rule, burst, now, config, ids)
+        _ask_for_clarification(run, asked_by_rule, burst, now, config, ids, None)
 
         return
 
@@ -1529,7 +1533,7 @@ def _on_intake_resolved(
     outcome = actor_input.decision
 
     if isinstance(outcome, Clarify):
-        _ask_for_clarification(run, outcome, burst, now, config, ids)
+        _ask_for_clarification(run, outcome, burst, now, config, ids, actor_input.model_call_id)
 
         return
 

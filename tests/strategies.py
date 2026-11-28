@@ -1294,6 +1294,8 @@ def draw_clarification_asked(draw: st.DrawFn) -> ClarificationAsked:
 
     about = draw(CLARIFICATION_ABOUTS)
 
+    model_call_id = draw(OPTIONAL_MODEL_CALL_IDS)
+
     expires_at = base_values.at + window
 
     event = make_clarification_asked(
@@ -1306,6 +1308,7 @@ def draw_clarification_asked(draw: st.DrawFn) -> ClarificationAsked:
         message_ids=message_ids,
         question=question,
         about=about,
+        model_call_id=model_call_id,
         expires_at=expires_at,
     )
 

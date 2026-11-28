@@ -2834,6 +2834,7 @@ def draw_chat_ask_clarification(
         message_ids=asked_ids,
         question=question,
         about="question",
+        model_call_id=None,
         expires_at=expires_at,
     )
 
