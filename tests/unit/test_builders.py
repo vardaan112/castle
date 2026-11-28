@@ -139,6 +139,11 @@ VALUE_BUILDER_EXEMPTIONS: dict[str, str] = {
     "RequestRow": "a row the event panel draws; the route's own test reads it off the response",
     "EventRow": "same, one line of the event log",
     "ChatStatePage": "same, the panel's table in one response",
+    "RequestProjection": (
+        "a row the right pane's lanes draw; the projection contract test reads it off the "
+        "response and compares it with the page's own fold"
+    ),
+    "RequestProjectionPage": "same, every lane in one response",
     "EventPage": "same, the events a panel does not have yet",
     "KnownUsers": "same, the members a switcher offers",
     "Controls": "same, what a viewer may change and what they may only see",

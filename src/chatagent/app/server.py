@@ -17,7 +17,7 @@ import pathlib
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from chatagent.adapters.gateway_web import WebGateway
 from chatagent.adapters.market_fake import FAKE_PORTFOLIO_USER_IDS
@@ -143,8 +143,59 @@ class RequestRow(BaseModel):
     question: str
 
 
+class RequestProjection(BaseModel):
+    """One request as the right pane's lanes draw it, folded from the log by the server.
+
+    This is the half of the pane's model that ``ChatState`` already holds. Four of the twelve
+    fields the lanes want are absent from it - a request's intake kind, its posted parts, how many
+    results the revision fence discarded, and when it entered each state - so the client fold is
+    strictly richer and those four are compared against a projection over raw events instead.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    request_id: str
+
+    requester: str
+
+    seq: int
+
+    state: str
+
+    revision: int
+
+    posted_revision: int | None
+
+    cost_class: str
+
+    question: str
+
+    origin_message_id: str
+
+    active_workers: tuple[str, ...]
+
+    depends_on: tuple[str, ...]
+
+
+class RequestProjectionPage(BaseModel):
+    """Every request in one chat, in the order the lanes stack them."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    version: int
+
+    requests: tuple[RequestProjection, ...]
+
+
 class EventRow(BaseModel):
-    """One applied event, as the event log shows it."""
+    """One applied event, as the event log shows it, payload and all.
+
+    ``payload`` is the whole event as JSON, because the right pane folds the log itself rather
+    than reading a view somebody computed for it. Naming the fields it wants here would mean
+    widening this model every time an event gains one, which happened twice in Phase B alone.
+    ``kind`` and ``request_id`` stay as their own fields even though the payload repeats them: the
+    chat page reads them by name and this endpoint is not allowed to break it.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -153,6 +204,8 @@ class EventRow(BaseModel):
     kind: str
 
     request_id: str | None
+
+    payload: JsonValue
 
 
 class ChatStatePage(BaseModel):
@@ -469,6 +522,67 @@ def build_app(settings: Settings, state: ServerState | None = None) -> FastAPI:
 
         return ChatStatePage(version=folded.version, requests=tuple(rows))
 
+    @app.get("/chats/{chat_id}/requests")
+    async def chat_requests(chat_id: str) -> RequestProjectionPage:
+        """Return every request this chat holds, as the right pane's lanes need them.
+
+        Separate from ``/chats/{chat_id}/state`` on purpose: that one is the chat page's table and
+        the page reads its fields by name, so the two consumers are kept independent rather than
+        one shape being stretched to serve both.
+
+        Args:
+            chat_id: The chat to read.
+
+        Returns:
+            The requests, ordered by arrival position, and the version they were folded at.
+        """
+        runtime = held.require()
+
+        actor = runtime.registry.actor_for(make_chat_id(chat_id))
+
+        if actor is None:
+            return RequestProjectionPage(version=0, requests=())
+
+        folded = actor.state
+
+        rows: list[RequestProjection] = []
+
+        for one_request_id in folded.request_order:
+            one_request = folded.requests[one_request_id]
+
+            worker_names: list[str] = []
+
+            for one_worker in sorted(one_request.active_workers):
+                worker_names.append(str(one_worker))
+
+            dependency_names: list[str] = []
+
+            for one_dependency in sorted(one_request.depends_on):
+                dependency_names.append(str(one_dependency))
+
+            posted_at = None
+
+            if one_request.posted_revision is not None:
+                posted_at = int(one_request.posted_revision)
+
+            rows.append(
+                RequestProjection(
+                    request_id=str(one_request.request_id),
+                    requester=str(one_request.requester),
+                    seq=int(one_request.seq),
+                    state=str(one_request.state.value),
+                    revision=int(one_request.revision),
+                    posted_revision=posted_at,
+                    cost_class=str(one_request.spec.cost_class),
+                    question=one_request.spec.question,
+                    origin_message_id=str(one_request.origin_message_id),
+                    active_workers=tuple(worker_names),
+                    depends_on=tuple(dependency_names),
+                )
+            )
+
+        return RequestProjectionPage(version=folded.version, requests=tuple(rows))
+
     @app.get("/chats/{chat_id}/events")
     async def events(chat_id: str, after: int = 0) -> EventPage:
         """Return the applied events a panel has not seen yet.
@@ -502,11 +616,14 @@ def build_app(settings: Settings, state: ServerState | None = None) -> FastAPI:
             if named_request is not None:
                 request_text = str(named_request)
 
+            as_json = one_stored.event.model_dump(mode="json")
+
             rows.append(
                 EventRow(
                     version=one_stored.version,
                     kind=type(one_stored.event).__name__,
                     request_id=request_text,
+                    payload=as_json,
                 )
             )
 
