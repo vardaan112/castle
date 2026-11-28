@@ -93,7 +93,7 @@ def main() -> int:
 
     app = build_app(settings)
 
-    print(f"Castle on http://{options.host}:{options.port} in {settings.mode} mode", flush=True)
+    print(f"Rook on http://{options.host}:{options.port} in {settings.mode} mode", flush=True)
 
     uvicorn.run(app, host=options.host, port=options.port, log_level="warning")
 

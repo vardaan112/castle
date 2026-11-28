@@ -631,7 +631,7 @@ def draw_incoming_for(draw: st.DrawFn, state: ChatState) -> Incoming:
         message_id=message_id,
         chat_id=state.chat_id,
         sender=draw(st.sampled_from(["alice", "bob", "carol"])),
-        text=draw(st.sampled_from(["how did NVDA do?", "never mind", "lol", "@castle hi?"])),
+        text=draw(st.sampled_from(["how did NVDA do?", "never mind", "lol", "@rook hi?"])),
         reply_to=reply_to,
         received_at=HISTORY_START + timedelta(seconds=draw(st.integers(0, 60))),
     )

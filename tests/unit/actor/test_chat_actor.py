@@ -1336,7 +1336,7 @@ async def test_the_worker_is_given_the_recent_messages_in_arrival_order() -> Non
 
     await parts.clock.advance(0.0)
 
-    third_id = say(parts, actor, ALICE, f"@castle {NVDA_PRICE}")
+    third_id = say(parts, actor, ALICE, f"@rook {NVDA_PRICE}")
 
     await drain(parts, actor)
 
@@ -1681,7 +1681,7 @@ async def test_aclose_cancels_a_delivery_that_is_still_sending() -> None:
 
     actor.start()
 
-    say(parts, actor, ALICE, f"@castle {NVDA_PRICE}")
+    say(parts, actor, ALICE, f"@rook {NVDA_PRICE}")
 
     await parts.clock.advance(2.0)
 
@@ -2094,7 +2094,7 @@ async def test_the_worker_context_keeps_the_newest_messages_not_the_oldest() -> 
     for one_index in range(24):
         chatter_ids.append(say(parts, actor, BOB, f"chatter number {one_index}"))
 
-    question_id = say(parts, actor, ALICE, f"@castle {NVDA_PRICE}")
+    question_id = say(parts, actor, ALICE, f"@rook {NVDA_PRICE}")
 
     await drain(parts, actor)
 

@@ -59,7 +59,7 @@ RECENT MESSAGES
 [m-11] dana: morning all
 
 THIS BURST
-[m-12] erin: @castle what is NVDA's dividend yield?
+[m-12] erin: @rook what is NVDA's dividend yield?
 ```
 
 ```json

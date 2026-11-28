@@ -304,7 +304,7 @@ def run_property(decorated: object) -> None:
 def test_the_config_defaults_are_the_ones_the_spec_names() -> None:
     config = IntakeConfig()
 
-    assert config.bot_handle == "@castle"
+    assert config.bot_handle == "@rook"
 
     assert config.require_mention is False
 
@@ -350,7 +350,7 @@ def test_the_config_cannot_be_changed_after_it_is_built() -> None:
 
 def test_the_config_refuses_a_field_it_does_not_declare() -> None:
     with pytest.raises(TypeError):
-        IntakeConfig(bot_handel="@castle")  # pyright: ignore[reportCallIssue]
+        IntakeConfig(bot_handel="@rook")  # pyright: ignore[reportCallIssue]
 
 
 def test_the_config_refuses_an_empty_handle() -> None:
@@ -745,7 +745,7 @@ def test_rule_4_falls_through_when_a_mention_is_not_required() -> None:
     assert hint_of(outcome) is None
 
 
-@pytest.mark.parametrize("text", ["@castle have a look", "@CASTLE have a look"])
+@pytest.mark.parametrize("text", ["@rook have a look", "@ROOK have a look"])
 def test_rule_4_falls_through_when_the_burst_names_the_bot(text: str) -> None:
     state = scripted_state()
 
@@ -775,7 +775,7 @@ def test_rule_4_falls_through_when_the_sender_already_has_a_live_request() -> No
 def test_rule_4_reads_the_whole_burst_and_not_only_its_last_message() -> None:
     state = scripted_state()
 
-    first_message = chat_message(text="@castle one moment", message_id=BURST_MESSAGE_ID)
+    first_message = chat_message(text="@rook one moment", message_id=BURST_MESSAGE_ID)
 
     second_message = chat_message(text=PLAIN_STATEMENT, message_id=SECOND_BURST_MESSAGE_ID)
 
@@ -871,7 +871,7 @@ OWNERSHIP_TEXTS = [
     "stop",
     "don't stop",
     "never mind",
-    "@castle are you there",
+    "@rook are you there",
     "nvm",
     "cancel my order on NVDA",
     "cancel that",

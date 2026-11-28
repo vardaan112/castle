@@ -325,9 +325,9 @@ def build_app(settings: Settings, state: ServerState | None = None) -> FastAPI:
     if held is None:
         held = ServerState()
 
-    app = FastAPI(title="Castle", lifespan=RuntimeLifespan(settings, held))
+    app = FastAPI(title="Rook", lifespan=RuntimeLifespan(settings, held))
 
-    app.state.castle = held
+    app.state.rook = held
 
     @app.get("/health")
     async def health() -> dict[str, str]:

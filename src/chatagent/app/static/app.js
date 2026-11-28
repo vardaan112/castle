@@ -12,7 +12,7 @@ const POLL_MS = 400;
 const STATUS_PREFIXES = ["On it", "Updated", "Quick take", "Still working"];
 const ACK_EMOJI = "\u{1F440}";
 const CANCEL_EMOJI = "\u{1F44C}";
-const BOT_NAME = "Castle";
+const BOT_NAME = "Rook";
 
 const state = {
   sender: null,
@@ -322,7 +322,7 @@ async function poll() {
   try {
     await pollOnce();
   } catch (failure) {
-    console.error("[castle] poll failed", failure);
+    console.error("[rook] poll failed", failure);
   }
   window.setTimeout(poll, POLL_MS);
 }

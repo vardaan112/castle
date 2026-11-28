@@ -541,7 +541,7 @@ def test_a_prompt_that_lost_a_rule_is_refused() -> None:
 
 def test_the_prompt_file_is_what_the_module_serves() -> None:
     """The prompt is data in the package, not a literal in the module."""
-    assert WORKER_SYSTEM_PROMPT.startswith("# Castle research worker")
+    assert WORKER_SYSTEM_PROMPT.startswith("# Rook research worker")
 
 
 @pytest.mark.parametrize(

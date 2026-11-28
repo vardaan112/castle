@@ -142,7 +142,7 @@ CHATTER_REQUIRE_MENTION = Scenario(
     steps=(
         At(t_seconds=0.0, user="alice", text="morning all"),
         At(t_seconds=1.0, user="bob", text="same here, coffee first"),
-        At(t_seconds=2.0, user="alice", text="@castle what's the price of NVDA", label="q1"),
+        At(t_seconds=2.0, user="alice", text="@rook what's the price of NVDA", label="q1"),
     ),
     require_mention=True,
 )

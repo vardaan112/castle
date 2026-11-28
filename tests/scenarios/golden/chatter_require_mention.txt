@@ -3,12 +3,12 @@ scenario: chatter_require_mention
 -- chat --
 [09:00:00] msg_000001 alice: morning all
 [09:00:01] msg_000002 bob: same here, coffee first
-[09:00:02] msg_000003 alice: @castle what's the price of NVDA
+[09:00:02] msg_000003 alice: @rook what's the price of NVDA
 [09:00:02] msg_000003 bot [req_0001_00000000:1:ack] reacted 👀
-[09:00:04] msg_000004 bot [req_0001_00000000:1:full] (reply to msg_000003 "@castle what's the price of NVDA"): Answer to: @castle what's the price of NVDA (rev 1)
+[09:00:04] msg_000004 bot [req_0001_00000000:1:full] (reply to msg_000003 "@rook what's the price of NVDA"): Answer to: @rook what's the price of NVDA (rev 1)
 
 -- requests --
-req_0001_00000000 alice seq=2 rev=1 POSTED quick "@castle what's the price of NVDA"
+req_0001_00000000 alice seq=2 rev=1 POSTED quick "@rook what's the price of NVDA"
 
 -- log --
 [09:00:00] IntakeDecided msg_000001 source=rule kind=chatter

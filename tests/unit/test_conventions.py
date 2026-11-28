@@ -3077,3 +3077,114 @@ def test_claude_md_stays_under_its_own_line_cap() -> None:
         f"CLAUDE.md is {line_count} lines, over its own {CLAUDE_MD_LINE_CAP}-line cap by "
         f"{line_count - CLAUDE_MD_LINE_CAP}; shorten prose to get under it, never a rule"
     )
+
+
+BOT_NAME = "Rook"
+
+BOT_HANDLE = "@rook"
+
+FORMER_BOT_NAME = "castle"
+
+BOT_FACING_GLOBS = (
+    "src/chatagent/intake/prompts/*.md",
+    "src/chatagent/workers/prompts/*.md",
+    "src/chatagent/app/static/*",
+    "tests/golden_sessions/raw/*.jsonl",
+    "tests/scenarios/golden/*.txt",
+)
+"""Every place the bot names itself, is addressed, or was recorded doing either.
+
+The project is still Castle - the repository, the package, the ``CASTLE_`` variables, the sqlite
+file and the two console scripts all keep that name deliberately, because renaming them strands
+every existing checkout and ``.env`` for nothing. Those files are out of this scan on purpose.
+"""
+
+
+def repository_root() -> pathlib.Path:
+    """Return the repository root."""
+    this_file = pathlib.Path(__file__).resolve()
+
+    root = this_file.parents[2]
+
+    return root
+
+
+def test_no_bot_facing_file_still_carries_the_former_name() -> None:
+    """A half-finished rename leaves the bot calling itself one thing and answering to another.
+
+    The name reaches further than a reader expects: it is in the worker and fast-take system
+    prompts, in a worked example in the classifier prompt, in the served page, and verbatim inside
+    36 recorded model calls, which are keyed by a hash of the request that holds it.
+    """
+    root = repository_root()
+
+    offenders: list[str] = []
+
+    for one_glob in BOT_FACING_GLOBS:
+        for one_path in sorted(root.glob(one_glob)):
+            if not one_path.is_file():
+                continue
+
+            text = one_path.read_text(encoding="utf-8")
+
+            lines = text.splitlines()
+
+            line_number = 0
+
+            for one_line in lines:
+                line_number = line_number + 1
+
+                if FORMER_BOT_NAME in one_line.lower():
+                    relative = one_path.relative_to(root)
+
+                    offenders.append(f"{relative}:{line_number}")
+
+    assert offenders == [], (
+        f"these files still name the bot {FORMER_BOT_NAME!r} after the rename: "
+        + "; ".join(offenders)
+    )
+
+
+def test_the_handle_the_rules_match_is_the_handle_the_classifier_prompt_teaches() -> None:
+    """A rename that moved one and not the other would pass every other test in this suite.
+
+    ``require_mention`` compares a message against ``DEFAULT_BOT_HANDLE`` lowercased, while the
+    classifier learns the handle from a worked example in its own prompt. Nothing else holds the
+    two together, so a prompt teaching ``@castle`` against rules matching ``@rook`` would read
+    every mention as chatter and no test would say why.
+    """
+    from chatagent.intake.classifier import CLASSIFY_SYSTEM_PROMPT
+    from chatagent.intake.rules import DEFAULT_BOT_HANDLE
+
+    assert DEFAULT_BOT_HANDLE == BOT_HANDLE
+
+    assert DEFAULT_BOT_HANDLE in CLASSIFY_SYSTEM_PROMPT, (
+        f"the rules match {DEFAULT_BOT_HANDLE!r} but the classifier prompt never shows it, so the "
+        f"model is being taught a handle the rules would not accept"
+    )
+
+
+def test_the_served_page_and_the_worker_prompts_agree_on_the_bot_s_name() -> None:
+    """Two places write the name today, and a rename that moved one is invisible until read.
+
+    Amendment 3 makes the page read its name from one place in Phase F; until then this holds the
+    hard-coded copies to each other so they cannot drift apart in the meantime.
+    """
+    root = repository_root()
+
+    page_script = root / "src/chatagent/app/static/app.js"
+
+    worker_prompt = root / "src/chatagent/workers/prompts/worker.md"
+
+    fast_take_prompt = root / "src/chatagent/workers/prompts/fast_take.md"
+
+    script_text = page_script.read_text(encoding="utf-8")
+
+    assert f'const BOT_NAME = "{BOT_NAME}";' in script_text
+
+    for one_prompt in [worker_prompt, fast_take_prompt]:
+        prompt_text = one_prompt.read_text(encoding="utf-8")
+
+        assert f"You are {BOT_NAME}," in prompt_text, (
+            f"{one_prompt.name} does not introduce the bot as {BOT_NAME}"
+        )

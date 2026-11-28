@@ -261,7 +261,7 @@ async def test_the_model_was_asked_as_the_worker_builds_it() -> None:
 
         assert one_call.tool_choice == "auto"
 
-        assert one_call.system.startswith("# Castle research worker")
+        assert one_call.system.startswith("# Rook research worker")
 
         assert len(one_call.tools) == 8
 

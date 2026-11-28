@@ -39,7 +39,7 @@ __all__ = [
     "text_is_a_stop_phrase",
 ]
 
-DEFAULT_BOT_HANDLE = "@castle"
+DEFAULT_BOT_HANDLE = "@rook"
 
 DEFAULT_REQUIRE_MENTION = False
 
