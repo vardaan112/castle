@@ -182,9 +182,6 @@ RESTARTING_STATES: frozenset[RequestState] = frozenset([RequestState.RUNNING, Re
 
 NO_ATTEMPTS = 0
 
-NO_REQUEST_CREATED_YET = -1
-"""Stands in for the highest arrival position in a chat that has created no request yet."""
-
 FIRST_ATTEMPT = 1
 
 DEEP_COST_CLASS = "deep"
@@ -1227,12 +1224,16 @@ def _apply_answer(
 def _arrival_position_for(state: ChatState, origin: ChatMessage) -> Seq:
     """Return the position a request created from one message takes in the chat's arrival order.
 
-    Its own message's position, unless a request from a **later** message has already been
-    created. That happens whenever this one's creation lagged, which answering a clarification
-    guarantees because it costs a second intake pass, and which two model calls returning out of
-    order can do on their own. Such a request takes the next free position instead, so its ack is
-    released after the acks already out rather than claiming a place among them it can no longer
-    have. The fold allows exactly these two positions and advances ``next_seq`` past a reservation.
+    Its own message's position, unless any request already created came from a **later** message.
+    That happens whenever this one's creation lagged, which answering a clarification guarantees
+    because it costs a second intake pass, and which two model calls returning out of order can do
+    on their own. Such a request takes the next free position instead, so its ack is released
+    after the acks already out rather than claiming a place among them it can no longer have. The
+    fold allows exactly these two positions and advances ``next_seq`` past a reservation.
+
+    The comparison is against each request rather than against a running maximum, so nothing here
+    rests on positions being handed out in creation order. They are, as it happens, which is why a
+    running maximum had a branch no test could reach.
 
     Args:
         state: The chat as it stands before the request is created.
@@ -1241,20 +1242,15 @@ def _arrival_position_for(state: ChatState, origin: ChatMessage) -> Seq:
     Returns:
         The position to stamp the request with.
     """
-    highest_created_seq = NO_REQUEST_CREATED_YET
-
     for one_request_id in state.requests:
         one_request = state.requests[one_request_id]
 
-        if one_request.seq > highest_created_seq:
-            highest_created_seq = one_request.seq
+        arrived_before_this_one = origin.seq < one_request.seq
 
-    arrived_before_a_request_already_created = origin.seq < highest_created_seq
+        if arrived_before_this_one:
+            reserved = state.next_seq
 
-    if arrived_before_a_request_already_created:
-        reserved = state.next_seq
-
-        return reserved
+            return reserved
 
     own_position = origin.seq
 

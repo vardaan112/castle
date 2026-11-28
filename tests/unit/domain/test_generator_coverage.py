@@ -263,8 +263,34 @@ def explore_request_histories(tally: CoverageTally, strategy: SearchStrategy[Leg
     run_property(explore)
 
 
+def survey_request_histories(tally: CoverageTally, strategy: SearchStrategy[LegalHistory]) -> None:
+    """Run one request-level strategy to the profile's own budget, recording what it reached.
+
+    The survey counterpart of ``explore_request_histories``, for the same reason
+    ``survey_chat_histories`` exists: a claim about what a run of random walks reaches between them
+    is a claim about their distribution, and the slow budget is too thin to make it steadily.
+
+    Args:
+        tally: Where to record what the strategy reached.
+        strategy: The request-level strategy to survey.
+    """
+    request_strategy = strategy
+
+    @given(request_strategy)
+    def survey(history: LegalHistory) -> None:
+        tally_history(tally, history.chat_id, request_history_events(history))
+
+    run_property(survey)
+
+
 def collect_coverage() -> CoverageTally:
     """Drive every history strategy the suite owns and return what they reached between them.
+
+    At the **survey** budget rather than the slow one. What this returns feeds three claims about
+    what a run of random walks reaches between them, which ``survey_chat_histories`` already
+    records as a claim about their distribution: forty walks of a weighted generator put that
+    anywhere in a wide band, and the band included losing a transition row depending on what else
+    shared the process.
 
     Returns:
         The tally, after the real transition table has been put back.
@@ -276,17 +302,17 @@ def collect_coverage() -> CoverageTally:
     with pytest.MonkeyPatch.context() as patcher:
         patcher.setattr(state_machine, "TRANSITIONS", wrapped_table)
 
-        explore_chat_histories(tally, CHAT_HISTORIES)
+        survey_chat_histories(tally, CHAT_HISTORIES)
 
-        explore_chat_histories(tally, BUSY_CHAT_HISTORIES)
+        survey_chat_histories(tally, BUSY_CHAT_HISTORIES)
 
-        explore_chat_histories(tally, DEPENDENCY_CHAIN_HISTORIES)
+        survey_chat_histories(tally, DEPENDENCY_CHAIN_HISTORIES)
 
-        explore_chat_histories(tally, OUT_OF_ORDER_HISTORIES)
+        survey_chat_histories(tally, OUT_OF_ORDER_HISTORIES)
 
-        explore_request_histories(tally, LEGAL_HISTORIES)
+        survey_request_histories(tally, LEGAL_HISTORIES)
 
-        explore_request_histories(tally, POSTING_HISTORIES)
+        survey_request_histories(tally, POSTING_HISTORIES)
 
     return tally
 
