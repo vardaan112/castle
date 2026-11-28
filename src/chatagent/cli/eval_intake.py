@@ -44,7 +44,7 @@ from chatagent.intake.classifier import (
     parse_classify_response,
     validate,
 )
-from chatagent.intake.rules import IntakeConfig, RuleDecided, apply_rules
+from chatagent.intake.rules import IntakeConfig, RuleClarify, RuleDecided, apply_rules
 from chatagent.ports.model import ModelClient, ModelError
 
 __all__ = [
@@ -377,6 +377,7 @@ def state_for(case: EvalCase) -> tuple[ChatState, tuple[ChatMessage, ...]]:
         open_questions[asked_of] = OpenQuestion(
             request_id=None,
             message_ids=tuple(their_messages),
+            about="question",
             asked_at=EVAL_INSTANT,
             expires_at=expires_at,
         )
@@ -457,6 +458,7 @@ async def score_one(
 
     The rules are not bypassed. A burst the rules decide is a burst the model never sees in
     production, so scoring it through the model would measure something the system does not do.
+    A question the rules put back is one of those: it scores as ``clarify`` and spends no call.
 
     Args:
         case: The labelled burst.
@@ -476,6 +478,13 @@ async def score_one(
         decided_by = "rule"
 
         actual_kind, actual_target = _outcome_kind(rule_outcome.decision)
+
+    elif isinstance(rule_outcome, RuleClarify):
+        decided_by = "rule"
+
+        actual_kind = CLARIFY_KIND
+
+        actual_target = None
 
     else:
         decided_by = "model"

@@ -1181,6 +1181,7 @@ def build_clarification_asked(request: Request) -> ClarificationAsked:
         request_id=request.request_id,
         message_ids=(ORIGIN_MESSAGE_ID,),
         question="which five years?",
+        about="question",
         expires_at=EXPIRES_AT,
     )
 

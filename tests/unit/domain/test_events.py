@@ -615,6 +615,8 @@ def build_clarification_asked_arguments() -> dict[str, Any]:
 
     arguments["question"] = "Which portfolio do you mean?"
 
+    arguments["about"] = "question"
+
     arguments["expires_at"] = EXPIRES_AT
 
     return arguments

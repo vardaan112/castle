@@ -35,6 +35,7 @@ from chatagent.domain.requests import Request, RequestState, is_terminal
 from chatagent.intake.rules import (
     BARE_REFERENCE_LEADS,
     BARE_REFERENCE_PHRASES,
+    CANCEL_WHICH_QUESTION,
     DEFAULT_BOT_HANDLE,
     DEFAULT_BURST_WINDOW_MS,
     DEFAULT_MAX_BURST_MESSAGES,
@@ -43,6 +44,7 @@ from chatagent.intake.rules import (
     DEFAULT_STOP_PHRASES,
     IntakeConfig,
     NeedsModel,
+    RuleClarify,
     RuleDecided,
     RuleOutcome,
     apply_rules,
@@ -196,6 +198,7 @@ def open_question_about(request_id: str | None) -> OpenQuestion:
     built_question = OpenQuestion(
         request_id=about_request,
         message_ids=asked_about,
+        about="question",
         asked_at=BASE_TIME,
         expires_at=BASE_TIME + QUESTION_WINDOW,
     )
@@ -276,6 +279,13 @@ def hint_of(outcome: RuleOutcome) -> RequestId | None:
     assert isinstance(outcome, NeedsModel), f"expected a referral to the model, got {outcome}"
 
     return outcome.target_hint
+
+
+def question_of(outcome: RuleOutcome) -> str:
+    """Return the question a rule put back, failing when it decided or referred instead."""
+    assert isinstance(outcome, RuleClarify), f"expected a question to the sender, got {outcome}"
+
+    return outcome.question_text
 
 
 def run_property(decorated: object) -> None:
@@ -637,7 +647,7 @@ def test_rule_2_counts_only_the_senders_own_requests() -> None:
     assert decision.target_request_id is None
 
 
-def test_rule_2_refers_an_ambiguous_stop_phrase_to_the_model() -> None:
+def test_rule_2_asks_which_request_an_ambiguous_stop_phrase_means() -> None:
     first_request = request_of(request_id="r-1", requester=ALICE, seq=0)
 
     second_request = request_of(request_id="r-2", requester=ALICE, seq=1)
@@ -646,7 +656,37 @@ def test_rule_2_refers_an_ambiguous_stop_phrase_to_the_model() -> None:
 
     outcome = apply_rules(state, burst_of("cancel"), DEFAULT_CONFIG)
 
-    assert hint_of(outcome) is None
+    assert question_of(outcome) == CANCEL_WHICH_QUESTION
+
+
+def test_rule_2_cancels_nothing_while_the_sender_has_not_said_which() -> None:
+    first_request = request_of(request_id="r-1", requester=ALICE, seq=0)
+
+    second_request = request_of(request_id="r-2", requester=ALICE, seq=1)
+
+    third_request = request_of(request_id="r-3", requester=ALICE, seq=2)
+
+    state = scripted_state(requests=(first_request, second_request, third_request))
+
+    outcome = apply_rules(state, burst_of("never mind"), DEFAULT_CONFIG)
+
+    assert not isinstance(outcome, RuleDecided)
+
+    assert not isinstance(outcome, NeedsModel)
+
+
+def test_rule_2_asks_rather_than_guessing_when_only_one_request_is_the_sender_s() -> None:
+    sender_first = request_of(request_id="r-1", requester=ALICE, seq=0)
+
+    sender_second = request_of(request_id="r-2", requester=ALICE, seq=1)
+
+    somebody_else = request_of(request_id="r-3", requester=BOB, seq=2)
+
+    state = scripted_state(requests=(sender_first, sender_second, somebody_else))
+
+    outcome = apply_rules(state, burst_of("stop"), DEFAULT_CONFIG)
+
+    assert question_of(outcome) == CANCEL_WHICH_QUESTION
 
 
 def test_rule_2_falls_through_when_the_text_is_not_a_stop_phrase() -> None:
@@ -775,7 +815,7 @@ def test_rule_1_beats_rule_2_by_naming_the_request_the_reply_pointed_at() -> Non
 
     ambiguous_outcome = apply_rules(state, burst_of("cancel"), DEFAULT_CONFIG)
 
-    assert hint_of(ambiguous_outcome) is None
+    assert question_of(ambiguous_outcome) == CANCEL_WHICH_QUESTION
 
     replying_burst = burst_of("cancel", reply_to=OUR_ANSWER_MESSAGE_ID)
 
@@ -1079,8 +1119,12 @@ def check_no_other_users_request_is_touched(
     Two claims, not one. A cancel must name a live request of the sender's, because cancelling
     another person's work is the worst thing these rules could do. A referral's hint must be the
     sender's too, because rule 1 is the only rule that sets one and it sets it only after checking
-    ownership, so a hint naming someone else would mean that check had stopped running.
+    ownership, so a hint naming someone else would mean that check had stopped running. A question
+    put back carries no request id at all, so it cannot point at anyone's work.
     """
+    if isinstance(outcome, RuleClarify):
+        return
+
     if isinstance(outcome, NeedsModel):
         hinted_id = outcome.target_hint
 
@@ -1169,6 +1213,8 @@ class RuleTally:
 
     hints: int = 0
 
+    clarifies: int = 0
+
     answers: int = 0
 
     chatter: int = 0
@@ -1186,6 +1232,11 @@ def record_outcome(
 
     if state_is_contested:
         tally.contested_states = tally.contested_states + 1
+
+    if isinstance(outcome, RuleClarify):
+        tally.clarifies = tally.clarifies + 1
+
+        return
 
     if isinstance(outcome, NeedsModel):
         if outcome.target_hint is not None:

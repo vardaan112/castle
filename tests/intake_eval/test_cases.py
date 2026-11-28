@@ -15,7 +15,7 @@ import pytest
 from chatagent.cli.eval_intake import EXPECTABLE_KINDS, EvalCase, load_cases
 from chatagent.intake.classifier import KIND_VALUES
 
-EXPECTED_CASE_COUNT = 60
+EXPECTED_CASE_COUNT = 62
 
 MIN_WHY_WORDS = 5
 

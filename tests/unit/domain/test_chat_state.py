@@ -596,6 +596,7 @@ def build_clarification_asked(
         request_id=request_id,
         message_ids=message_ids,
         question="which five years did you mean",
+        about="question",
         expires_at=expires_at,
     )
 
@@ -1048,18 +1049,56 @@ def test_a_request_created_from_a_message_the_chat_has_not_seen_is_a_state_error
         state.apply(created)
 
 
-def test_a_request_whose_seq_disagrees_with_its_origin_message_is_a_state_error() -> None:
-    """The position is the message's, not the request's own, so the two may not disagree."""
+def test_a_request_whose_seq_is_neither_its_origin_s_nor_the_next_free_one_is_a_state_error() -> (
+    None
+):
+    """A position is the message's own or the next free one, and never an arbitrary third."""
     message = build_message(FIRST_MESSAGE_ID, 0)
 
     received = build_message_received(1, message)
 
     state = folded([received])
 
-    mismatched = build_request_created(2, build_request(FIRST_REQUEST_ID, 1))
+    mismatched = build_request_created(2, build_request(FIRST_REQUEST_ID, 5))
 
     with pytest.raises(StateError, match="seq"):
         state.apply(mismatched)
+
+
+def test_a_request_that_lagged_may_reserve_the_next_free_position() -> None:
+    """A request created after a later message's cannot keep a place among the acks already out."""
+    message = build_message(FIRST_MESSAGE_ID, 0)
+
+    received = build_message_received(1, message)
+
+    state = folded([received])
+
+    assert state.next_seq == 1
+
+    reserved = build_request_created(2, build_request(FIRST_REQUEST_ID, 1))
+
+    after = state.apply(reserved)
+
+    created_request = after.requests[make_request_id(FIRST_REQUEST_ID)]
+
+    assert created_request.seq == 1
+
+    assert created_request.origin_message_id == make_message_id(FIRST_MESSAGE_ID)
+
+
+def test_a_reserved_position_is_never_handed_to_a_message_as_well() -> None:
+    """Two things at one position would make the outbox order them by a number that ties."""
+    message = build_message(FIRST_MESSAGE_ID, 0)
+
+    received = build_message_received(1, message)
+
+    state = folded([received])
+
+    reserved = build_request_created(2, build_request(FIRST_REQUEST_ID, 1))
+
+    after = state.apply(reserved)
+
+    assert after.next_seq == 2
 
 
 def test_a_request_created_from_a_message_that_arrived_is_recorded() -> None:
@@ -2053,6 +2092,7 @@ def build_open_question(
     arguments: dict[str, Any] = {
         "request_id": request_id,
         "message_ids": message_ids,
+        "about": "question",
         "asked_at": step_time(asked_index),
         "expires_at": step_time(expires_index) + window,
     }

@@ -2597,6 +2597,7 @@ def test_plan_never_releases_a_clarification_even_with_a_question_open() -> None
     open_question = OpenQuestion(
         request_id=None,
         message_ids=(AN_ORIGIN,),
+        about="question",
         asked_at=BASE_TIME,
         expires_at=BASE_TIME + timedelta(seconds=120.0),
     )

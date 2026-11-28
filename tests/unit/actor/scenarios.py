@@ -394,7 +394,11 @@ def status_posted_at(
 
 
 def clarification_asked_at(
-    event_ids: EventIds, user_id: str, message_index: int, expires_in_s: float
+    event_ids: EventIds,
+    user_id: str,
+    message_index: int,
+    expires_in_s: float,
+    about: str = "question",
 ) -> Event:
     """Return the event that asks one user a clarifying question.
 
@@ -403,6 +407,7 @@ def clarification_asked_at(
         user_id: Who is being asked.
         message_index: The position of the message that prompted it.
         expires_in_s: How long from the scenario's start the window runs.
+        about: Whether the question is settling an unreadable request or which one to cancel.
 
     Returns:
         The ClarificationAsked event.
@@ -416,6 +421,7 @@ def clarification_asked_at(
         request_id=None,
         message_ids=(f"msg-{message_index}",),
         question="which one?",
+        about=about,
         expires_at=START + timedelta(seconds=expires_in_s),
     )
 

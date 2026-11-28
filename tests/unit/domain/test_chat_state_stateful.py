@@ -692,6 +692,7 @@ class ChatStateMachine(RuleBasedStateMachine):
             request_id=None,
             message_ids=(self.message_ids[0],),
             question="which five years did you mean",
+            about="question",
             expires_at=expires_at,
         )
 

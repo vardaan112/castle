@@ -87,6 +87,7 @@ from chatagent.domain.ids import (
     EventId,
     MessageId,
     RequestId,
+    Seq,
     UserId,
     WorkerId,
     next_revision,
@@ -113,7 +114,7 @@ from chatagent.domain.requests import (
     is_terminal,
 )
 from chatagent.intake.classifier import Clarify
-from chatagent.intake.rules import IntakeConfig, NeedsModel, apply_rules
+from chatagent.intake.rules import IntakeConfig, NeedsModel, RuleClarify, apply_rules
 from chatagent.outbox.outbox import PermanentFailure
 from chatagent.ports.ids import IdGen
 
@@ -179,6 +180,9 @@ STARTABLE_STATES: frozenset[RequestState] = frozenset([RequestState.QUEUED, Requ
 RESTARTING_STATES: frozenset[RequestState] = frozenset([RequestState.RUNNING, RequestState.READY])
 
 NO_ATTEMPTS = 0
+
+NO_REQUEST_CREATED_YET = -1
+"""Stands in for the highest arrival position in a chat that has created no request yet."""
 
 FIRST_ATTEMPT = 1
 
@@ -572,12 +576,14 @@ def _create_request(
     if dependency_count > 0:
         created_state = RequestState.WAITING
 
+    created_seq = _arrival_position_for(run.state, origin)
+
     request = Request(
         request_id=request_id,
         chat_id=run.state.chat_id,
         requester=origin.sender,
         origin_message_id=origin.message_id,
-        seq=origin.seq,
+        seq=created_seq,
         revision=FIRST_REVISION,
         spec=spec,
         state=created_state,
@@ -1075,6 +1081,7 @@ def _ask_for_clarification(
         request_id=None,
         message_ids=_message_ids_of(burst),
         question=clarify.question_text,
+        about=clarify.about,
         expires_at=expires_at,
     )
 
@@ -1093,6 +1100,10 @@ def _clarified_message_ids(
     The original messages come first so the request this produces takes the position of the
     question rather than of the answer, which is what keeps the ack and the reply on the message
     the member actually asked. A repeat is dropped, because ``BurstCollected`` refuses one.
+
+    This is only for a question the sender could not be read as asking. A clarification about
+    which request to cancel is answered without folding the originals in, because a stop phrase
+    carries no question and a request anchored to one would be acked out of arrival order.
 
     Args:
         asked_about: The messages the clarifying question was about.
@@ -1199,9 +1210,51 @@ def _apply_answer(
 
     run.add_event(answered)
 
-    message_ids = _clarified_message_ids(open_question.message_ids, burst)
+    question_was_about_a_cancel = open_question.about == "cancel"
+
+    if question_was_about_a_cancel:
+        message_ids = _message_ids_of(burst)
+    else:
+        message_ids = _clarified_message_ids(open_question.message_ids, burst)
 
     run.add_effect(RunIntakeModel(message_ids=message_ids, target_hint=open_question.request_id))
+
+
+def _arrival_position_for(state: ChatState, origin: ChatMessage) -> Seq:
+    """Return the position a request created from one message takes in the chat's arrival order.
+
+    Its own message's position, unless a request from a **later** message has already been
+    created. That happens whenever this one's creation lagged, which answering a clarification
+    guarantees because it costs a second intake pass, and which two model calls returning out of
+    order can do on their own. Such a request takes the next free position instead, so its ack is
+    released after the acks already out rather than claiming a place among them it can no longer
+    have. The fold allows exactly these two positions and advances ``next_seq`` past a reservation.
+
+    Args:
+        state: The chat as it stands before the request is created.
+        origin: The message the request comes from.
+
+    Returns:
+        The position to stamp the request with.
+    """
+    highest_created_seq = NO_REQUEST_CREATED_YET
+
+    for one_request_id in state.requests:
+        one_request = state.requests[one_request_id]
+
+        if one_request.seq > highest_created_seq:
+            highest_created_seq = one_request.seq
+
+    arrived_before_a_request_already_created = origin.seq < highest_created_seq
+
+    if arrived_before_a_request_already_created:
+        reserved = state.next_seq
+
+        return reserved
+
+    own_position = origin.seq
+
+    return own_position
 
 
 def _apply_decision(
@@ -1380,7 +1433,7 @@ def _on_recover(run: _Run, now: datetime, ids: IdGen) -> None:
 def _on_burst_closed(
     run: _Run, actor_input: BurstClosed, now: datetime, config: ActorConfig, ids: IdGen
 ) -> None:
-    """Collect a closed window into a burst and let the rules settle it, or send it to the model.
+    """Collect a closed window into a burst, then settle it, ask about it or send it to the model.
 
     Args:
         run: The step being decided.
@@ -1413,6 +1466,13 @@ def _on_burst_closed(
 
     if isinstance(outcome, NeedsModel):
         run.add_effect(RunIntakeModel(message_ids=message_ids, target_hint=outcome.target_hint))
+
+        return
+
+    if isinstance(outcome, RuleClarify):
+        asked_by_rule = Clarify(question_text=outcome.question_text, about="cancel")
+
+        _ask_for_clarification(run, asked_by_rule, burst, now, config, ids)
 
         return
 

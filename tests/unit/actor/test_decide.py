@@ -83,7 +83,7 @@ from chatagent.domain.policy import (
 )
 from chatagent.domain.requests import RequestSpec, RequestState
 from chatagent.intake.classifier import Clarify
-from chatagent.intake.rules import IntakeConfig
+from chatagent.intake.rules import CANCEL_WHICH_QUESTION, IntakeConfig
 from chatagent.outbox.outbox import DeliveryOutcome, PermanentFailure, RetryAfter
 from chatagent.sim.invariants import ANSWERING_PARTS
 from chatagent.sim.worker_fake import answer_for
@@ -111,6 +111,7 @@ from tests.unit.actor.scenarios import (
     chat_with_a_waiting_request,
     chat_with_messages,
     chat_with_request_in,
+    clarification_asked_at,
     message_at,
     request_created_at,
     state_from,
@@ -392,6 +393,108 @@ def test_a_burst_the_rules_settle_is_decided_without_the_model() -> None:
     assert decided.source == "rule"
 
     assert decided.model_call_id is None
+
+
+def test_a_bare_stop_phrase_with_two_live_requests_asks_which_one() -> None:
+    """Nothing is cancelled on a guess: the sender named no request, so the sender is asked.
+
+    The second ``PostIntended`` is the ack this scenario's hand-built log owes ``req-one`` and
+    never posted. It is planned here whatever the burst says, so it belongs to the fixture rather
+    than to this branch.
+    """
+    shared_ids = EventIds()
+
+    ambiguous_state = state_from(
+        [
+            message_at(0, ALICE, "how did NVDA do?", None),
+            message_at(1, ALICE, "and the last 5 years?", None),
+            request_created_at(shared_ids, "req-one", 0, ALICE, "quick", frozenset(), None),
+            request_created_at(shared_ids, "req-two", 1, ALICE, "quick", frozenset(), None),
+            message_at(2, ALICE, "never mind", None),
+        ]
+    )
+
+    step = run(
+        ambiguous_state,
+        BurstClosed(user_id=make_user_id(ALICE), message_ids=(make_message_id("msg-2"),)),
+    )
+
+    assert event_types(step) == [
+        "BurstCollected",
+        "ClarificationAsked",
+        "PostIntended",
+        "PostIntended",
+    ]
+
+    asked = asked_clarifications(step)[0]
+
+    assert asked.question == CANCEL_WHICH_QUESTION
+
+    assert asked.user_id == ALICE
+
+    assert asked.request_id is None
+
+
+def test_asking_which_request_to_cancel_records_no_decision_and_cancels_nothing() -> None:
+    """A question is not a decision, and the model is never asked to guess which one was meant."""
+    shared_ids = EventIds()
+
+    ambiguous_state = state_from(
+        [
+            message_at(0, ALICE, "how did NVDA do?", None),
+            message_at(1, ALICE, "and the last 5 years?", None),
+            request_created_at(shared_ids, "req-one", 0, ALICE, "quick", frozenset(), None),
+            request_created_at(shared_ids, "req-two", 1, ALICE, "quick", frozenset(), None),
+            message_at(2, ALICE, "never mind", None),
+        ]
+    )
+
+    step = run(
+        ambiguous_state,
+        BurstClosed(user_id=make_user_id(ALICE), message_ids=(make_message_id("msg-2"),)),
+    )
+
+    assert "IntakeDecided" not in event_types(step)
+
+    assert "RequestCancelled" not in event_types(step)
+
+    assert effects_of(step, RunIntakeModel) == []
+
+
+def test_answering_a_cancel_clarification_reads_the_answer_without_the_stop_phrase() -> None:
+    """A stop phrase carries no question, so folding it in would anchor a request to it.
+
+    The question case still folds the original in, which is what keeps an unreadable request at
+    its own arrival position; a cancel cannot, or the request it produces is acked out of turn.
+    """
+    shared_ids = EventIds()
+
+    answering_state = state_from(
+        [
+            message_at(0, ALICE, "how did NVDA do?", None),
+            message_at(1, ALICE, "and the last 5 years?", None),
+            request_created_at(shared_ids, "req-one", 0, ALICE, "quick", frozenset(), None),
+            request_created_at(shared_ids, "req-two", 1, ALICE, "quick", frozenset(), None),
+            message_at(2, ALICE, "never mind", None),
+            clarification_asked_at(shared_ids, ALICE, 2, CLARIFY_TIMEOUT_S, "cancel"),
+            message_at(3, ALICE, "the NVDA one", None),
+        ]
+    )
+
+    step = run(
+        answering_state,
+        BurstClosed(user_id=make_user_id(ALICE), message_ids=(make_message_id("msg-3"),)),
+    )
+
+    assert "ClarificationAnswered" in event_types(step)
+
+    reruns = effects_of(step, RunIntakeModel)
+
+    assert len(reruns) == 1
+
+    assert reruns[0].message_ids == (make_message_id("msg-3"),)
+
+    assert make_message_id("msg-2") not in reruns[0].message_ids
 
 
 def test_a_burst_naming_no_message_this_chat_holds_decides_nothing() -> None:
@@ -3528,7 +3631,7 @@ def clarify_of(question_text: str, message_id: str) -> IntakeResolved:
     """Return the classifier answering that it could not tell what one message meant."""
     input_value = IntakeResolved(
         message_ids=(make_message_id(message_id),),
-        decision=Clarify(question_text=question_text),
+        decision=Clarify(question_text=question_text, about="question"),
         model_call_id=make_model_call_id("mc_0001_00000000"),
         fell_back=False,
     )
@@ -3647,7 +3750,7 @@ def test_a_second_question_to_a_member_who_owes_an_answer_is_refused() -> None:
 
     second = IntakeResolved(
         message_ids=(chat.scenario.message_ids[0],),
-        decision=Clarify(question_text=ANOTHER_CLARIFYING_QUESTION),
+        decision=Clarify(question_text=ANOTHER_CLARIFYING_QUESTION, about="question"),
         model_call_id=make_model_call_id("mc_0001_00000001"),
         fell_back=False,
     )
@@ -3673,7 +3776,7 @@ def test_the_first_question_stands_rather_than_being_replaced() -> None:
 
     second = IntakeResolved(
         message_ids=(chat.scenario.message_ids[0],),
-        decision=Clarify(question_text=ANOTHER_CLARIFYING_QUESTION),
+        decision=Clarify(question_text=ANOTHER_CLARIFYING_QUESTION, about="question"),
         model_call_id=None,
         fell_back=False,
     )
@@ -3868,6 +3971,7 @@ def chat_where_bob_owes_a_question_about_alices_request() -> ChatState:
         request_id=scenario.request_id,
         message_ids=(BOBS_ANSWER_MESSAGE_ID,),
         question="which five years?",
+        about="question",
         expires_at=START + timedelta(seconds=CLARIFY_TIMEOUT_S),
     )
 
@@ -3924,6 +4028,7 @@ def test_an_answer_to_a_question_naming_a_request_this_chat_never_created_become
         request_id="req-never-created",
         message_ids=(BOBS_ANSWER_MESSAGE_ID,),
         question="which five years?",
+        about="question",
         expires_at=START + timedelta(seconds=CLARIFY_TIMEOUT_S),
     )
 
@@ -3966,6 +4071,7 @@ def test_an_answer_to_a_question_naming_the_senders_own_request_is_still_applied
         request_id=scenario.request_id,
         message_ids=(BOBS_ANSWER_MESSAGE_ID,),
         question="which five years?",
+        about="question",
         expires_at=START + timedelta(seconds=CLARIFY_TIMEOUT_S),
     )
 
@@ -4036,7 +4142,7 @@ def test_the_notice_quotes_the_last_message_of_the_burst_that_was_queried() -> N
 
     both_messages = IntakeResolved(
         message_ids=scenario.message_ids,
-        decision=Clarify(question_text=A_CLARIFYING_QUESTION),
+        decision=Clarify(question_text=A_CLARIFYING_QUESTION, about="question"),
         model_call_id=None,
         fell_back=False,
     )
@@ -4179,7 +4285,7 @@ def test_a_clarify_naming_no_known_message_asks_nothing() -> None:
 
     unknown = IntakeResolved(
         message_ids=(make_message_id(UNKNOWN_MESSAGE_ID),),
-        decision=Clarify(question_text=A_CLARIFYING_QUESTION),
+        decision=Clarify(question_text=A_CLARIFYING_QUESTION, about="question"),
         model_call_id=None,
         fell_back=False,
     )
@@ -4319,7 +4425,7 @@ def test_an_expiry_due_in_the_same_step_does_not_swallow_an_arriving_question() 
 
     settling = IntakeResolved(
         message_ids=(make_message_id(ANSWER_MESSAGE_ID),),
-        decision=Clarify(question_text=ANOTHER_CLARIFYING_QUESTION),
+        decision=Clarify(question_text=ANOTHER_CLARIFYING_QUESTION, about="question"),
         model_call_id=None,
         fell_back=False,
     )

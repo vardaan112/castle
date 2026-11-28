@@ -19,6 +19,7 @@ __all__ = [
     "BARE_REFERENCE_LEADS",
     "BARE_REFERENCE_PHRASES",
     "BARE_REFERENCE_TAILS",
+    "CANCEL_WHICH_QUESTION",
     "DEFAULT_BOT_HANDLE",
     "DEFAULT_BURST_WINDOW_MS",
     "DEFAULT_MAX_BURST_MESSAGES",
@@ -28,6 +29,7 @@ __all__ = [
     "TRAILING_CHARACTERS",
     "IntakeConfig",
     "NeedsModel",
+    "RuleClarify",
     "RuleDecided",
     "RuleOutcome",
     "apply_rules",
@@ -133,6 +135,9 @@ NO_LIVE_REQUESTS = 0
 
 ONE_LIVE_REQUEST = 1
 
+CANCEL_WHICH_QUESTION = "Which of your questions do you want me to cancel?"
+"""What a sender is asked when a bare stop phrase could mean any of several live requests."""
+
 
 def normalised_text(raw: str) -> str:
     """Return the text a stop phrase is compared against: lowercased and trimmed.
@@ -232,8 +237,21 @@ class NeedsModel:
     target_hint: RequestId | None
 
 
-type RuleOutcome = RuleDecided | NeedsModel
-"""What the rules concluded: a decision, or a referral to the model.
+@dataclass(frozen=True)
+class RuleClarify:
+    """The rules know the burst is a cancel but not which request, so the sender is asked.
+
+    A bare stop phrase with two or more live requests names none of them, and the model cannot
+    recover what the text never carried: referring it there buys a guess, while asking costs one
+    message and cancels nothing until the sender says which. The question travels as plain text
+    because ``Clarify`` lives in ``classifier``, which imports this module.
+    """
+
+    question_text: str
+
+
+type RuleOutcome = RuleDecided | NeedsModel | RuleClarify
+"""What the rules concluded: a decision, a question to put back, or a referral to the model.
 
 Like the unions in ``domain/policy.py`` this carries no discriminator. It is produced here and
 read by intake in the same call, never serialised, so ``isinstance`` narrowing is all either side
@@ -502,7 +520,9 @@ def apply_rules(
        phrase cancels that request and anything else is referred with the request as the hint. A
        reply that resolves to nothing, to a finished request or to someone else's falls through.
     2. The last message is a stop phrase: one live request of the sender's is cancelled, no live
-       request is chatter, and two or more are ambiguous and go to the model.
+       request is chatter, and two or more are asked which one, cancelling nothing. A sender who
+       already owes an answer is not asked a second question and falls through to rule 3, because
+       the actor keeps one open question per member and a refused question would settle nothing.
     3. The sender owes an answer to a clarifying question: the burst is that answer.
     4. The chatter gate, when ``require_mention`` is on: no handle, no question mark and no live
        request of the sender's is chatter.
@@ -577,9 +597,12 @@ def apply_rules(
 
             return ignored
 
-        ambiguous = NeedsModel(target_hint=None)
+        sender_already_owes_an_answer = sender in state.open_questions
 
-        return ambiguous
+        if not sender_already_owes_an_answer:
+            ambiguous = RuleClarify(question_text=CANCEL_WHICH_QUESTION)
+
+            return ambiguous
 
     open_question = state.open_questions.get(sender)
 

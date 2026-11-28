@@ -2833,6 +2833,7 @@ def draw_chat_ask_clarification(
         request_id=request_id,
         message_ids=asked_ids,
         question=question,
+        about="question",
         expires_at=expires_at,
     )
 

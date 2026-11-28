@@ -29,7 +29,10 @@ from chatagent.domain.decisions import (
     IntakeDecision,
     IntakeKind,
 )
-from chatagent.domain.events import MAX_CLARIFICATION_QUESTION_LENGTH
+from chatagent.domain.events import (
+    MAX_CLARIFICATION_QUESTION_LENGTH,
+    ClarificationAbout,
+)
 from chatagent.domain.ids import MessageId, RequestId, UserId
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import MAX_TICKERS, CostClass, Request, is_terminal
@@ -263,6 +266,8 @@ class Clarify:
     """
 
     question_text: str
+
+    about: ClarificationAbout
 
     def __post_init__(self) -> None:
         """Reject a question the chat could not answer or the log could not record.
@@ -1172,7 +1177,7 @@ def _reference_outcome(
     target_count = len(plausible_targets)
 
     if target_count > ONE_LIVE_REQUEST:
-        ambiguous = Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+        ambiguous = Clarify(question_text=AMBIGUOUS_TARGET_QUESTION, about="question")
 
         return ambiguous
 
@@ -1291,7 +1296,7 @@ def _decision_from(
             target_is_ambiguous = len(plausible_targets) > ONE_LIVE_REQUEST
 
             if target_is_ambiguous:
-                ambiguous = Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+                ambiguous = Clarify(question_text=AMBIGUOUS_TARGET_QUESTION, about="question")
 
                 return ambiguous
 

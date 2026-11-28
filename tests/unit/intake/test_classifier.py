@@ -1298,7 +1298,7 @@ def test_a_low_confidence_amend_with_two_plausible_targets_asks_which() -> None:
 
     outcome = validate(raw, two_live_requests_of_alices(), burst_of(A_BURST_TEXT), None)
 
-    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION, about="question")
 
 
 def test_a_low_confidence_cancel_with_two_plausible_targets_asks_which() -> None:
@@ -1306,7 +1306,7 @@ def test_a_low_confidence_cancel_with_two_plausible_targets_asks_which() -> None
 
     outcome = validate(raw, two_live_requests_of_alices(), burst_of(A_BURST_TEXT), None)
 
-    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION, about="question")
 
 
 def test_a_low_confidence_amend_with_no_live_request_of_the_senders_is_demoted() -> None:
@@ -1379,7 +1379,7 @@ def test_a_burst_that_only_points_with_two_live_requests_asks_which(text: str) -
 
     outcome = validate(a_raw_new(question=text), state, burst_of(text), None)
 
-    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION, about="question")
 
 
 @pytest.mark.parametrize("text", BARE_REFERENCE_BURSTS)
@@ -1535,7 +1535,7 @@ def test_a_pointing_burst_is_settled_the_same_way_whatever_the_model_read_it_as(
 
     outcome = validate(raw, two_live_requests_of_alices(), burst_of("that one"), None)
 
-    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION, about="question")
 
 
 def test_a_chatter_reading_of_a_pointing_burst_amends_her_one_live_request() -> None:
@@ -1569,7 +1569,7 @@ def test_an_answer_reading_of_a_pointing_burst_is_settled_by_the_state_too() -> 
 def test_a_clarification_with_no_question_cannot_be_built() -> None:
     """A question nobody could answer is a value, not a behaviour, so it is refused here."""
     with pytest.raises(ValueError, match="question_text must not be empty"):
-        Clarify(question_text="")
+        Clarify(question_text="", about="question")
 
 
 def test_the_clarifying_question_fits_in_the_event_that_records_it() -> None:
@@ -1584,14 +1584,14 @@ def test_a_clarification_longer_than_the_event_allows_cannot_be_built() -> None:
     over_the_cap = "A" * (MAX_CLARIFICATION_QUESTION_LENGTH + 1)
 
     with pytest.raises(ValueError, match="question_text must be at most"):
-        Clarify(question_text=over_the_cap)
+        Clarify(question_text=over_the_cap, about="question")
 
 
 def test_a_clarification_exactly_at_the_cap_is_accepted() -> None:
     """The bound is inclusive, which is the only thing that tells it from a stricter one."""
     at_the_cap = "A" * MAX_CLARIFICATION_QUESTION_LENGTH
 
-    built = Clarify(question_text=at_the_cap)
+    built = Clarify(question_text=at_the_cap, about="question")
 
     assert len(built.question_text) == MAX_CLARIFICATION_QUESTION_LENGTH
 
@@ -1706,7 +1706,7 @@ def test_a_reply_to_someone_elses_request_settles_nothing() -> None:
 
     outcome = validate(raw, two_live_requests_of_alices(), burst_of(A_BURST_TEXT), hint)
 
-    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION)
+    assert outcome == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION, about="question")
 
 
 def test_a_reply_to_a_request_that_has_finished_settles_nothing() -> None:

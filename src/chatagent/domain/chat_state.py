@@ -88,6 +88,7 @@ from chatagent.domain.events import (
     AmendRejected,
     BurstCollected,
     ChatterIgnored,
+    ClarificationAbout,
     ClarificationAnswered,
     ClarificationAsked,
     ClarificationExpired,
@@ -230,6 +231,8 @@ class OpenQuestion(BaseModel):
     request_id: RequestIdField | None
 
     message_ids: tuple[MessageIdField, ...] = Field(min_length=MIN_MESSAGE_ID_COUNT)
+
+    about: ClarificationAbout
 
     asked_at: UtcDatetime
 
@@ -648,11 +651,14 @@ def _sorted_request_ids(ids: frozenset[RequestId]) -> list[RequestId]:
 
 
 def _check_request_comes_from_a_received_message(state: ChatState, created: Request) -> None:
-    """Raise unless the message a request came from is one this chat received at that position.
+    """Raise unless a request sits at its origin message's position or at the next free one.
 
     The request's ``seq`` is its place in the chat's arrival order and the outbox releases answers
     by it, so a request stamped with a position its own message does not carry would be ordered
-    against every other request by a number that means nothing.
+    against every other request by a number that means nothing. One position other than its own
+    message's is allowed: the next free one, which a request whose creation lagged behind a later
+    message's reserves so that its ack is still released after everything already acked. Those are
+    the only two, so a position is never arbitrary.
 
     Args:
         state: The state before the creation.
@@ -660,7 +666,7 @@ def _check_request_comes_from_a_received_message(state: ChatState, created: Requ
 
     Raises:
         StateError: If this chat has never received the origin message, or the request's seq is
-            not the one that message was stamped with.
+            neither that message's nor the next free position.
     """
     origin_message_id = created.origin_message_id
 
@@ -674,10 +680,15 @@ def _check_request_comes_from_a_received_message(state: ChatState, created: Requ
 
         raise StateError(unknown_message)
 
-    if created.seq != origin_message.seq:
+    seq_is_the_origin_message_s = created.seq == origin_message.seq
+
+    seq_is_the_next_free_position = created.seq == state.next_seq
+
+    if not seq_is_the_origin_message_s and not seq_is_the_next_free_position:
         mismatched_message = (
             f"request {created.request_id} is stamped seq {created.seq} while its origin message "
-            f"{origin_message_id} is stamped seq {origin_message.seq}"
+            f"{origin_message_id} is stamped seq {origin_message.seq} and the next free position "
+            f"is {state.next_seq}"
         )
 
         raise StateError(mismatched_message)
@@ -765,6 +776,9 @@ def _check_dependencies_can_still_finish(state: ChatState, created: Request) -> 
 def _request_created_changes(state: ChatState, event: RequestCreated) -> _StateChanges:
     """Return the changes a created request makes: the request index and the arrival order.
 
+    A request that took the next free position rather than its own message's advances ``next_seq``
+    past it, so the position it reserved is never handed to a message as well.
+
     ``attempts`` is left alone, so a request that has never run has no entry at all rather than an
     entry of zero, and the first ``WorkerStarted`` makes it attempt one. ``results`` is left alone
     too: a created request has no answer in any state it can be created in.
@@ -809,6 +823,11 @@ def _request_created_changes(state: ChatState, event: RequestCreated) -> _StateC
     new_order = _request_order_with(state, created_request)
 
     changes: _StateChanges = {"requests": new_requests, "request_order": new_order}
+
+    reservation_was_taken = created_request.seq == state.next_seq
+
+    if reservation_was_taken:
+        changes["next_seq"] = next_seq(state.next_seq)
 
     return changes
 
@@ -1009,6 +1028,7 @@ def _clarification_asked_changes(state: ChatState, event: ClarificationAsked) ->
     new_question = OpenQuestion(
         request_id=event.request_id,
         message_ids=event.message_ids,
+        about=event.about,
         asked_at=event.at,
         expires_at=event.expires_at,
     )

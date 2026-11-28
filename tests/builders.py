@@ -960,6 +960,7 @@ def make_clarification_asked(
     request_id: str | None,
     message_ids: tuple[str, ...],
     question: str,
+    about: str,
     expires_at: datetime,
 ) -> ClarificationAsked:
     """Return the event that puts one clarifying question to one sender."""
@@ -972,6 +973,7 @@ def make_clarification_asked(
         "request_id": request_id,
         "message_ids": message_ids,
         "question": question,
+        "about": about,
         "expires_at": expires_at,
     }
 

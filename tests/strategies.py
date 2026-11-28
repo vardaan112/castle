@@ -50,6 +50,7 @@ from chatagent.domain.events import (
     AmendRejected,
     BurstCollected,
     ChatterIgnored,
+    ClarificationAbout,
     ClarificationAnswered,
     ClarificationAsked,
     ClarificationExpired,
@@ -525,6 +526,12 @@ FULL_POST_PART = "full"
 INTAKE_KIND_VALUES: list[IntakeKind] = list(get_args(IntakeKind))
 
 INTAKE_KINDS: SearchStrategy[IntakeKind] = st.sampled_from(INTAKE_KIND_VALUES)
+
+CLARIFICATION_ABOUT_VALUES: list[ClarificationAbout] = list(get_args(ClarificationAbout))
+
+CLARIFICATION_ABOUTS: SearchStrategy[ClarificationAbout] = st.sampled_from(
+    CLARIFICATION_ABOUT_VALUES
+)
 
 CONFIDENCE_VALUES: list[Confidence] = list(get_args(Confidence))
 
@@ -1285,6 +1292,8 @@ def draw_clarification_asked(draw: st.DrawFn) -> ClarificationAsked:
 
     window = draw(CLARIFICATION_WINDOWS)
 
+    about = draw(CLARIFICATION_ABOUTS)
+
     expires_at = base_values.at + window
 
     event = make_clarification_asked(
@@ -1296,6 +1305,7 @@ def draw_clarification_asked(draw: st.DrawFn) -> ClarificationAsked:
         request_id=request_id,
         message_ids=message_ids,
         question=question,
+        about=about,
         expires_at=expires_at,
     )
 

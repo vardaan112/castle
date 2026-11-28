@@ -58,6 +58,7 @@ __all__ = [
     "AmendRejected",
     "BurstCollected",
     "ChatterIgnored",
+    "ClarificationAbout",
     "ClarificationAnswered",
     "ClarificationAsked",
     "ClarificationExpired",
@@ -117,6 +118,14 @@ MAX_CLARIFICATION_QUESTION_LENGTH = 500
 IntakeSource = Literal["rule", "model", "fallback"]
 
 AmendMode = Literal["in_place", "steer", "restart"]
+
+ClarificationAbout = Literal["question", "cancel"]
+"""What a clarifying question is trying to settle.
+
+A ``question`` could not be read as a request at all, so the answer completes it and the
+request that follows belongs at the original message's position. A ``cancel`` names which of
+several live requests to drop; the original text carries no question, so folding it into the
+answer would anchor a new request to a stop phrase."""
 
 RejectionReason = Literal["already_posted"]
 
@@ -860,6 +869,8 @@ class ClarificationAsked(EventBase):
         min_length=MIN_CLARIFICATION_QUESTION_LENGTH,
         max_length=MAX_CLARIFICATION_QUESTION_LENGTH,
     )
+
+    about: ClarificationAbout
 
     expires_at: UtcDatetime
 
