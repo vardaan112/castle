@@ -1,5 +1,9 @@
 # Castle
 
+[![gate](https://github.com/vardaan112/castle/actions/workflows/ci.yml/badge.svg)](https://github.com/vardaan112/castle/actions/workflows/ci.yml)
+
+<!-- Krish: replace with your own opener -->
+
 A group chat where a bot answers several questions at once, keeps the answers in an order a reader
 can follow, and copes when somebody changes their mind halfway through. Three people ask about
 their portfolios in the same minute; one question is quick, one needs a chart, one is a deep dive.
@@ -11,8 +15,9 @@ state machine.
 
 ![Castle answering two overlapping questions](docs/img/1-overlapping-questions.png)
 
-A recording of the full demo is at [`docs/demo.webm`](docs/demo.webm); `ffmpeg` was not available
-on the machine that made it, so it is a video rather than a GIF.
+A recording of the full demo is at [`docs/demo.webm`](docs/demo.webm).
+`uv run python scripts/demo.py --gif` records it again and converts it, and
+`--gif --from docs/demo.webm` converts the recording already there without driving a browser.
 
 ## Quick start
 
@@ -99,7 +104,7 @@ Every number below is produced by a named command and written to a file in `.rep
 | Claim | Number | Where it comes from |
 | --- | --- | --- |
 | Parallel beats serial on a mixed workload | 16 questions: **176.6s serial, 36.6s parallel, 4.83x**, peak 8 workers | `make bench` → `.reports/benchmark.md` |
-| The classifier reads intent correctly | **58/60 kinds (96.7%)**, **60/60 targets (100%)** | `uv run eval-intake --live` → `.reports/intake-eval.md` |
+| The classifier reads intent correctly | **58/60 kinds (96.7%)**, **60/60 targets (100%)**, measured before two cases were added in B1 and not re-run since | `uv run eval-intake --live` → `.reports/intake-eval.md` |
 | The simulation finds no broken invariant | 1,000 seeds and 250 crash seeds, **11 passed** | `make sim-ci` |
 | A crash never costs a duplicate answer | every crash seed, at four boundaries | `tests/sim/test_crash_seeds.py` |
 | Recorded sessions replay with no network | three sessions, empty diff | `uv run replay` |
@@ -153,30 +158,33 @@ module, and they are written down here because here is where a reader will look:
 
 ## What I would do next
 
-- **Speculative start with adoption.** Begin a worker on a question before the classifier returns,
-  and adopt the run if the classification matches; today the classifier is on the critical path.
 - **A real platform gateway.** `ChatGateway` has two implementations and a contract suite; Slack
   or iMessage is a third, not a rewrite.
+- **A durable workflow engine.** Temporal or Restate would survive a process death without the
+  replay this design does by hand.
+- **Speculative start with adoption.** Begin a worker on a question before the classifier returns,
+  and adopt the run if the classification matches; today the classifier is on the critical path.
+- **Evals from real chat logs.** The 62 labelled cases were written by hand, so they test the
+  cases somebody thought of. Real transcripts would show which bursts the rules and the classifier
+  actually disagree about.
 - **Per-user fairness.** The scheduler is global and cost-aware but has no notion of one member
   monopolising the workers.
 - **Thinking-aware budgets.** Extended thinking spends tokens the current budgets count but do not
   anticipate.
-- **Durable workflows.** Temporal or Restate would survive a process death without the replay this
-  design does by hand.
 
 ## Testing
 
 | Command | What it proves | Roughly |
 | --- | --- | --- |
-| `make check` | lint, types, the eight import contracts, every test but the three marked tiers, the coverage bars | about 90s |
-| `make ci` | the above plus 1,000 simulated seeds and 250 crash seeds | about 200s |
+| `make check` | lint, types, the eight import contracts, every test but the three marked tiers, the coverage bars | about 120s |
+| `make ci` | the above plus 1,000 simulated seeds and 250 crash seeds | about 220s |
 | `make sim` | 2,000 seeds and 500 crash seeds | a few minutes |
 | `make sim-big` | 10,000 seeds | long; run it once |
 | `make deep` | the whole suite under Hypothesis's deep profile | about 80 minutes |
 | `make ui-test` | the demo page driven in a real browser | 12s |
 | `make redpanda-test` | the event store contract against a real broker | needs docker |
 | `make bench` | the parallel-versus-serial benchmark | seconds |
-| `uv run eval-intake --live` | the classifier against 60 labelled cases | 50 model calls |
+| `uv run eval-intake --live` | the classifier against 62 labelled cases | 50 model calls |
 
 ## Repo map
 
