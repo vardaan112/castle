@@ -164,8 +164,32 @@ def test_the_log_survives_every_crash(crash_outcomes: tuple[CrashOutcome, ...]) 
     assert shrunk == [], "; ".join(shrunk)
 
 
+def test_no_crash_inverts_the_ack_order(crash_outcomes: tuple[CrashOutcome, ...]) -> None:
+    """Invariant 5 now holds across a crash, so the count that was kept aside is held at zero.
+
+    It was not always zero. Recovery re-bursts a message the dead process left unsettled, and the
+    request that followed used to take that message's early arrival position, so its ack came out
+    after one a later message had already been given. Part B1 made a request whose creation lagged
+    reserve the next free position instead, which mends it: measured over 150 seeds, 32 of 75
+    deaths inverted the order before that change and 0 of 72 after it.
+
+    ``ack_order_broken_by_the_crash`` was recorded and read by nothing, which is the same as not
+    checking it. This is the check.
+    """
+    inverted: list[str] = []
+
+    for one in crash_outcomes:
+        if one.ack_order_broken_by_the_crash:
+            inverted.append(f"{one.boundary} seed {one.seed}")
+
+    assert inverted == [], (
+        "these crashes released acks out of arrival order, which part B1 made impossible: "
+        + "; ".join(inverted)
+    )
+
+
 def test_recovery_breaks_no_invariant(crash_outcomes: tuple[CrashOutcome, ...]) -> None:
-    """Every invariant but the ack order holds over a log that spans two processes."""
+    """Every invariant holds over a log that spans two processes, the ack order included."""
     broken: list[str] = []
 
     for one in crash_outcomes:

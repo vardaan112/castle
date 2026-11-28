@@ -23,19 +23,16 @@ import pytest
 from chatagent.sim.driver import NO_NOISE, run_seed
 from chatagent.sim.timeline import EVERY_PROFILE, Profile
 
-GATE_SEEDS = 100
-"""How many seeds the gate runs, which is **half** what the brief asks for.
+GATE_SEEDS = 200
+"""How many seeds the gate runs, which is what the brief asks for.
 
-The brief asks for 200 and for `make check` to stay under 120 seconds, and those two stopped being
-compatible once part 7.2's fast take added a timer to every deep request. Measured on a quiet
-machine: the suite is 57 seconds uninstrumented and 108 under branch coverage, and the two seed
-tests are 48.5 and 28.5 of that -- nearly 70% of the critical path, because the driver executes
-more production code per test than anything else here. `sysmon`, the fast coverage core, cannot
-measure branches in this version, and `CLAUDE.md` requires branch coverage.
+It was 100 for most of the build, because the brief's 200 seeds and its 120-second cap had stopped
+being compatible. Both halves of that have since moved: the cap is 150 seconds, and the seed tests
+are far cheaper than when the deviation was recorded. `make sim` still runs 2,000, because a gate's
+job is to catch a regression quickly while thoroughness lives in the deep block.
 
-So the gate runs 100 seeds and `make sim` still runs 2,000. A gate's job is to catch a regression
-quickly; thoroughness lives in the deep block. Recorded as a deviation rather than left as a
-quietly missed number.
+Measurements live in `.reports/`, not here, for exactly the reason this docstring is being
+rewritten: the figures the old one quoted were stale by the time they were acted on.
 """
 
 SEED_COUNT_VARIABLE = "CASTLE_SIM_SEEDS"
