@@ -5,11 +5,17 @@ chat actions -- killing the server, replaying a session, and running the simulat
 so they are named in the printed summary rather than mimed in the browser.
 
 Run it with `uv run python scripts/demo.py`. It starts its own server, so nothing needs to be
-running first, and leaves a video behind for `docs/demo.gif`.
+running first, and leaves a video behind.
+
+`--gif` converts that recording to `docs/demo.gif`. `--gif --from <webm>` converts a recording
+that already exists and launches no browser, which is how the pipeline is exercised without
+spending three minutes driving the page. **The GIF is deliberately not committed here**: Phase F
+records the one that ships, because it has to show the new split-screen UI.
 """
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import socket
 import threading
@@ -21,12 +27,15 @@ from playwright.sync_api import Page, ViewportSize, sync_playwright
 
 from chatagent.app.config import Settings
 from chatagent.app.server import build_app
+from chatagent.cli.gif import GifConversionError, webm_to_gif
 
 VIDEO_DIRECTORY = pathlib.Path(".reports/demo-video")
 
 SCREENSHOT_DIRECTORY = pathlib.Path("docs/img")
 
 KEPT_VIDEO = pathlib.Path("docs/demo.webm")
+
+KEPT_GIF = pathlib.Path("docs/demo.gif")
 
 VIEWPORT_WIDTH = 1360
 
@@ -243,12 +252,74 @@ def capture(page: Page, number: int, name: str) -> None:
     page.screenshot(path=str(where))
 
 
-def main() -> int:
-    """Record the demo and say where it landed.
+def parse_options(argv: list[str] | None = None) -> argparse.Namespace:
+    """Return what was asked for on the command line.
+
+    Args:
+        argv: The arguments to read, or None to read the process's own.
+
+    Returns:
+        The parsed options.
+    """
+    parser = argparse.ArgumentParser(prog="demo", description="Drive the demo page and record it.")
+
+    parser.add_argument(
+        "--gif", action="store_true", help=f"also write {KEPT_GIF} from the recording"
+    )
+
+    parser.add_argument(
+        "--from",
+        dest="existing",
+        default=None,
+        help="convert this recording instead of driving the page, which launches no browser",
+    )
+
+    options = parser.parse_args(argv)
+
+    return options
+
+
+def convert_and_report(source: pathlib.Path) -> int:
+    """Write the GIF beside the recording and say how big it came out.
+
+    Args:
+        source: The recording to convert.
 
     Returns:
         The process exit code.
     """
+    try:
+        written = webm_to_gif(source, KEPT_GIF)
+    except GifConversionError as refusal:
+        print(f"gif: {refusal}")
+
+        return 1
+
+    print(f"gif: {written} ({written.stat().st_size} bytes)")
+
+    print("not committed here on purpose: Phase F records the GIF that ships")
+
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Record the demo and say where it landed, or convert a recording already made.
+
+    Args:
+        argv: The arguments to read, or None to read the process's own.
+
+    Returns:
+        The process exit code.
+    """
+    options = parse_options(argv)
+
+    if options.existing is not None:
+        existing_source = pathlib.Path(options.existing)
+
+        converted = convert_and_report(existing_source)
+
+        return converted
+
     VIDEO_DIRECTORY.mkdir(parents=True, exist_ok=True)
 
     for one_old in VIDEO_DIRECTORY.glob("*.webm"):
@@ -303,6 +374,11 @@ def main() -> int:
 
     for one_step in STEPS_NOT_IN_THE_BROWSER:
         print(f"  - {one_step}")
+
+    if options.gif:
+        converted = convert_and_report(KEPT_VIDEO)
+
+        return converted
 
     return 0
 

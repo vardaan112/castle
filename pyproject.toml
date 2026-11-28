@@ -30,6 +30,7 @@ dev = [
     "import-linter",
     "pre-commit",
     "pytest-playwright",
+    "imageio-ffmpeg>=0.8.2",
 ]
 
 [build-system]
