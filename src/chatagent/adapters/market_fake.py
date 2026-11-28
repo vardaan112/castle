@@ -15,6 +15,7 @@ from chatagent.ports.market_data import (
     Bar,
     Fundamentals,
     Holding,
+    NoDataAsOfError,
     Position,
     Quote,
     UnknownTickerError,
@@ -560,12 +561,12 @@ def _visible_day_or_raise(as_of: datetime) -> date:
         The newest trading day whose close has passed.
 
     Raises:
-        ValueError: If no bar in this fake's range had closed by then.
+        NoDataAsOfError: If no bar in this fake's range had closed by then.
     """
     visible_day = _latest_visible_trading_day(as_of)
 
     if visible_day is None:
-        raise ValueError(_no_data_message(as_of))
+        raise NoDataAsOfError(_no_data_message(as_of))
 
     return visible_day
 
@@ -577,12 +578,12 @@ def _check_as_of_is_covered(as_of: datetime) -> None:
         as_of: The instant to read as of.
 
     Raises:
-        ValueError: If no bar in this fake's range had closed by then.
+        NoDataAsOfError: If no bar in this fake's range had closed by then.
     """
     visible_day = _latest_visible_trading_day(as_of)
 
     if visible_day is None:
-        raise ValueError(_no_data_message(as_of))
+        raise NoDataAsOfError(_no_data_message(as_of))
 
 
 class FakeMarket:
@@ -600,7 +601,8 @@ class FakeMarket:
 
         Raises:
             UnknownTickerError: If this fake holds no series under that symbol.
-            ValueError: If no bar had closed by then, or the symbol is unusable.
+            NoDataAsOfError: If no bar in this fake's range had closed by then.
+            ValueError: If the symbol is not a usable symbol at all.
         """
         known = _known_ticker(ticker)
 
@@ -686,7 +688,8 @@ class FakeMarket:
 
         Raises:
             UnknownTickerError: If this fake holds no series under that symbol.
-            ValueError: If no bar had closed by then, or the symbol is unusable.
+            NoDataAsOfError: If no bar in this fake's range had closed by then.
+            ValueError: If the symbol is not a usable symbol at all.
         """
         known = _known_ticker(ticker)
 
@@ -733,7 +736,8 @@ class FakeMarket:
 
         Raises:
             UnknownTickerError: If this fake holds no fund under that symbol.
-            ValueError: If no bar had closed by then, or the symbol is unusable.
+            NoDataAsOfError: If no bar in this fake's range had closed by then.
+            ValueError: If the symbol is not a usable symbol at all.
         """
         known = _known_etf(etf)
 

@@ -26,6 +26,7 @@ __all__ = [
     "MarketAuthError",
     "MarketData",
     "MarketDataError",
+    "NoDataAsOfError",
     "PortfolioSource",
     "Position",
     "Quote",
@@ -69,6 +70,16 @@ class UnsupportedByPlanError(MarketDataError):
     Not an error in the question and not a fault in the key: a reader has to be able to tell "we
     cannot look that up on this plan" from "that ticker does not exist", because only one of them
     is worth rephrasing the question over.
+    """
+
+
+class NoDataAsOfError(MarketDataError):
+    """The source holds the symbol but nothing that had closed by the instant asked for.
+
+    Separate from an unknown ticker because the symbol is real and the question is answerable at
+    a later instant, and separate from a programming fault because asking about a time before a
+    source's coverage begins is a thing a question can legitimately do. A reader that could not
+    tell the two apart would report a typo for a date.
     """
 
 

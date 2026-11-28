@@ -25,6 +25,8 @@ from chatagent.domain.ids import make_user_id
 from chatagent.ports.market_data import (
     Bar,
     MarketData,
+    MarketDataError,
+    NoDataAsOfError,
     PortfolioSource,
     UnknownTickerError,
     UnknownUserError,
@@ -256,14 +258,31 @@ async def test_an_as_of_before_any_bar_closed_yields_no_history_and_refuses_a_qu
 
     assert bars == ()
 
-    with pytest.raises(ValueError, match="nothing to read"):
+    with pytest.raises(NoDataAsOfError, match="nothing to read"):
         await market.get_quote("NVDA", BEFORE_EVERYTHING)
 
-    with pytest.raises(ValueError, match="nothing to read"):
+    with pytest.raises(NoDataAsOfError, match="nothing to read"):
         await market.get_fundamentals("NVDA", BEFORE_EVERYTHING)
 
-    with pytest.raises(ValueError, match="nothing to read"):
+    with pytest.raises(NoDataAsOfError, match="nothing to read"):
         await market.get_etf_holdings("QQQ", BEFORE_EVERYTHING)
+
+
+async def test_an_as_of_before_coverage_refuses_with_the_port_s_own_error() -> None:
+    """A caller catching the port's base must catch this, or a date reads as a broken adapter.
+
+    `tools.py` turns any exception into an error outcome naming its type, so a bare `ValueError`
+    there was indistinguishable from a fault in the adapter rather than a limit of the source.
+    """
+    market = FakeMarket()
+
+    with pytest.raises(MarketDataError):
+        await market.get_quote("NVDA", BEFORE_EVERYTHING)
+
+    with pytest.raises(NoDataAsOfError) as refusal:
+        await market.get_quote("NVDA", BEFORE_EVERYTHING)
+
+    assert not isinstance(refusal.value, UnknownTickerError)
 
 
 @given(
