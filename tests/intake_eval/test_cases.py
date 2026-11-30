@@ -15,7 +15,7 @@ import pytest
 from chatagent.cli.eval_intake import EXPECTABLE_KINDS, EvalCase, load_cases
 from chatagent.intake.classifier import KIND_VALUES
 
-EXPECTED_CASE_COUNT = 62
+EXPECTED_CASE_COUNT = 72
 
 MIN_WHY_WORDS = 5
 
@@ -32,7 +32,11 @@ def every_case() -> tuple[EvalCase, ...]:
 
 
 def test_the_set_is_the_size_the_brief_asks_for() -> None:
-    """About sixty labelled bursts, which is the number the spec's testing section names."""
+    """The sixty labelled bursts the spec's testing section names, and the cancel answers since.
+
+    A count is held here rather than left to grow quietly, so a case lost in a merge fails rather
+    than lowering the score nobody reads twice.
+    """
     assert len(every_case()) == EXPECTED_CASE_COUNT
 
 
@@ -216,6 +220,81 @@ def test_the_set_covers_a_follow_up_that_waits() -> None:
             with_a_dependency = with_a_dependency + 1
 
     assert with_a_dependency >= 4, f"only {with_a_dependency} cases expect a dependency"
+
+
+def test_a_cancel_target_is_always_one_of_the_live_requests() -> None:
+    """A case cannot expect a cancel of a request its own chat does not have."""
+    for one_case in every_case():
+        live_ids: set[str] = set()
+
+        for one_request in one_case.live_requests:
+            live_ids.add(one_request.id)
+
+        for one_target in one_case.expected.cancel_targets:
+            assert one_target in live_ids, (
+                f"{one_case.id} cancels {one_target!r}, which is not live"
+            )
+
+
+def test_a_case_that_cancels_several_names_the_first_as_its_target() -> None:
+    """``IntakeDecision`` carries one target, so the expectation has to say which one it is."""
+    for one_case in every_case():
+        if len(one_case.expected.cancel_targets) == 0:
+            continue
+
+        assert one_case.expected.kind == "cancel", f"{one_case.id} cancels without expecting one"
+
+        assert one_case.expected.target_request_id == one_case.expected.cancel_targets[0], (
+            f"{one_case.id} targets {one_case.expected.target_request_id!r} while cancelling "
+            f"{one_case.expected.cancel_targets}"
+        )
+
+
+def test_the_set_covers_answering_which_question_to_cancel() -> None:
+    """The phrasings a member answers "which one?" with, which is where a cancel is lost.
+
+    The eight the brief names are a symbol, a position, all of them, none of them, a paraphrase, a
+    reply, something unreadable, and a new question asked instead of answering. Each is a different
+    way of pointing at a list, so one case cannot stand in for another.
+    """
+    answers = 0
+
+    phrasings: set[str] = set()
+
+    for one_case in every_case():
+        if one_case.open_question is None:
+            continue
+
+        if one_case.open_question.about != "cancel":
+            continue
+
+        answers = answers + 1
+
+        phrasings.add(one_case.burst[-1].text.lower())
+
+    assert answers >= 8, f"only {answers} cases answer a cancel clarification"
+
+    assert len(phrasings) == answers, "two of those cases are phrased the same way"
+
+
+def test_answering_a_cancel_clarification_needs_something_to_cancel() -> None:
+    """Candidates are the sender's own live requests, so a case with none judges nothing."""
+    for one_case in every_case():
+        if one_case.open_question is None:
+            continue
+
+        if one_case.open_question.about != "cancel":
+            continue
+
+        owned = 0
+
+        for one_request in one_case.live_requests:
+            if one_request.requester == one_case.open_question.asked_of:
+                owned = owned + 1
+
+        assert owned > 1, (
+            f"{one_case.id} asks which question to cancel with {owned} of the sender's own live"
+        )
 
 
 def test_a_blank_line_in_the_file_is_skipped(tmp_path: pathlib.Path) -> None:

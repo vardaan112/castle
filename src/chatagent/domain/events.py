@@ -57,6 +57,7 @@ __all__ = [
     "AmendMode",
     "AmendRejected",
     "BurstCollected",
+    "CancelChoicePath",
     "ChatterIgnored",
     "ClarificationAbout",
     "ClarificationAnswered",
@@ -120,6 +121,9 @@ IntakeSource = Literal["rule", "model", "fallback"]
 AmendMode = Literal["in_place", "steer", "restart"]
 
 ClarificationAbout = Literal["question", "cancel"]
+
+CancelChoicePath = Literal["rule", "model", "fallback"]
+"""How a cancel clarification's answer was resolved, so a replay can tell the three apart."""
 """What a clarifying question is trying to settle.
 
 A ``question`` could not be read as a request at all, so the answer completes it and the
@@ -872,6 +876,8 @@ class ClarificationAsked(EventBase):
 
     about: ClarificationAbout
 
+    candidates: tuple[RequestIdField, ...] = ()
+
     model_call_id: ModelCallIdField | None
 
     expires_at: UtcDatetime
@@ -916,13 +922,23 @@ class ClarificationAsked(EventBase):
 
 
 class ClarificationAnswered(EventBase):
-    """The sender answered the open clarifying question, so intake can run again."""
+    """The sender answered the open clarifying question, so intake can run again.
+
+    A cancel question also records what the answer chose and which of the three paths chose it, so
+    a replay reaches the same cancellations without asking a model again.
+    """
 
     type: Literal["ClarificationAnswered"] = "ClarificationAnswered"
 
     user_id: UserIdField
 
     answer_message_id: MessageIdField
+
+    cancel_targets: tuple[RequestIdField, ...] = ()
+
+    chosen_by: CancelChoicePath | None = None
+
+    model_call_id: ModelCallIdField | None = None
 
 
 class ClarificationExpired(EventBase):

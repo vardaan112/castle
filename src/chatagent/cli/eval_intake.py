@@ -22,6 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from chatagent.adapters.model_anthropic import AnthropicModelClient
 from chatagent.domain.chat_state import ChatState, OpenQuestion
+from chatagent.domain.decisions import IntakeDecision
+from chatagent.domain.events import ClarificationAbout
 from chatagent.domain.ids import (
     MessageId,
     RequestId,
@@ -37,14 +39,21 @@ from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import CostClass, Request, RequestSpec, RequestState
 from chatagent.intake.classifier import (
     KIND_VALUES,
+    CancelCandidate,
     Clarify,
     ClassifierConfig,
     IntakeOutcome,
     build_classify_request,
+    cancel_candidates_when_asked,
     parse_classify_response,
-    validate,
+    validated,
 )
-from chatagent.intake.rules import IntakeConfig, RuleClarify, RuleDecided, apply_rules
+from chatagent.intake.rules import (
+    IntakeConfig,
+    NeedsModel,
+    RuleClarify,
+    apply_rules,
+)
 from chatagent.ports.model import ModelClient, ModelError
 
 __all__ = [
@@ -92,6 +101,13 @@ for doing the best available thing with a burst nobody can resolve.
 
 EXPECTABLE_KINDS = (*KIND_VALUES, CLARIFY_KIND)
 """Every answer a case may expect: the five kinds, plus a clarification."""
+
+ANSWER_KIND = "answer"
+"""The kind the rules give a burst that answers a clarifying question we asked.
+
+An answer is referred back to the classifier in production rather than acted on, so a case whose
+answer is choosing which question to cancel is scored through the model, exactly as ``decide.py``
+runs it: the rules say "this is the answer", and the model says what the answer *was*."""
 
 TARGET_BEARING_KINDS = ("amend", "cancel")
 """The kinds whose ``target_request_id`` the actor actually reads.
@@ -141,11 +157,16 @@ class EvalOpenQuestion(BaseModel):
     Without this, an ``answer`` case is unsatisfiable: the kind means answering an open question,
     and a chat with none has nothing to answer. The live run is what showed that — six of eight
     misses were ``answer`` cases whose state had an empty question table.
+
+    ``about`` is what makes a cancel clarification a different case from any other: only a question
+    about a cancel offers the classifier candidates to choose between.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     asked_of: str = Field(min_length=MIN_TEXT)
+
+    about: ClarificationAbout = "question"
 
 
 class EvalExpectation(BaseModel):
@@ -158,6 +179,12 @@ class EvalExpectation(BaseModel):
     target_request_id: str | None = None
 
     depends_on: tuple[str, ...] = ()
+
+    cancel_targets: tuple[str, ...] = ()
+    """Every request the answer cancels, when the case is answering which to cancel.
+
+    A case that names none is held to cancelling none, so a burst that should cancel nothing and
+    cancels something is a miss rather than a silent pass."""
 
 
 class EvalCase(BaseModel):
@@ -377,7 +404,7 @@ def state_for(case: EvalCase) -> tuple[ChatState, tuple[ChatMessage, ...]]:
         open_questions[asked_of] = OpenQuestion(
             request_id=None,
             message_ids=tuple(their_messages),
-            about="question",
+            about=case.open_question.about,
             asked_at=EVAL_INSTANT,
             expires_at=expires_at,
         )
@@ -429,6 +456,12 @@ class ScoredCase(BaseModel):
 
     model_calls: int
 
+    expected_cancel_targets: tuple[str, ...] = ()
+
+    actual_cancel_targets: tuple[str, ...] = ()
+
+    cancel_targets_matched: bool = True
+
 
 def _outcome_kind(outcome: IntakeOutcome) -> tuple[str, str | None]:
     """Return one outcome's kind and target, with a clarification counted as its own kind.
@@ -449,6 +482,132 @@ def _outcome_kind(outcome: IntakeOutcome) -> tuple[str, str | None]:
     return (outcome.kind, outcome.target_request_id)
 
 
+def _answer_goes_back_to_the_model(
+    decision: IntakeDecision, candidates: tuple[CancelCandidate, ...]
+) -> bool:
+    """Report whether a rule-decided answer is one production hands back to the classifier.
+
+    ``decide.py`` records the answer and then runs intake again over it, so an answer that is
+    choosing which question to cancel is the model's call and not the rules'. Only that answer is
+    referred here: an answer with no candidates reaches the model in production too, but with
+    nothing new to say, and scoring it twice would move cases this part is not about.
+
+    Args:
+        decision: What the rules concluded.
+        candidates: The questions the sender was asked to choose between.
+
+    Returns:
+        True when the model has to be asked what the answer was.
+    """
+    decision_is_an_answer = decision.kind == ANSWER_KIND
+
+    candidate_count = len(candidates)
+
+    answer_chooses_a_cancel = decision_is_an_answer and candidate_count > 0
+
+    return answer_chooses_a_cancel
+
+
+def _scored(
+    case: EvalCase,
+    *,
+    actual_kind: str,
+    actual_target: str | None,
+    actual_cancel_targets: tuple[str, ...],
+    decided_by: str,
+    calls: int,
+) -> ScoredCase:
+    """Return one case's score, with every match rule applied in one place.
+
+    Args:
+        case: The labelled burst.
+        actual_kind: The kind intake answered with.
+        actual_target: The request it named, which only some kinds carry.
+        actual_cancel_targets: Every request it cancels.
+        decided_by: Whether the rules or the model settled it.
+        calls: How many model calls were spent.
+
+    Returns:
+        The score.
+    """
+    kind_matched = actual_kind == case.expected.kind
+
+    target_is_meaningful = case.expected.kind in TARGET_BEARING_KINDS
+
+    target_matched = True
+
+    if target_is_meaningful:
+        target_matched = actual_target == case.expected.target_request_id
+
+    expected_cancel_targets = case.expected.cancel_targets
+
+    cancel_targets_matched = actual_cancel_targets == expected_cancel_targets
+
+    scored = ScoredCase(
+        case_id=case.id,
+        expected_kind=case.expected.kind,
+        expected_target=case.expected.target_request_id,
+        actual_kind=actual_kind,
+        actual_target=actual_target,
+        kind_matched=kind_matched,
+        target_matched=target_matched,
+        decided_by=decided_by,
+        model_calls=calls,
+        expected_cancel_targets=expected_cancel_targets,
+        actual_cancel_targets=actual_cancel_targets,
+        cancel_targets_matched=cancel_targets_matched,
+    )
+
+    return scored
+
+
+async def _scored_by_the_model(
+    case: EvalCase,
+    model: ModelClient,
+    config: ClassifierConfig,
+    state: ChatState,
+    burst: tuple[ChatMessage, ...],
+    candidates: tuple[CancelCandidate, ...],
+    hint: RequestId | None,
+) -> ScoredCase:
+    """Return one case's score, asking the model the way production asks it.
+
+    Args:
+        case: The labelled burst.
+        model: Where the classification comes from.
+        config: The classifier's tunables.
+        state: The chat the burst arrives in.
+        burst: The messages being classified.
+        candidates: The questions the sender was asked to choose between, if any.
+        hint: The request a reply or an open question resolved to, or None.
+
+    Returns:
+        The score.
+    """
+    request = build_classify_request(state, burst, config, candidates)
+
+    response = await model.create(request)
+
+    raw = parse_classify_response(response)
+
+    validated_burst = validated(raw, state, burst, hint, candidates)
+
+    actual_kind, actual_target = _outcome_kind(validated_burst.outcome)
+
+    actual_cancel_targets = tuple(validated_burst.cancel_targets)
+
+    scored = _scored(
+        case,
+        actual_kind=actual_kind,
+        actual_target=actual_target,
+        actual_cancel_targets=actual_cancel_targets,
+        decided_by="model",
+        calls=1,
+    )
+
+    return scored
+
+
 async def score_one(
     case: EvalCase,
     model: ModelClient,
@@ -459,6 +618,10 @@ async def score_one(
     The rules are not bypassed. A burst the rules decide is a burst the model never sees in
     production, so scoring it through the model would measure something the system does not do.
     A question the rules put back is one of those: it scores as ``clarify`` and spends no call.
+
+    The one answer that does go to the model is the one choosing which question to cancel, because
+    that is what production does with it: the rules say the burst is an answer, and the classifier
+    is then asked which of the sender's own questions the answer picked.
 
     Args:
         case: The labelled burst.
@@ -472,57 +635,54 @@ async def score_one(
 
     rule_outcome = apply_rules(state, burst, IntakeConfig())
 
-    calls = 0
+    candidates = cancel_candidates_when_asked(state, burst)
 
-    if isinstance(rule_outcome, RuleDecided):
-        decided_by = "rule"
+    if isinstance(rule_outcome, NeedsModel):
+        referred = await _scored_by_the_model(
+            case, model, config, state, burst, candidates, rule_outcome.target_hint
+        )
 
-        actual_kind, actual_target = _outcome_kind(rule_outcome.decision)
+        return referred
 
-    elif isinstance(rule_outcome, RuleClarify):
-        decided_by = "rule"
+    if isinstance(rule_outcome, RuleClarify):
+        asked = _scored(
+            case,
+            actual_kind=CLARIFY_KIND,
+            actual_target=None,
+            actual_cancel_targets=(),
+            decided_by="rule",
+            calls=0,
+        )
 
-        actual_kind = CLARIFY_KIND
+        return asked
 
-        actual_target = None
+    answer_is_referred = _answer_goes_back_to_the_model(rule_outcome.decision, candidates)
 
-    else:
-        decided_by = "model"
+    if answer_is_referred:
+        answered = await _scored_by_the_model(
+            case,
+            model,
+            config,
+            state,
+            burst,
+            candidates,
+            rule_outcome.decision.target_request_id,
+        )
 
-        request = build_classify_request(state, burst, config)
+        return answered
 
-        response = await model.create(request)
+    actual_kind, actual_target = _outcome_kind(rule_outcome.decision)
 
-        calls = 1
-
-        raw = parse_classify_response(response)
-
-        outcome = validate(raw, state, burst, rule_outcome.target_hint)
-
-        actual_kind, actual_target = _outcome_kind(outcome)
-
-    kind_matched = actual_kind == case.expected.kind
-
-    target_is_meaningful = case.expected.kind in TARGET_BEARING_KINDS
-
-    target_matched = True
-
-    if target_is_meaningful:
-        target_matched = actual_target == case.expected.target_request_id
-
-    scored = ScoredCase(
-        case_id=case.id,
-        expected_kind=case.expected.kind,
-        expected_target=case.expected.target_request_id,
+    settled = _scored(
+        case,
         actual_kind=actual_kind,
         actual_target=actual_target,
-        kind_matched=kind_matched,
-        target_matched=target_matched,
-        decided_by=decided_by,
-        model_calls=calls,
+        actual_cancel_targets=(),
+        decided_by="rule",
+        calls=0,
     )
 
-    return scored
+    return settled
 
 
 def render_report(scored: tuple[ScoredCase, ...], cases: tuple[EvalCase, ...], label: str) -> str:
@@ -547,6 +707,10 @@ def render_report(scored: tuple[ScoredCase, ...], cases: tuple[EvalCase, ...], l
 
     target_hits = 0
 
+    cancel_cases = 0
+
+    cancel_hits = 0
+
     calls = 0
 
     by_rule = 0
@@ -566,6 +730,14 @@ def render_report(scored: tuple[ScoredCase, ...], cases: tuple[EvalCase, ...], l
         if one.target_matched:
             target_hits = target_hits + 1
 
+        case_names_a_cancel = len(one.expected_cancel_targets) > 0
+
+        if case_names_a_cancel:
+            cancel_cases = cancel_cases + 1
+
+            if one.cancel_targets_matched:
+                cancel_hits = cancel_hits + 1
+
         calls = calls + one.model_calls
 
         if one.decided_by == "rule":
@@ -580,7 +752,7 @@ def render_report(scored: tuple[ScoredCase, ...], cases: tuple[EvalCase, ...], l
 
         confusion[pair] = confusion.get(pair, 0) + 1
 
-        if not one.kind_matched or not one.target_matched:
+        if not one.kind_matched or not one.target_matched or not one.cancel_targets_matched:
             misses.append(one)
 
     lines: list[str] = []
@@ -596,6 +768,11 @@ def render_report(scored: tuple[ScoredCase, ...], cases: tuple[EvalCase, ...], l
     lines.append(
         f"- Target correct, over the kinds that carry one: {target_hits}/{total} "
         f"({_percent(target_hits, total)})"
+    )
+
+    lines.append(
+        f"- Cancel targets correct, over the cases that name one: {cancel_hits}/{cancel_cases} "
+        f"({_percent(cancel_hits, cancel_cases)})"
     )
 
     lines.append(f"- Decided by the rules, with no model call: {by_rule}/{total}")
@@ -660,6 +837,12 @@ def render_report(scored: tuple[ScoredCase, ...], cases: tuple[EvalCase, ...], l
             f"got `{one_miss.actual_kind}` target `{one_miss.actual_target}`, "
             f"decided by the {one_miss.decided_by}s."
         )
+
+        if not one_miss.cancel_targets_matched:
+            lines.append(
+                f"- Expected to cancel `{one_miss.expected_cancel_targets}`, "
+                f"cancelled `{one_miss.actual_cancel_targets}`."
+            )
 
         lines.append("")
 
@@ -788,7 +971,7 @@ async def score_from_options(options: argparse.Namespace) -> tuple[str, str]:
     hits = 0
 
     for one in scored:
-        if one.kind_matched and one.target_matched:
+        if one.kind_matched and one.target_matched and one.cancel_targets_matched:
             hits = hits + 1
 
     summary = f"scored {len(scored)}/{len(cases)} cases, {hits} fully correct"

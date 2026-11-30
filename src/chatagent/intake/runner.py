@@ -24,12 +24,13 @@ from chatagent.domain.log_fields import MISSING_FIELD
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import CostClass
 from chatagent.intake.classifier import (
+    CancelCandidate,
     ClassifierConfig,
     ClassifierOutputError,
     IntakeOutcome,
     build_classify_request,
     parse_classify_response,
-    validate,
+    validated,
 )
 from chatagent.ports.ids import IdGen
 from chatagent.ports.model import ModelClient, ModelError
@@ -85,6 +86,10 @@ class ResolvedBurst:
 
     ``decision`` is an outcome rather than a decision, because ``validate`` may answer with a
     ``Clarify``. A fallback never is one, so a fallback is always a decision.
+
+    ``cancel_targets`` is every request an answer to "which of your questions do you want me to
+    cancel?" named, which may be more than the decision's own target can hold. It is empty for
+    every other burst, and a caller that reads only the decision carries out the first of them.
     """
 
     message_ids: tuple[MessageId, ...]
@@ -96,6 +101,8 @@ class ResolvedBurst:
     fell_back: bool
 
     attempts: int
+
+    cancel_targets: tuple[RequestId, ...] = ()
 
 
 def burst_text_of(burst: tuple[ChatMessage, ...]) -> str:
@@ -239,6 +246,7 @@ class ModelIntakeRunner:
         state: ChatState,
         message_ids: tuple[MessageId, ...],
         hint: RequestId | None,
+        candidates: tuple[CancelCandidate, ...] = (),
     ) -> ResolvedBurst:
         """Classify one burst and return the decision the actor should carry out.
 
@@ -246,10 +254,12 @@ class ModelIntakeRunner:
             state: The chat as it stood when the effect was decided.
             message_ids: The burst's messages, in arrival order.
             hint: The request a reply resolved to, or None when nothing resolved.
+            candidates: The sender's own live requests, when the burst is answering which of them
+                to cancel. Empty for every other burst, which is almost all of them.
 
         Returns:
-            The outcome, the burst it is about, the call that produced it when one did, and
-            whether this is a fallback rather than the model's own answer.
+            The outcome, the burst it is about, the call that produced it when one did, whether
+            this is a fallback rather than the model's own answer, and every request to cancel.
         """
         burst = _burst_of(state, message_ids)
 
@@ -266,7 +276,7 @@ class ModelIntakeRunner:
 
             return nothing_to_read
 
-        request = build_classify_request(state, burst, self._config)
+        request = build_classify_request(state, burst, self._config, candidates)
 
         attempts_allowed = self._max_retries + FIRST_ATTEMPT
 
@@ -306,14 +316,15 @@ class ModelIntakeRunner:
 
                 return unreadable
 
-            outcome = validate(raw, state, burst, hint)
+            validated_burst = validated(raw, state, burst, hint, candidates)
 
             answered = ResolvedBurst(
                 message_ids=message_ids,
-                decision=outcome,
+                decision=validated_burst.outcome,
                 model_call_id=model_call_id,
                 fell_back=False,
                 attempts=attempts_made,
+                cancel_targets=validated_burst.cancel_targets,
             )
 
             return answered

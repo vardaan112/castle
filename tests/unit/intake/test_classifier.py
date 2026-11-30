@@ -15,7 +15,7 @@ import json
 import pathlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast, get_args
 
 import pytest
@@ -24,21 +24,31 @@ from hypothesis import strategies as st
 from jsonschema import Draft202012Validator
 from pydantic import JsonValue
 
-from chatagent.domain.chat_state import ChatState, empty, fold
+from chatagent.domain.chat_state import ChatState, OpenQuestion, empty, fold
 from chatagent.domain.decisions import (
     MAX_STANDALONE_QUESTION_LENGTH,
     Confidence,
     IntakeDecision,
     IntakeKind,
 )
-from chatagent.domain.events import MAX_CLARIFICATION_QUESTION_LENGTH
+from chatagent.domain.events import MAX_CLARIFICATION_QUESTION_LENGTH, ClarificationAbout
 from chatagent.domain.fields import evolve
-from chatagent.domain.ids import RequestId, UserId, make_chat_id, make_request_id, make_user_id
+from chatagent.domain.ids import (
+    RequestId,
+    UserId,
+    make_chat_id,
+    make_message_id,
+    make_request_id,
+    make_user_id,
+)
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import MAX_TICKERS, CostClass, Request, RequestState, is_terminal
 from chatagent.intake.classifier import (
     AMBIGUOUS_TARGET_QUESTION,
     AMENDING_KINDS,
+    CANCEL_CANDIDATE_COLUMNS,
+    CANCEL_CANDIDATE_HEADER,
+    CANCEL_TARGETS_PROPERTY,
     CLASSIFY_MAX_TOKENS,
     CLASSIFY_PROMPT_FILE,
     CLASSIFY_SYSTEM_PROMPT,
@@ -48,9 +58,12 @@ from chatagent.intake.classifier import (
     COST_CLASS_VALUES,
     DEFAULT_CLASSIFIER_MODEL,
     KIND_VALUES,
+    MAX_CANDIDATE_TEXT_LENGTH,
     NO_TARGET,
+    PROPERTIES_WITH_CANDIDATES,
     RECENT_MESSAGE_LIMIT,
     REQUIRED_PROPERTIES,
+    CancelCandidate,
     Clarify,
     ClassifierConfig,
     ClassifierOutputError,
@@ -58,10 +71,14 @@ from chatagent.intake.classifier import (
     RawDecision,
     build_classify_request,
     build_classify_tool,
+    cancel_candidates_for,
+    cancel_candidates_named,
+    cancel_candidates_when_asked,
     classify_user_content,
     live_request_ids,
     parse_classify_response,
     validate,
+    validated,
 )
 from chatagent.ports.model import (
     STRICT_SCHEMA_KEYWORDS,
@@ -110,6 +127,10 @@ TOOL_GOLDEN_TWO_LIVE = "classify_tool_two_live"
 TOOL_GOLDEN_NO_LIVE = "classify_tool_no_live"
 
 REQUEST_GOLDEN_TWO_LIVE = "classify_request_two_live"
+
+TOOL_GOLDEN_CANDIDATES = "classify_tool_cancel_candidates"
+
+QUESTION_WINDOW = timedelta(seconds=600)
 
 DEFAULT_CONFIG = ClassifierConfig()
 
@@ -254,6 +275,28 @@ def scripted_state(
     return built_state
 
 
+def with_open_question(state: ChatState, user: UserId, about: ClarificationAbout) -> ChatState:
+    """Return the same chat with one member owing an answer to a question of this kind.
+
+    ``OpenQuestion`` is built here rather than through ``tests/builders.py``, which carries no
+    builder for it: ``tests/unit/intake/test_rules.py`` builds it the same way, because it is a
+    value of the projection rather than a domain value a test hands to the fold.
+    """
+    asked = OpenQuestion(
+        request_id=None,
+        message_ids=(make_message_id(BURST_MESSAGE_ID),),
+        about=about,
+        asked_at=BASE_TIME,
+        expires_at=BASE_TIME + QUESTION_WINDOW,
+    )
+
+    questions = {user: asked}
+
+    built_state = evolve(state, open_questions=questions)
+
+    return built_state
+
+
 def two_live_requests() -> tuple[Request, ...]:
     """Return the fixed ledger the goldens are recorded for: one request each, both live."""
     alices = request_of(
@@ -373,8 +416,14 @@ def raw_decision(
     depends_on: tuple[str, ...],
     cost_class: str,
     confidence: str,
+    cancel_targets: tuple[str, ...] = (),
 ) -> RawDecision:
-    """Return one raw classification, every field named by the caller."""
+    """Return one raw classification, every field named by the caller.
+
+    ``cancel_targets`` is the one field with a default here, because the schema offers it only for
+    a burst answering which question to cancel, so every other test is about a reply that carries
+    an empty one. The no-default rule is about ``tests/builders.py``, which this is not.
+    """
     built = RawDecision(
         kind=kind,
         target_request_id=target_request_id,
@@ -383,6 +432,7 @@ def raw_decision(
         depends_on=depends_on,
         cost_class=cost_class,
         confidence=confidence,
+        cancel_targets=cancel_targets,
     )
 
     return built
@@ -438,8 +488,13 @@ def a_raw_new(
     return built
 
 
-def tool_arguments(raw: RawDecision) -> dict[str, JsonValue]:
-    """Return the JSON object a model honouring the schema would send for one raw decision."""
+def tool_arguments(raw: RawDecision, *, offer_cancel_targets: bool = False) -> dict[str, JsonValue]:
+    """Return the JSON object a model honouring the schema would send for one raw decision.
+
+    The eighth key is written when the schema would have offered it, which is when candidates were
+    given, and also whenever the decision carries targets, since a model cannot answer a field it
+    was never shown.
+    """
     arguments: dict[str, JsonValue] = {
         "kind": raw.kind,
         "target_request_id": raw.target_request_id,
@@ -449,6 +504,13 @@ def tool_arguments(raw: RawDecision) -> dict[str, JsonValue]:
         "cost_class": raw.cost_class,
         "confidence": raw.confidence,
     }
+
+    targets_were_answered = len(raw.cancel_targets) > 0
+
+    field_was_shown = offer_cancel_targets or targets_were_answered
+
+    if field_was_shown:
+        arguments[CANCEL_TARGETS_PROPERTY] = list(raw.cancel_targets)
 
     return arguments
 
@@ -769,6 +831,220 @@ def test_the_dependency_enum_falls_back_to_the_none_string_with_no_live_requests
     assert schema["properties"]["target_request_id"]["enum"] == [NO_TARGET]
 
 
+def two_candidates() -> tuple[CancelCandidate, ...]:
+    """Return the two candidates a sender with two live questions is asked to choose between."""
+    first = CancelCandidate(
+        request_id=make_request_id(ALICE_FIRST_ID), short_text=A_QUESTION, entities=("AAPL",)
+    )
+
+    second = CancelCandidate(
+        request_id=make_request_id(ALICE_SECOND_ID),
+        short_text=ANOTHER_QUESTION,
+        entities=("NVDA", "AMD"),
+    )
+
+    candidates = (first, second)
+
+    return candidates
+
+
+def test_the_schema_leaves_the_cancel_field_out_when_no_candidates_were_given() -> None:
+    """Every ordinary call is one nobody asked a cancel question of, and it stays as it was."""
+    schema = schema_of(build_classify_tool(golden_state(), golden_burst()))
+
+    assert CANCEL_TARGETS_PROPERTY not in schema["properties"]
+
+    assert schema["required"] == list(REQUIRED_PROPERTIES)
+
+
+def test_the_schema_offers_the_cancel_field_only_when_candidates_were_given() -> None:
+    """A field the model cannot answer correctly is a field it should never be shown."""
+    schema = schema_of(
+        build_classify_tool(two_live_requests_of_alices(), golden_burst(), two_candidates())
+    )
+
+    assert CANCEL_TARGETS_PROPERTY in schema["properties"]
+
+    assert schema["required"] == list(PROPERTIES_WITH_CANDIDATES)
+
+    assert sorted(schema["properties"]) == sorted(PROPERTIES_WITH_CANDIDATES)
+
+
+def test_the_cancel_target_enum_is_the_candidate_ids_alone() -> None:
+    """The ids are the only answer that can be acted on, so the enum is exactly them.
+
+    Bob's live request is in the ledger enum and must not be in this one: a member choosing which
+    of *their own* questions to cancel cannot reach anybody else's.
+    """
+    schema = schema_of(
+        build_classify_tool(two_live_requests_of_alices(), golden_burst(), two_candidates())
+    )
+
+    cancel_items = schema["properties"][CANCEL_TARGETS_PROPERTY]["items"]
+
+    assert cancel_items["enum"] == [ALICE_FIRST_ID, ALICE_SECOND_ID]
+
+    assert schema["properties"][CANCEL_TARGETS_PROPERTY]["minItems"] == 0
+
+    assert BOB_FIRST_ID not in cancel_items["enum"]
+
+
+def test_a_candidate_offered_twice_is_one_value_in_the_enum() -> None:
+    """An enum that repeats a value is a schema the provider refuses, so the list is cut down."""
+    first = two_candidates()[0]
+
+    schema = schema_of(
+        build_classify_tool(two_live_requests_of_alices(), golden_burst(), (first, first))
+    )
+
+    cancel_items = schema["properties"][CANCEL_TARGETS_PROPERTY]["items"]
+
+    assert cancel_items["enum"] == [ALICE_FIRST_ID]
+
+
+def test_the_candidate_schema_stays_inside_the_subset_the_provider_supports() -> None:
+    """The new property is sent on a real call too, so it is held to the same allow-list."""
+    schema = schema_of(
+        build_classify_tool(two_live_requests_of_alices(), golden_burst(), two_candidates())
+    )
+
+    Draft202012Validator.check_schema(schema)
+
+    found: list[str] = []
+
+    collect_schema_keywords(schema, "schema", found)
+
+    assert set(found) <= SUPPORTED_SCHEMA_KEYWORDS
+
+
+def test_the_tool_spec_matches_its_golden_for_a_cancel_clarification() -> None:
+    """The schema a cancel answer is constrained by is pinned byte for byte, like the other two."""
+    built = json.loads(
+        build_classify_tool(
+            two_live_requests_of_alices(), golden_burst(), two_candidates()
+        ).model_dump_json()
+    )
+
+    recorded = read_golden(TOOL_GOLDEN_CANDIDATES)
+
+    assert built == recorded
+
+
+def test_the_candidates_are_the_senders_own_live_requests_in_arrival_order() -> None:
+    candidates = cancel_candidates_for(two_live_requests_of_alices(), ALICE)
+
+    named: list[str] = []
+
+    for one_candidate in candidates:
+        named.append(one_candidate.request_id)
+
+    assert named == [ALICE_FIRST_ID, ALICE_SECOND_ID]
+
+
+@pytest.mark.parametrize("finished_state", FINISHED_REQUEST_STATES)
+def test_a_request_that_has_finished_is_not_a_candidate(finished_state: RequestState) -> None:
+    """A finished question cannot be cancelled, so offering it would invite a dead answer."""
+    finished = request_of(request_id=ALICE_FIRST_ID, requester=ALICE, state=finished_state, seq=0)
+
+    live = request_of(
+        request_id=ALICE_SECOND_ID, requester=ALICE, state=RequestState.RUNNING, seq=1
+    )
+
+    state = scripted_state(requests=(finished, live))
+
+    candidates = cancel_candidates_for(state, ALICE)
+
+    assert len(candidates) == 1
+
+    assert candidates[0].request_id == ALICE_SECOND_ID
+
+
+def test_a_candidate_carries_a_short_question_and_the_entities_it_names() -> None:
+    """The text and the entities are what "the NVDA one" and "the drawdown one" are read off."""
+    sprawling = request_of(
+        request_id=ALICE_FIRST_ID,
+        requester=ALICE,
+        state=RequestState.RUNNING,
+        question="B" * 400,
+        seq=0,
+    )
+
+    state = scripted_state(requests=(sprawling,))
+
+    candidates = cancel_candidates_for(state, ALICE)
+
+    assert len(candidates[0].short_text) == MAX_CANDIDATE_TEXT_LENGTH
+
+    assert candidates[0].entities == ("AAPL",)
+
+
+def test_only_a_sender_who_owes_a_cancel_answer_is_offered_candidates() -> None:
+    """The one situation the field exists for, and the two that look like it and are not."""
+    state = two_live_requests_of_alices()
+
+    burst = burst_of("the AAPL one")
+
+    assert cancel_candidates_when_asked(state, burst) == ()
+
+    asked_about_the_question = with_open_question(state, ALICE, "question")
+
+    assert cancel_candidates_when_asked(asked_about_the_question, burst) == ()
+
+    asked_about_a_cancel = with_open_question(state, ALICE, "cancel")
+
+    offered = cancel_candidates_when_asked(asked_about_a_cancel, burst)
+
+    assert len(offered) == 2
+
+
+def test_candidates_can_be_built_from_ids_a_caller_already_carries() -> None:
+    """The step that asks holds the ids, and the answer is classified long after it asked."""
+    state = two_live_requests_of_alices()
+
+    named = cancel_candidates_named(
+        state, (make_request_id(ALICE_SECOND_ID), make_request_id(ALICE_FIRST_ID))
+    )
+
+    ordered: list[str] = []
+
+    for one_candidate in named:
+        ordered.append(one_candidate.request_id)
+
+    assert ordered == [ALICE_SECOND_ID, ALICE_FIRST_ID]
+
+    assert named[0].short_text == A_QUESTION
+
+    assert named[0].entities == ("AAPL",)
+
+
+@pytest.mark.parametrize("finished_state", FINISHED_REQUEST_STATES)
+def test_an_id_whose_request_has_finished_or_gone_is_not_offered_again(
+    finished_state: RequestState,
+) -> None:
+    """The list was built when the question was asked, and a dead option is worse than none."""
+    finished = request_of(request_id=ALICE_FIRST_ID, requester=ALICE, state=finished_state, seq=0)
+
+    state = scripted_state(requests=(finished,))
+
+    named = cancel_candidates_named(
+        state, (make_request_id(ALICE_FIRST_ID), make_request_id(UNKNOWN_REQUEST_ID))
+    )
+
+    assert named == ()
+
+
+def test_a_cancel_question_open_with_someone_else_offers_this_sender_nothing() -> None:
+    """The question is looked up by sender, so bob's open question is not alice's business."""
+    state = with_open_question(two_live_requests_of_alices(), BOB, "cancel")
+
+    assert cancel_candidates_when_asked(state, burst_of("the AAPL one")) == ()
+
+
+def test_asking_for_candidates_without_a_burst_is_a_caller_mistake() -> None:
+    with pytest.raises(ValueError, match="at least one message"):
+        cancel_candidates_when_asked(two_live_requests_of_alices(), ())
+
+
 def test_building_a_tool_for_an_empty_burst_is_a_caller_mistake() -> None:
     with pytest.raises(ValueError, match="at least one message"):
         build_classify_tool(golden_state(), ())
@@ -1018,11 +1294,71 @@ def test_a_very_long_message_is_cut_rather_than_filling_the_prompt() -> None:
     assert "B" * 401 not in content
 
 
-def test_the_prompt_file_carries_five_worked_examples() -> None:
-    """The five the spec asks for: a new question, an amend, a cancel, chatter and a follow-up."""
+def test_the_candidate_block_is_written_after_the_ledger_and_only_when_asked() -> None:
+    """The ordinary call must read exactly as it did, so the block is there only when it is owed."""
+    state = two_live_requests_of_alices()
+
+    without = classify_user_content(state, golden_burst())
+
+    assert CANCEL_CANDIDATE_HEADER not in without
+
+    with_candidates = classify_user_content(state, golden_burst(), two_candidates())
+
+    ledger_at = with_candidates.index("LIVE REQUESTS")
+
+    candidates_at = with_candidates.index(CANCEL_CANDIDATE_HEADER)
+
+    history_at = with_candidates.index("RECENT MESSAGES")
+
+    burst_at = with_candidates.index("THIS BURST")
+
+    assert ledger_at < candidates_at < history_at < burst_at
+
+    assert CANCEL_CANDIDATE_COLUMNS in with_candidates
+
+
+def test_the_candidate_block_names_each_id_its_question_and_its_entities() -> None:
+    content = classify_user_content(two_live_requests_of_alices(), golden_burst(), two_candidates())
+
+    assert f"{ALICE_FIRST_ID} | {A_QUESTION} | AAPL" in content
+
+    assert f"{ALICE_SECOND_ID} | {ANOTHER_QUESTION} | NVDA, AMD" in content
+
+
+def test_a_candidate_naming_no_entities_says_none() -> None:
+    """An empty cell reads as a missing one, and the model has to be told there is nothing."""
+    bare = CancelCandidate(
+        request_id=make_request_id(ALICE_FIRST_ID), short_text=A_QUESTION, entities=()
+    )
+
+    content = classify_user_content(two_live_requests_of_alices(), golden_burst(), (bare,))
+
+    assert f"{ALICE_FIRST_ID} | {A_QUESTION} | (none)" in content
+
+
+def test_a_sprawling_candidate_question_is_cut_to_one_line() -> None:
+    """A candidate built by hand must not be able to put a paragraph in the prompt."""
+    sprawling = CancelCandidate(
+        request_id=make_request_id(ALICE_FIRST_ID), short_text="C" * 400, entities=("AAPL",)
+    )
+
+    content = classify_user_content(two_live_requests_of_alices(), golden_burst(), (sprawling,))
+
+    assert "C" * MAX_CANDIDATE_TEXT_LENGTH in content
+
+    assert "C" * (MAX_CANDIDATE_TEXT_LENGTH + 1) not in content
+
+
+def test_the_prompt_file_carries_six_worked_examples() -> None:
+    """The five the spec asks for, plus the one that picks which question to cancel.
+
+    The five are a new question, an amend, a cancel, chatter and a follow-up. The sixth is the
+    answer to "which of your questions do you want me to cancel?", which is the one reply that
+    carries ``cancel_targets``.
+    """
     assert CLASSIFY_PROMPT_FILE == "classify.md"
 
-    assert CLASSIFY_SYSTEM_PROMPT.count("\n### ") == 5
+    assert CLASSIFY_SYSTEM_PROMPT.count("\n### ") == 6
 
     for one_kind in EXAMPLE_KINDS:
         assert f'"kind": "{one_kind}"' in CLASSIFY_SYSTEM_PROMPT
@@ -1043,12 +1379,23 @@ def test_the_prompt_file_names_every_field_the_schema_requires() -> None:
         assert f'"{one_property}"' in CLASSIFY_SYSTEM_PROMPT
 
 
-def test_the_prompt_file_names_the_three_blocks_of_the_user_turn() -> None:
+def test_the_prompt_file_names_every_block_of_the_user_turn() -> None:
     assert "LIVE REQUESTS" in CLASSIFY_SYSTEM_PROMPT
+
+    assert CANCEL_CANDIDATE_HEADER in CLASSIFY_SYSTEM_PROMPT
 
     assert "RECENT MESSAGES" in CLASSIFY_SYSTEM_PROMPT
 
     assert "THIS BURST" in CLASSIFY_SYSTEM_PROMPT
+
+
+def test_the_prompt_file_teaches_the_cancel_target_field_and_how_to_fill_it() -> None:
+    """The field is only as good as the phrasings the prompt tells the model to read."""
+    assert f"`{CANCEL_TARGETS_PROPERTY}`" in CLASSIFY_SYSTEM_PROMPT
+
+    assert f'"{CANCEL_TARGETS_PROPERTY}"' in CLASSIFY_SYSTEM_PROMPT
+
+    assert CANCEL_CANDIDATE_COLUMNS in CLASSIFY_SYSTEM_PROMPT
 
 
 def test_parsing_reads_the_seven_values_a_tool_call_carries() -> None:
@@ -1157,7 +1504,78 @@ def test_parsing_refuses_an_array_entry_that_is_not_text() -> None:
         parse_classify_response(tool_call_response(arguments))
 
 
-def validated(
+def test_parsing_reads_the_cancel_targets_the_schema_offered() -> None:
+    sent = raw_decision(
+        kind="cancel",
+        target_request_id=ALICE_FIRST_ID,
+        standalone_question="",
+        tickers=(),
+        depends_on=(),
+        cost_class="quick",
+        confidence="high",
+        cancel_targets=(ALICE_FIRST_ID, ALICE_SECOND_ID),
+    )
+
+    parsed = parse_classify_response(tool_call_response(tool_arguments(sent)))
+
+    assert parsed == sent
+
+    assert parsed.cancel_targets == (ALICE_FIRST_ID, ALICE_SECOND_ID)
+
+
+def test_parsing_reads_an_empty_cancel_target_array() -> None:
+    """The field is required once offered, so an answer that cancels nothing still carries it."""
+    sent = a_raw_new()
+
+    arguments = tool_arguments(sent, offer_cancel_targets=True)
+
+    assert arguments[CANCEL_TARGETS_PROPERTY] == []
+
+    parsed = parse_classify_response(tool_call_response(arguments))
+
+    assert parsed.cancel_targets == ()
+
+
+def test_parsing_leaves_the_cancel_targets_empty_when_the_field_was_never_offered() -> None:
+    """Seven keys is the shape of every call nobody asked a cancel question of."""
+    arguments = tool_arguments(a_raw_new())
+
+    assert CANCEL_TARGETS_PROPERTY not in arguments
+
+    parsed = parse_classify_response(tool_call_response(arguments))
+
+    assert parsed.cancel_targets == ()
+
+
+def test_parsing_refuses_cancel_targets_that_are_not_an_array() -> None:
+    arguments = tool_arguments(a_raw_new(), offer_cancel_targets=True)
+
+    arguments[CANCEL_TARGETS_PROPERTY] = ALICE_FIRST_ID
+
+    with pytest.raises(ClassifierOutputError, match="cancel_targets must be an array"):
+        parse_classify_response(tool_call_response(arguments))
+
+
+def test_parsing_refuses_a_cancel_target_that_is_not_text() -> None:
+    arguments = tool_arguments(a_raw_new(), offer_cancel_targets=True)
+
+    arguments[CANCEL_TARGETS_PROPERTY] = [7]
+
+    with pytest.raises(ClassifierOutputError, match="every entry of cancel_targets"):
+        parse_classify_response(tool_call_response(arguments))
+
+
+def test_parsing_refuses_an_eighth_value_that_is_not_the_cancel_targets() -> None:
+    """Eight keys is only legal when the eighth is the one the schema can offer."""
+    arguments = tool_arguments(a_raw_new())
+
+    arguments["reasoning"] = "because"
+
+    with pytest.raises(ClassifierOutputError, match="exactly"):
+        parse_classify_response(tool_call_response(arguments))
+
+
+def decided(
     raw: RawDecision,
     state: ChatState,
     burst: tuple[ChatMessage, ...],
@@ -1167,7 +1585,8 @@ def validated(
 
     Most of these cases are about what one classification came out as, and ``validate`` returns a
     union, so narrowing once here keeps each of them reading as it did before the second arm
-    existed. The tests that are about the question call ``validate`` directly.
+    existed. The tests that are about the question call ``validate`` directly, and the ones about
+    a cancel the model chose call ``validated``, which carries the whole list.
     """
     outcome = validate(raw, state, burst, hint)
 
@@ -1184,7 +1603,7 @@ def alice_and_bob_state() -> ChatState:
 
 
 def test_an_amend_on_the_senders_own_live_request_stands() -> None:
-    decision = validated(
+    decision = decided(
         a_raw_amend(target=ALICE_FIRST_ID), alice_and_bob_state(), burst_of(A_BURST_TEXT), None
     )
 
@@ -1196,7 +1615,7 @@ def test_an_amend_on_the_senders_own_live_request_stands() -> None:
 
 
 def test_a_cancel_on_the_senders_own_live_request_stands() -> None:
-    decision = validated(
+    decision = decided(
         a_raw_cancel(target=ALICE_FIRST_ID), alice_and_bob_state(), burst_of(A_BURST_TEXT), None
     )
 
@@ -1209,7 +1628,7 @@ def test_a_low_confidence_amend_becomes_a_new_request() -> None:
     """The model said it was guessing, so live work is left alone and a new request is made."""
     raw = a_raw_amend(target=ALICE_FIRST_ID, confidence="low")
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1223,7 +1642,7 @@ def test_a_low_confidence_amend_becomes_a_new_request() -> None:
 def test_a_low_confidence_cancel_becomes_a_new_request() -> None:
     raw = a_raw_cancel(target=ALICE_FIRST_ID, confidence="low")
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1236,7 +1655,7 @@ def test_an_amend_on_someone_elses_request_becomes_a_new_request_depending_on_it
     """Alice asking to change bob's question is alice asking the changed question herself."""
     raw = a_raw_amend(target=BOB_FIRST_ID)
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1248,7 +1667,7 @@ def test_an_amend_on_someone_elses_request_becomes_a_new_request_depending_on_it
 def test_a_cancel_on_someone_elses_request_becomes_a_new_request_depending_on_it() -> None:
     raw = a_raw_cancel(target=BOB_FIRST_ID)
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1261,7 +1680,7 @@ def test_a_low_confidence_amend_on_someone_elses_request_creates_no_dependency()
     """Low confidence is tested first on purpose: a guess must not couple two users' work."""
     raw = a_raw_amend(target=BOB_FIRST_ID, confidence="low")
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1608,7 +2027,7 @@ def test_an_amend_naming_a_request_that_is_no_longer_live_becomes_a_new_request(
 
     state = scripted_state(requests=(posted,))
 
-    decision = validated(a_raw_amend(target=ALICE_FIRST_ID), state, burst_of(A_BURST_TEXT), None)
+    decision = decided(a_raw_amend(target=ALICE_FIRST_ID), state, burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1618,7 +2037,7 @@ def test_an_amend_naming_a_request_that_is_no_longer_live_becomes_a_new_request(
 def test_an_amend_naming_an_id_this_chat_never_had_becomes_a_new_request() -> None:
     raw = a_raw_amend(target=UNKNOWN_REQUEST_ID)
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1631,7 +2050,7 @@ def test_a_target_of_none_with_a_hint_uses_the_hint() -> None:
 
     hint = make_request_id(ALICE_FIRST_ID)
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), hint)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), hint)
 
     assert decision.kind == "amend"
 
@@ -1689,7 +2108,7 @@ def test_a_reply_outranks_a_model_target_the_sender_does_not_own() -> None:
 
     hint = make_request_id(ALICE_FIRST_ID)
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), hint)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), hint)
 
     assert decision.kind == "amend"
 
@@ -1725,7 +2144,7 @@ def test_a_reply_to_a_request_that_has_finished_settles_nothing() -> None:
 
     hint = make_request_id(ALICE_FIRST_ID)
 
-    decision = validated(raw, state, burst_of(A_BURST_TEXT), hint)
+    decision = decided(raw, state, burst_of(A_BURST_TEXT), hint)
 
     assert decision.kind == "new"
 
@@ -1735,7 +2154,7 @@ def test_a_reply_to_a_request_that_has_finished_settles_nothing() -> None:
 def test_a_target_of_none_with_no_hint_targets_nothing() -> None:
     raw = a_raw_new()
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.target_request_id is None
 
@@ -1749,7 +2168,7 @@ def test_a_hint_whose_request_has_since_finished_is_dropped() -> None:
 
     hint = make_request_id(ALICE_FIRST_ID)
 
-    decision = validated(a_raw_amend(target=NO_TARGET), state, burst_of(A_BURST_TEXT), hint)
+    decision = decided(a_raw_amend(target=NO_TARGET), state, burst_of(A_BURST_TEXT), hint)
 
     assert decision.kind == "new"
 
@@ -1771,7 +2190,7 @@ def test_a_reply_wins_over_a_named_target() -> None:
 
     hint = make_request_id(ALICE_SECOND_ID)
 
-    decision = validated(a_raw_amend(target=ALICE_FIRST_ID), state, burst_of(A_BURST_TEXT), hint)
+    decision = decided(a_raw_amend(target=ALICE_FIRST_ID), state, burst_of(A_BURST_TEXT), hint)
 
     assert decision.target_request_id == ALICE_SECOND_ID
 
@@ -1779,7 +2198,7 @@ def test_a_reply_wins_over_a_named_target() -> None:
 def test_an_unknown_dependency_is_dropped() -> None:
     raw = a_raw_new(depends_on=(ALICE_FIRST_ID, UNKNOWN_REQUEST_ID))
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.depends_on == frozenset([ALICE_FIRST_ID])
 
@@ -1795,7 +2214,7 @@ def test_a_dependency_that_has_already_finished_is_dropped(finished_state: Reque
 
     raw = a_raw_new(depends_on=(ALICE_FIRST_ID, BOB_FIRST_ID))
 
-    decision = validated(raw, state, burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, state, burst_of(A_BURST_TEXT), None)
 
     assert decision.depends_on == frozenset([BOB_FIRST_ID])
 
@@ -1803,7 +2222,7 @@ def test_a_dependency_that_has_already_finished_is_dropped(finished_state: Reque
 def test_tickers_are_uppercased_and_named_once_each() -> None:
     raw = a_raw_new(tickers=("nvda", "NVDA", "amd", "Nvda"))
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.tickers == ("NVDA", "AMD")
 
@@ -1811,7 +2230,7 @@ def test_tickers_are_uppercased_and_named_once_each() -> None:
 def test_tickers_keep_the_order_they_arrived_in() -> None:
     raw = a_raw_new(tickers=("msft", "aapl"))
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.tickers == ("MSFT", "AAPL")
 
@@ -1828,7 +2247,7 @@ def test_a_kind_that_needs_a_question_and_has_none_takes_the_bursts_text(kind: s
         confidence="high",
     )
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == kind
 
@@ -1842,14 +2261,14 @@ def test_the_bursts_text_is_every_message_of_the_burst() -> None:
 
     raw = a_raw_new(question="")
 
-    decision = validated(raw, alice_and_bob_state(), (first, second), None)
+    decision = decided(raw, alice_and_bob_state(), (first, second), None)
 
     assert decision.standalone_question == "what about MSFT\nand GOOG"
 
 
 def test_a_cancel_with_no_question_keeps_an_empty_one() -> None:
     """Only the two kinds that become a request need a question, so nothing is invented here."""
-    decision = validated(
+    decision = decided(
         a_raw_cancel(target=ALICE_FIRST_ID), alice_and_bob_state(), burst_of(A_BURST_TEXT), None
     )
 
@@ -1868,7 +2287,7 @@ def test_an_amend_that_demotes_to_new_still_takes_the_bursts_text() -> None:
         confidence="high",
     )
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert decision.kind == "new"
 
@@ -1917,7 +2336,7 @@ def test_a_value_this_build_does_not_know_falls_back_to_a_new_request(
 
     raw = raw_decision(**sent)  # pyright: ignore[reportArgumentType]
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert fallback_shape(decision, A_BURST_TEXT)
 
@@ -1926,7 +2345,7 @@ def test_a_ticker_the_domain_refuses_falls_back_to_a_new_request() -> None:
     """Uppercasing cannot rescue a symbol outside the alphabet, so the decision is replaced."""
     raw = a_raw_new(tickers=("nvda!",))
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert fallback_shape(decision, A_BURST_TEXT)
 
@@ -1939,7 +2358,7 @@ def test_more_tickers_than_a_request_may_carry_falls_back_to_a_new_request() -> 
 
     raw = a_raw_new(tickers=tuple(too_many))
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert fallback_shape(decision, A_BURST_TEXT)
 
@@ -1947,7 +2366,7 @@ def test_more_tickers_than_a_request_may_carry_falls_back_to_a_new_request() -> 
 def test_a_question_longer_than_a_decision_may_carry_falls_back_to_a_new_request() -> None:
     raw = a_raw_new(question="A" * (MAX_STANDALONE_QUESTION_LENGTH + 1))
 
-    decision = validated(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
+    decision = decided(raw, alice_and_bob_state(), burst_of(A_BURST_TEXT), None)
 
     assert fallback_shape(decision, A_BURST_TEXT)
 
@@ -1958,7 +2377,7 @@ def test_the_fallback_question_is_cut_to_what_a_decision_may_carry() -> None:
 
     raw = a_raw_new(tickers=("nvda!",))
 
-    decision = validated(raw, alice_and_bob_state(), (shouting,), None)
+    decision = decided(raw, alice_and_bob_state(), (shouting,), None)
 
     assert decision.kind == "new"
 
@@ -1978,6 +2397,307 @@ def test_validation_does_not_touch_the_state_it_was_given() -> None:
     validate(a_raw_amend(target=BOB_FIRST_ID), state, burst_of(A_BURST_TEXT), None)
 
     assert state.model_dump_json() == before
+
+
+A_POINTING_BURST = "that one"
+
+EVERY_READING_OF_A_CHOSEN_CANCEL = ["cancel", "answer", "new", "chatter", "amend"]
+
+
+def a_raw_cancel_answer(
+    *,
+    targets: tuple[str, ...],
+    kind: str = "cancel",
+    cost_class: str = "quick",
+    confidence: str = "high",
+) -> RawDecision:
+    """Return the reply a member's answer to "which one?" produces."""
+    built = raw_decision(
+        kind=kind,
+        target_request_id=NO_TARGET,
+        standalone_question="",
+        tickers=(),
+        depends_on=(),
+        cost_class=cost_class,
+        confidence=confidence,
+        cancel_targets=targets,
+    )
+
+    return built
+
+
+@pytest.mark.parametrize("kind", EVERY_READING_OF_A_CHOSEN_CANCEL)
+def test_a_chosen_candidate_is_cancelled_whatever_the_model_called_the_burst(kind: str) -> None:
+    """The ids came off a list this side built, which outranks the word the model chose for it.
+
+    This is the bug the field exists for: the model reading "the NVDA one" as an ``answer`` or as
+    a ``new`` question is what re-ran the question instead of cancelling it.
+    """
+    raw = a_raw_cancel_answer(targets=(ALICE_FIRST_ID,), kind=kind)
+
+    reached = validated(
+        raw, two_live_requests_of_alices(), burst_of("the AAPL one"), None, two_candidates()
+    )
+
+    assert isinstance(reached.outcome, IntakeDecision)
+
+    assert reached.outcome.kind == "cancel"
+
+    assert reached.outcome.target_request_id == ALICE_FIRST_ID
+
+    assert reached.cancel_targets == (ALICE_FIRST_ID,)
+
+
+def test_a_chosen_cancel_outranks_the_question_a_pointing_burst_would_have_asked() -> None:
+    """ "that one" with two of her own is the ambiguity arm, and an id settles what it could not."""
+    without_targets = validate(
+        a_raw_cancel_answer(targets=()),
+        two_live_requests_of_alices(),
+        burst_of(A_POINTING_BURST),
+        None,
+        two_candidates(),
+    )
+
+    assert without_targets == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION, about="question")
+
+    chosen = validate(
+        a_raw_cancel_answer(targets=(ALICE_SECOND_ID,)),
+        two_live_requests_of_alices(),
+        burst_of(A_POINTING_BURST),
+        None,
+        two_candidates(),
+    )
+
+    assert isinstance(chosen, IntakeDecision)
+
+    assert chosen.kind == "cancel"
+
+    assert chosen.target_request_id == ALICE_SECOND_ID
+
+
+def test_both_chosen_candidates_are_cancelled_and_the_decision_names_the_first() -> None:
+    """ "both" is why the answer is a list: one target would carry out half of what was asked."""
+    raw = a_raw_cancel_answer(targets=(ALICE_SECOND_ID, ALICE_FIRST_ID))
+
+    reached = validated(
+        raw, two_live_requests_of_alices(), burst_of("both"), None, two_candidates()
+    )
+
+    assert reached.cancel_targets == (ALICE_SECOND_ID, ALICE_FIRST_ID)
+
+    assert isinstance(reached.outcome, IntakeDecision)
+
+    assert reached.outcome.target_request_id == ALICE_SECOND_ID
+
+
+def test_a_candidate_named_twice_is_cancelled_once() -> None:
+    raw = a_raw_cancel_answer(targets=(ALICE_FIRST_ID, ALICE_FIRST_ID))
+
+    reached = validated(
+        raw, two_live_requests_of_alices(), burst_of("the AAPL one"), None, two_candidates()
+    )
+
+    assert reached.cancel_targets == (ALICE_FIRST_ID,)
+
+
+def test_an_id_that_was_never_a_candidate_falls_back_and_cancels_nothing() -> None:
+    """An invented cancel throws work away, so the whole reply is refused rather than trimmed."""
+    raw = a_raw_cancel_answer(targets=(UNKNOWN_REQUEST_ID,))
+
+    reached = validated(
+        raw, two_live_requests_of_alices(), burst_of(A_BURST_TEXT), None, two_candidates()
+    )
+
+    assert isinstance(reached.outcome, IntakeDecision)
+
+    assert fallback_shape(reached.outcome, A_BURST_TEXT)
+
+    assert reached.cancel_targets == ()
+
+
+def test_a_live_id_that_was_not_offered_as_a_candidate_falls_back() -> None:
+    """The ledger enum is wider than the candidate enum, and only the narrow one may cancel."""
+    raw = a_raw_cancel_answer(targets=(BOB_FIRST_ID,))
+
+    reached = validated(
+        raw, two_live_requests_of_alices(), burst_of(A_BURST_TEXT), None, two_candidates()
+    )
+
+    assert isinstance(reached.outcome, IntakeDecision)
+
+    assert fallback_shape(reached.outcome, A_BURST_TEXT)
+
+    assert reached.cancel_targets == ()
+
+
+def test_cancel_targets_sent_when_the_field_was_never_offered_fall_back() -> None:
+    """With no candidates every id is one nobody offered, which is a strict-mode violation."""
+    raw = a_raw_cancel_answer(targets=(ALICE_FIRST_ID,))
+
+    reached = validated(raw, two_live_requests_of_alices(), burst_of(A_BURST_TEXT), None)
+
+    assert isinstance(reached.outcome, IntakeDecision)
+
+    assert fallback_shape(reached.outcome, A_BURST_TEXT)
+
+    assert reached.cancel_targets == ()
+
+
+def test_the_no_target_string_among_the_cancel_targets_cancels_nothing() -> None:
+    """``none`` is the schema's own word for nothing, so it is ignored rather than refused."""
+    raw = a_raw_cancel_answer(targets=(NO_TARGET,), kind="chatter")
+
+    reached = validated(
+        raw, two_live_requests_of_alices(), burst_of("neither"), None, two_candidates()
+    )
+
+    assert isinstance(reached.outcome, IntakeDecision)
+
+    assert reached.outcome.kind == "chatter"
+
+    assert reached.cancel_targets == ()
+
+
+def test_a_candidate_whose_request_has_finished_since_it_was_offered_is_dropped() -> None:
+    """The list was built when the question was asked, and the chat has moved on since."""
+    posted = request_of(
+        request_id=ALICE_FIRST_ID, requester=ALICE, state=RequestState.POSTED, seq=0
+    )
+
+    live = request_of(request_id=ALICE_SECOND_ID, requester=ALICE, state=RequestState.QUEUED, seq=1)
+
+    state = scripted_state(requests=(posted, live))
+
+    raw = a_raw_cancel_answer(targets=(ALICE_FIRST_ID,), kind="chatter")
+
+    reached = validated(raw, state, burst_of("the AAPL one"), None, two_candidates())
+
+    assert reached.cancel_targets == ()
+
+    assert isinstance(reached.outcome, IntakeDecision)
+
+    assert reached.outcome.kind == "chatter"
+
+
+def test_a_candidate_another_member_owns_is_never_cancelled() -> None:
+    """Candidates are built from the sender's own work, and the rule holds if one ever is not."""
+    bobs = CancelCandidate(
+        request_id=make_request_id(BOB_FIRST_ID), short_text=ANOTHER_QUESTION, entities=("NVDA",)
+    )
+
+    raw = a_raw_cancel_answer(targets=(BOB_FIRST_ID,), kind="chatter")
+
+    reached = validated(raw, two_live_requests_of_alices(), burst_of("the NVDA one"), None, (bobs,))
+
+    assert reached.cancel_targets == ()
+
+    assert isinstance(reached.outcome, IntakeDecision)
+
+    assert reached.outcome.target_request_id is None
+
+
+def test_a_chosen_cancel_is_high_confidence_and_carries_no_question() -> None:
+    """The conclusion is code's, not the model's, so an unsure reply still cancels what it named."""
+    raw = a_raw_cancel_answer(targets=(ALICE_FIRST_ID,), confidence="low")
+
+    reached = validated(
+        raw, two_live_requests_of_alices(), burst_of("the AAPL one"), None, two_candidates()
+    )
+
+    assert isinstance(reached.outcome, IntakeDecision)
+
+    assert reached.outcome.confidence == "high"
+
+    assert reached.outcome.standalone_question == ""
+
+    assert reached.outcome.tickers == ()
+
+    assert reached.outcome.depends_on == frozenset()
+
+
+def test_a_chosen_cancel_keeps_the_cost_class_the_model_reported() -> None:
+    raw = a_raw_cancel_answer(targets=(ALICE_FIRST_ID,), cost_class="deep")
+
+    reached = validated(
+        raw, two_live_requests_of_alices(), burst_of("the AAPL one"), None, two_candidates()
+    )
+
+    assert isinstance(reached.outcome, IntakeDecision)
+
+    assert reached.outcome.cost_class == "deep"
+
+
+def test_a_cost_class_this_build_does_not_know_falls_back_with_the_cancel() -> None:
+    """Every value the model sends is either one this build knows or the whole reply is refused."""
+    raw = a_raw_cancel_answer(targets=(ALICE_FIRST_ID,), cost_class="cheap")
+
+    reached = validated(
+        raw, two_live_requests_of_alices(), burst_of(A_BURST_TEXT), None, two_candidates()
+    )
+
+    assert isinstance(reached.outcome, IntakeDecision)
+
+    assert fallback_shape(reached.outcome, A_BURST_TEXT)
+
+    assert reached.cancel_targets == ()
+
+
+def test_an_ordinary_decision_cancels_nothing() -> None:
+    """Every burst nobody asked a cancel question of has to come back with an empty list."""
+    reached = validated(
+        a_raw_amend(target=ALICE_FIRST_ID), alice_and_bob_state(), burst_of(A_BURST_TEXT), None
+    )
+
+    assert reached.cancel_targets == ()
+
+    assert isinstance(reached.outcome, IntakeDecision)
+
+    assert reached.outcome.kind == "amend"
+
+
+def test_an_empty_cancel_list_leaves_the_models_own_reading_alone() -> None:
+    """A member who answers with a new question is read the ordinary way, candidates or not."""
+    raw = raw_decision(
+        kind="new",
+        target_request_id=NO_TARGET,
+        standalone_question="what is AAPL's PE ratio",
+        tickers=("AAPL",),
+        depends_on=(),
+        cost_class="quick",
+        confidence="high",
+        cancel_targets=(),
+    )
+
+    reached = validated(
+        raw,
+        two_live_requests_of_alices(),
+        burst_of("actually, what's AAPL's PE ratio?"),
+        None,
+        two_candidates(),
+    )
+
+    assert isinstance(reached.outcome, IntakeDecision)
+
+    assert reached.outcome.kind == "new"
+
+    assert reached.outcome.standalone_question == "what is AAPL's PE ratio"
+
+    assert reached.cancel_targets == ()
+
+
+def test_validate_is_the_outcome_validated_reached() -> None:
+    """The two readers must not be able to disagree about one reply."""
+    raw = a_raw_cancel_answer(targets=(ALICE_SECOND_ID,))
+
+    state = two_live_requests_of_alices()
+
+    burst = burst_of("the second one")
+
+    outcome = validate(raw, state, burst, None, two_candidates())
+
+    reached = validated(raw, state, burst, None, two_candidates())
+
+    assert outcome == reached.outcome
 
 
 @dataclass(frozen=True)

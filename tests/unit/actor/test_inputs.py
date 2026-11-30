@@ -49,7 +49,7 @@ EXPECTED_FIELDS: list[tuple[type[Any], list[str]]] = [
     (FastTakeDelivered, ["request_id", "revision", "text"]),
     (Incoming, ["message"]),
     (BurstClosed, ["user_id", "message_ids"]),
-    (IntakeResolved, ["message_ids", "decision", "model_call_id", "fell_back"]),
+    (IntakeResolved, ["message_ids", "decision", "model_call_id", "fell_back", "cancel_targets"]),
     (SlotGranted, ["request_id", "worker_id", "hedge"]),
     (
         WorkerReported,

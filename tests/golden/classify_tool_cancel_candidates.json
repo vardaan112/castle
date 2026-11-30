@@ -1,0 +1,98 @@
+{
+  "description": "Report what one burst of chat messages is: a new question, a change to a live request, a cancellation, an answer to our own question, or chatter. Call this exactly once.",
+  "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+      "cancel_targets": {
+        "description": "The ids of the sender's own questions this burst tells us to cancel, copied from the CANCEL CANDIDATES block. Use an empty array when the burst cancels none of them.",
+        "items": {
+          "description": "One candidate id, copied from the CANCEL CANDIDATES block.",
+          "enum": [
+            "r-alice-0",
+            "r-alice-1"
+          ],
+          "type": "string"
+        },
+        "minItems": 0,
+        "type": "array"
+      },
+      "confidence": {
+        "description": "high when the burst says plainly what it is, low when you are guessing. A low-confidence amend or cancel is turned into a new request rather than being acted on.",
+        "enum": [
+          "high",
+          "low"
+        ],
+        "type": "string"
+      },
+      "cost_class": {
+        "description": "quick for one or two lookups, medium for a handful plus a comparison, deep for a multi-step analysis over a long window.",
+        "enum": [
+          "quick",
+          "medium",
+          "deep"
+        ],
+        "type": "string"
+      },
+      "depends_on": {
+        "description": "The ids of live requests whose answers this one needs first. Use an empty array for almost every burst, and always when there are no live requests.",
+        "items": {
+          "description": "One live request id, copied from the LIVE REQUESTS block.",
+          "enum": [
+            "r-alice-0",
+            "r-alice-1",
+            "r-bob-0"
+          ],
+          "type": "string"
+        },
+        "minItems": 0,
+        "type": "array"
+      },
+      "kind": {
+        "description": "What this burst is: new, amend, cancel, answer or chatter. Only amend and cancel touch live work, and only for a request the burst's own sender owns.",
+        "enum": [
+          "new",
+          "amend",
+          "cancel",
+          "answer",
+          "chatter"
+        ],
+        "type": "string"
+      },
+      "standalone_question": {
+        "description": "The question rewritten so it stands on its own, with no pronouns. Required for new and amend; use an empty string for cancel, answer and chatter.",
+        "type": "string"
+      },
+      "target_request_id": {
+        "description": "The id of the live request this burst is about, copied from the LIVE REQUESTS block, or the string none when it is about no live request.",
+        "enum": [
+          "r-alice-0",
+          "r-alice-1",
+          "r-bob-0",
+          "none"
+        ],
+        "type": "string"
+      },
+      "tickers": {
+        "description": "The symbols the question is about, uppercase, at most 10 of them and no repeats. Use an empty array when the question names none.",
+        "items": {
+          "type": "string"
+        },
+        "minItems": 0,
+        "type": "array"
+      }
+    },
+    "required": [
+      "kind",
+      "target_request_id",
+      "standalone_question",
+      "tickers",
+      "depends_on",
+      "cost_class",
+      "confidence",
+      "cancel_targets"
+    ],
+    "type": "object"
+  },
+  "name": "classify_message",
+  "strict": true
+}

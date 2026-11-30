@@ -146,6 +146,8 @@ WORKER_ID = "worker-1"
 
 FIRST_MESSAGE_ID = "m-0"
 
+SECOND_MESSAGE_ID = "m-1"
+
 FIRST_REQUEST_ID = "r-1"
 
 REFUSAL_REASON = "the platform refused that text"
@@ -599,6 +601,7 @@ def build_clarification_asked(
         about="question",
         model_call_id=None,
         expires_at=expires_at,
+        candidates=(),
     )
 
     return event
@@ -614,6 +617,9 @@ def build_clarification_answered(
         **arguments,
         user_id=user_id,
         answer_message_id=answer_message_id,
+        cancel_targets=(),
+        chosen_by=None,
+        model_call_id=None,
     )
 
     return event
@@ -1066,25 +1072,58 @@ def test_a_request_whose_seq_is_neither_its_origin_s_nor_the_next_free_one_is_a_
         state.apply(mismatched)
 
 
-def test_a_request_that_lagged_may_reserve_the_next_free_position() -> None:
-    """A request created after a later message's cannot keep a place among the acks already out."""
-    message = build_message(FIRST_MESSAGE_ID, 0)
+def test_a_request_may_sit_at_the_position_of_the_message_that_decided_it() -> None:
+    """A clarified request takes its answer's position, not that of the question it came from.
 
-    received = build_message_received(1, message)
+    Its own first message is what the answer quotes, and that stays the origin. Its place in the
+    arrival order is where it became decidable, which for a request that needed a clarification is
+    the line that supplied the missing piece.
+    """
+    question = build_message(FIRST_MESSAGE_ID, 0)
 
-    state = folded([received])
+    answer = build_message(SECOND_MESSAGE_ID, 1)
 
-    assert state.next_seq == 1
+    state = folded([build_message_received(1, question), build_message_received(2, answer)])
 
-    reserved = build_request_created(2, build_request(FIRST_REQUEST_ID, 1))
+    decided_late = build_request_created(3, build_request(FIRST_REQUEST_ID, 1))
 
-    after = state.apply(reserved)
+    after = state.apply(decided_late)
 
     created_request = after.requests[make_request_id(FIRST_REQUEST_ID)]
 
     assert created_request.seq == 1
 
     assert created_request.origin_message_id == make_message_id(FIRST_MESSAGE_ID)
+
+
+def test_a_request_at_a_position_no_message_holds_is_refused() -> None:
+    """A seq that is neither a message's nor the next free one orders by a meaningless number."""
+    question = build_message(FIRST_MESSAGE_ID, 0)
+
+    state = folded([build_message_received(1, question)])
+
+    assert state.next_seq == 1
+
+    out_of_thin_air = build_request_created(2, build_request(FIRST_REQUEST_ID, 5))
+
+    with pytest.raises(StateError):
+        state.apply(out_of_thin_air)
+
+
+def test_a_request_earlier_than_its_own_origin_is_refused() -> None:
+    """Nothing can make a request decidable before the message it came from arrived."""
+    earlier = build_message(FIRST_MESSAGE_ID, 0)
+
+    later = build_message(SECOND_MESSAGE_ID, 1)
+
+    state = folded([build_message_received(1, earlier), build_message_received(2, later)])
+
+    born_too_early = build_request_created(
+        3, build_request(FIRST_REQUEST_ID, 0, origin_message_id=SECOND_MESSAGE_ID)
+    )
+
+    with pytest.raises(StateError):
+        state.apply(born_too_early)
 
 
 def test_a_reserved_position_is_never_handed_to_a_message_as_well() -> None:

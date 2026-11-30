@@ -72,6 +72,8 @@ class IntakeResolved:
 
     fell_back: bool
 
+    cancel_targets: tuple[RequestId, ...] = ()
+
 
 @dataclass(frozen=True)
 class SlotGranted:

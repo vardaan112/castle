@@ -1184,6 +1184,7 @@ def build_clarification_asked(request: Request) -> ClarificationAsked:
         about="question",
         model_call_id=None,
         expires_at=EXPIRES_AT,
+        candidates=(),
     )
 
     return event
@@ -1197,6 +1198,9 @@ def build_clarification_answered(request: Request) -> ClarificationAnswered:
         **arguments,
         user_id=USER_ID,
         answer_message_id=AMEND_MESSAGE_ID,
+        cancel_targets=(),
+        chosen_by=None,
+        model_call_id=None,
     )
 
     return event

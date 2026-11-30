@@ -184,6 +184,7 @@ class ExplodingIntake:
         state: ChatState,
         message_ids: tuple[MessageId, ...],
         hint: RequestId | None,
+        cancel_candidate_ids: tuple[RequestId, ...] = (),
     ) -> IntakeResolved:
         """Classify one burst, or raise when the burst holds the trigger question.
 
@@ -2409,6 +2410,7 @@ class BaseExceptionIntake:
         state: ChatState,
         message_ids: tuple[MessageId, ...],
         hint: RequestId | None,
+        cancel_candidate_ids: tuple[RequestId, ...] = (),
     ) -> IntakeResolved:
         """Classify one burst, or raise a `BaseException` when the burst holds the trigger.
 
@@ -2416,6 +2418,7 @@ class BaseExceptionIntake:
             state: The chat as it stood when the effect was decided.
             message_ids: The burst's messages, in arrival order.
             hint: The request a reply resolved to.
+            cancel_candidate_ids: What an open cancel question offered.
 
         Returns:
             Whatever the wrapped classifier decided.

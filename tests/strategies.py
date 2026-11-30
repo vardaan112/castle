@@ -1310,6 +1310,7 @@ def draw_clarification_asked(draw: st.DrawFn) -> ClarificationAsked:
         about=about,
         model_call_id=model_call_id,
         expires_at=expires_at,
+        candidates=(),
     )
 
     return event
@@ -1331,6 +1332,9 @@ def draw_clarification_answered(draw: st.DrawFn) -> ClarificationAnswered:
         causation_id=base_values.causation_id,
         user_id=user_id,
         answer_message_id=answer_message_id,
+        cancel_targets=(),
+        chosen_by=None,
+        model_call_id=None,
     )
 
     return event

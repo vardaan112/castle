@@ -399,6 +399,7 @@ def clarification_asked_at(
     message_index: int,
     expires_in_s: float,
     about: str = "question",
+    candidates: tuple[str, ...] = (),
 ) -> Event:
     """Return the event that asks one user a clarifying question.
 
@@ -408,6 +409,7 @@ def clarification_asked_at(
         message_index: The position of the message that prompted it.
         expires_in_s: How long from the scenario's start the window runs.
         about: Whether the question is settling an unreadable request or which one to cancel.
+        candidates: The live requests a cancel question is choosing between.
 
     Returns:
         The ClarificationAsked event.
@@ -422,6 +424,7 @@ def clarification_asked_at(
         message_ids=(f"msg-{message_index}",),
         question="which one?",
         about=about,
+        candidates=candidates,
         model_call_id=None,
         expires_at=START + timedelta(seconds=expires_in_s),
     )

@@ -234,6 +234,8 @@ class OpenQuestion(BaseModel):
 
     about: ClarificationAbout
 
+    candidates: tuple[RequestIdField, ...] = ()
+
     asked_at: UtcDatetime
 
     expires_at: UtcDatetime
@@ -651,22 +653,23 @@ def _sorted_request_ids(ids: frozenset[RequestId]) -> list[RequestId]:
 
 
 def _check_request_comes_from_a_received_message(state: ChatState, created: Request) -> None:
-    """Raise unless a request sits at its origin message's position or at the next free one.
+    """Raise unless a request sits at the arrival position of a message that made it decidable.
 
     The request's ``seq`` is its place in the chat's arrival order and the outbox releases answers
-    by it, so a request stamped with a position its own message does not carry would be ordered
-    against every other request by a number that means nothing. One position other than its own
-    message's is allowed: the next free one, which a request whose creation lagged behind a later
-    message's reserves so that its ack is still released after everything already acked. Those are
-    the only two, so a position is never arbitrary.
+    by it, so a position no message in this chat carries would order it against every other
+    request by a number that means nothing. A request is decidable once the last message of its
+    burst has arrived, and a clarified one only once its answer has, so any received message at or
+    after its origin is a position it may legitimately take. Earlier than its origin is not. One
+    position beyond them all is allowed: the next free one, which a request whose decision lagged
+    behind a later request takes so its ack is still released after everything already acked.
 
     Args:
         state: The state before the creation.
         created: The request the creation event carries.
 
     Raises:
-        StateError: If this chat has never received the origin message, or the request's seq is
-            neither that message's nor the next free position.
+        StateError: If this chat has never received the origin message, or the request's seq
+            belongs to no received message at or after it.
     """
     origin_message_id = created.origin_message_id
 
@@ -680,15 +683,25 @@ def _check_request_comes_from_a_received_message(state: ChatState, created: Requ
 
         raise StateError(unknown_message)
 
-    seq_is_the_origin_message_s = created.seq == origin_message.seq
+    seq_belongs_to_a_deciding_message = False
+
+    for one_message_id in state.messages:
+        one_message = state.messages[one_message_id]
+
+        sits_at_this_position = one_message.seq == created.seq
+
+        arrived_no_earlier_than_the_origin = one_message.seq >= origin_message.seq
+
+        if sits_at_this_position and arrived_no_earlier_than_the_origin:
+            seq_belongs_to_a_deciding_message = True
 
     seq_is_the_next_free_position = created.seq == state.next_seq
 
-    if not seq_is_the_origin_message_s and not seq_is_the_next_free_position:
+    if not seq_belongs_to_a_deciding_message and not seq_is_the_next_free_position:
         mismatched_message = (
-            f"request {created.request_id} is stamped seq {created.seq} while its origin message "
-            f"{origin_message_id} is stamped seq {origin_message.seq} and the next free position "
-            f"is {state.next_seq}"
+            f"request {created.request_id} is stamped seq {created.seq}, which is neither the "
+            f"next free position {state.next_seq} nor a message this chat received at or after "
+            f"its origin message {origin_message_id} at seq {origin_message.seq}"
         )
 
         raise StateError(mismatched_message)
@@ -1029,6 +1042,7 @@ def _clarification_asked_changes(state: ChatState, event: ClarificationAsked) ->
         request_id=event.request_id,
         message_ids=event.message_ids,
         about=event.about,
+        candidates=event.candidates,
         asked_at=event.at,
         expires_at=event.expires_at,
     )

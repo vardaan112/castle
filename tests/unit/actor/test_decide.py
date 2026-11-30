@@ -77,6 +77,8 @@ from chatagent.domain.ids import (
 from chatagent.domain.messages import OutgoingPost
 from chatagent.domain.policy import (
     CLARIFY_EXPIRED_TEXT,
+    KEEPING_BOTH_TEXT,
+    KEEPING_THEM_TEXT,
     WAKEUP_RESOLUTION,
     OutboxConfig,
     clarify_post_key,
@@ -145,6 +147,17 @@ def run(
     step = decide(state, actor_input, now, config, SeededIdGen(SEED), delivery_in_flight)
 
     return step
+
+
+def events_of_type[EventType: Event](step: Step, wanted: type[EventType]) -> list[EventType]:
+    """Return the step's events of one kind, in order."""
+    found: list[EventType] = []
+
+    for one_event in step.events:
+        if isinstance(one_event, wanted):
+            found.append(one_event)
+
+    return found
 
 
 def event_types(step: Step) -> list[str]:
@@ -4013,6 +4026,7 @@ def chat_where_bob_owes_a_question_about_alices_request() -> ChatState:
         about="question",
         model_call_id=None,
         expires_at=START + timedelta(seconds=CLARIFY_TIMEOUT_S),
+        candidates=(),
     )
 
     return state.apply(asked)
@@ -4071,6 +4085,7 @@ def test_an_answer_to_a_question_naming_a_request_this_chat_never_created_become
         about="question",
         model_call_id=None,
         expires_at=START + timedelta(seconds=CLARIFY_TIMEOUT_S),
+        candidates=(),
     )
 
     state = state.apply(asked)
@@ -4115,6 +4130,7 @@ def test_an_answer_to_a_question_naming_the_senders_own_request_is_still_applied
         about="question",
         model_call_id=None,
         expires_at=START + timedelta(seconds=CLARIFY_TIMEOUT_S),
+        candidates=(),
     )
 
     state = state.apply(asked)
@@ -4620,3 +4636,236 @@ def test_a_stop_phrase_from_a_member_who_owes_an_answer_leaves_the_question_open
     step = advance(chat, Tick(), offset_s=CLARIFY_TIMEOUT_S)
 
     assert event_types(step) == ["ClarificationExpired", "PostIntended"]
+
+
+def cancel_clarification_state(answer_text: str, answer_reply_to: str | None) -> ChatState:
+    """Return a chat where Alice has two live requests, was asked which to cancel, and answered.
+
+    Args:
+        answer_text: What Alice said when asked which one.
+        answer_reply_to: The message her answer quotes, or None for a plain line.
+
+    Returns:
+        The folded chat, ready for the answering burst to be decided.
+    """
+    shared_ids = EventIds()
+
+    history = [
+        message_at(0, ALICE, "how did NVDA do?", None),
+        message_at(1, ALICE, "and how did AMD do?", None),
+        request_created_at(shared_ids, "req-one", 0, ALICE, "quick", frozenset(), None),
+        request_created_at(shared_ids, "req-two", 1, ALICE, "quick", frozenset(), None),
+        message_at(2, ALICE, "never mind", None),
+        clarification_asked_at(
+            shared_ids,
+            ALICE,
+            2,
+            CLARIFY_TIMEOUT_S,
+            "cancel",
+            ("req-one", "req-two"),
+        ),
+        message_at(3, ALICE, answer_text, answer_reply_to),
+    ]
+
+    state = state_from(history)
+
+    return state
+
+
+def cancelled_request_ids(step: Step) -> list[str]:
+    """Return the id of every request the step cancelled, in order."""
+    cancelled: list[str] = []
+
+    for one_event in step.events:
+        if isinstance(one_event, RequestCancelled):
+            cancelled.append(str(one_event.request_id))
+
+    return cancelled
+
+
+def answer_the_cancel_question(state: ChatState) -> Step:
+    """Decide the burst holding the answer to a cancel clarification.
+
+    Args:
+        state: The chat with the answer already received.
+
+    Returns:
+        The step the answer produced.
+    """
+    step = run(
+        state,
+        BurstClosed(user_id=make_user_id(ALICE), message_ids=(make_message_id("msg-3"),)),
+    )
+
+    return step
+
+
+def test_asking_which_to_cancel_records_the_requests_it_is_choosing_between() -> None:
+    """The candidates are what makes the answer checkable, so they are written down when asked."""
+    shared_ids = EventIds()
+
+    ambiguous = state_from(
+        [
+            message_at(0, ALICE, "how did NVDA do?", None),
+            message_at(1, ALICE, "and how did AMD do?", None),
+            request_created_at(shared_ids, "req-one", 0, ALICE, "quick", frozenset(), None),
+            request_created_at(shared_ids, "req-two", 1, ALICE, "quick", frozenset(), None),
+            message_at(2, ALICE, "never mind", None),
+        ]
+    )
+
+    step = run(
+        ambiguous,
+        BurstClosed(user_id=make_user_id(ALICE), message_ids=(make_message_id("msg-2"),)),
+    )
+
+    asked = asked_clarifications(step)[0]
+
+    assert asked.about == "cancel"
+
+    assert asked.candidates == (make_request_id("req-one"), make_request_id("req-two"))
+
+
+def test_a_reply_to_one_of_the_candidates_cancels_exactly_that_request() -> None:
+    """A reply is the one signal that cannot be misread, so no model is asked about it."""
+    state = cancel_clarification_state("that one", "msg-0")
+
+    step = answer_the_cancel_question(state)
+
+    assert cancelled_request_ids(step) == ["req-one"]
+
+    assert effects_of(step, RunIntakeModel) == []
+
+    answered = events_of_type(step, ClarificationAnswered)[0]
+
+    assert answered.chosen_by == "rule"
+
+    assert answered.cancel_targets == (make_request_id("req-one"),)
+
+
+def test_answering_both_cancels_every_candidate() -> None:
+    """A member who says both means both, and cancelling one of the two would be worse than none."""
+    state = cancel_clarification_state("both", None)
+
+    step = answer_the_cancel_question(state)
+
+    assert cancelled_request_ids(step) == ["req-one", "req-two"]
+
+    assert effects_of(step, RunIntakeModel) == []
+
+
+def test_answering_neither_cancels_nothing_and_says_so() -> None:
+    """Silence after a question reads as the question having been forgotten, so it is answered."""
+    state = cancel_clarification_state("neither", None)
+
+    step = answer_the_cancel_question(state)
+
+    assert cancelled_request_ids(step) == []
+
+    assert effects_of(step, RunIntakeModel) == []
+
+    answered = events_of_type(step, ClarificationAnswered)[0]
+
+    assert answered.chosen_by == "rule"
+
+    assert answered.cancel_targets == ()
+
+    spoken = events_of_type(step, PostIntended)
+
+    said_it = False
+
+    for one_post in spoken:
+        if KEEPING_BOTH_TEXT in str(one_post.payload):
+            said_it = True
+
+    assert said_it, "a deliberate keep was not said out loud"
+
+
+def test_an_answer_the_rules_cannot_read_goes_to_the_model_and_cancels_nothing_yet() -> None:
+    """Guessing is worse than asking, so a sentence the rules cannot settle cancels nothing."""
+    state = cancel_clarification_state("hmm, the one about the chip company", None)
+
+    step = answer_the_cancel_question(state)
+
+    assert cancelled_request_ids(step) == []
+
+    assert len(effects_of(step, RunIntakeModel)) == 1
+
+    answered = events_of_type(step, ClarificationAnswered)[0]
+
+    assert answered.chosen_by is None
+
+
+@pytest.mark.parametrize(
+    "answer_text",
+    ["both", "neither", "all of them", "keep them", "the one about chips", "yes"],
+)
+def test_no_answer_ever_cancels_a_request_that_was_not_a_candidate(answer_text: str) -> None:
+    """The property the whole candidate list exists for: a cancel may only hit what was offered.
+
+    Args:
+        answer_text: The answer to put to the open question.
+    """
+    state = cancel_clarification_state(answer_text, None)
+
+    step = answer_the_cancel_question(state)
+
+    offered = ["req-one", "req-two"]
+
+    for one_cancelled in cancelled_request_ids(step):
+        assert one_cancelled in offered
+
+
+def test_a_reply_quoting_nothing_the_question_offered_is_left_to_the_model() -> None:
+    """A reply only settles the answer when it points at one of the candidates, not at any line."""
+    state = cancel_clarification_state("that one", "msg-2")
+
+    step = answer_the_cancel_question(state)
+
+    assert cancelled_request_ids(step) == []
+
+    assert len(effects_of(step, RunIntakeModel)) == 1
+
+
+def test_keeping_three_questions_is_said_without_calling_them_both() -> None:
+    """ "Both" is the word for two, so a sender with three live questions is told something true."""
+    shared_ids = EventIds()
+
+    three_live = state_from(
+        [
+            message_at(0, ALICE, "how did NVDA do?", None),
+            message_at(1, ALICE, "and how did AMD do?", None),
+            message_at(2, ALICE, "and INTC?", None),
+            request_created_at(shared_ids, "req-one", 0, ALICE, "quick", frozenset(), None),
+            request_created_at(shared_ids, "req-two", 1, ALICE, "quick", frozenset(), None),
+            request_created_at(shared_ids, "req-three", 2, ALICE, "quick", frozenset(), None),
+            message_at(3, ALICE, "never mind", None),
+            clarification_asked_at(
+                shared_ids,
+                ALICE,
+                3,
+                CLARIFY_TIMEOUT_S,
+                "cancel",
+                ("req-one", "req-two", "req-three"),
+            ),
+            message_at(4, ALICE, "neither", None),
+        ]
+    )
+
+    step = run(
+        three_live,
+        BurstClosed(user_id=make_user_id(ALICE), message_ids=(make_message_id("msg-4"),)),
+    )
+
+    assert cancelled_request_ids(step) == []
+
+    said: list[str] = []
+
+    for one_post in events_of_type(step, PostIntended):
+        said.append(str(one_post.payload))
+
+    joined = " ".join(said)
+
+    assert KEEPING_THEM_TEXT in joined
+
+    assert KEEPING_BOTH_TEXT not in joined

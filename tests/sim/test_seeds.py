@@ -120,3 +120,28 @@ async def test_every_seed_holds_every_invariant(noise: float) -> None:
     assert failures == [], "\n  ".join(failures)
 
     assert overlapped > 0, f"none of {ran} seeds ran two workers at once, so nothing overlapped"
+
+
+ACK_ORDER_SEED = 26
+"""The seed whose clarified request first released an ack out of arrival order.
+
+Its run has a clarification answered while a later message is already being decided, which is the
+one shape that makes a request decidable after a request that arrived behind it. Invariant 5 is
+the spec's own strict wording, so the position rule rather than the property has to absorb it.
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("noise", [0.0, 0.1])
+async def test_the_seed_that_inverted_the_ack_order_stays_in_order(noise: float) -> None:
+    """Seed 26, pinned, because a block of two hundred can stop covering one shape silently.
+
+    It is inside the gate's range today and would be caught there, but the range is a count rather
+    than a promise: raising the first seed or shrinking the block would drop it without a word.
+
+    Args:
+        noise: The noise level to run it under.
+    """
+    run = await run_seed(ACK_ORDER_SEED, profile_for(ACK_ORDER_SEED), noise)
+
+    assert run.failure is None, f"{run.failure.command()}\n    {run.failure.detail}"

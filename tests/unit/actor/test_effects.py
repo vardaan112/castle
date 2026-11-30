@@ -45,7 +45,7 @@ EXPECTED_FIELDS: list[tuple[type[Any], list[str]]] = [
     (AckMessage, ["message_id"]),
     (StartFastTake, ["request_id", "revision", "spec"]),
     (Debounce, ["message"]),
-    (RunIntakeModel, ["message_ids", "target_hint"]),
+    (RunIntakeModel, ["message_ids", "target_hint", "cancel_candidate_ids"]),
     (RequestSlot, ["request_id", "cost_class", "delay_s"]),
     (StartWorker, ["request_id", "worker_id", "revision", "attempt", "spec"]),
     (CancelWorkers, ["request_id", "worker_ids"]),

@@ -1,5 +1,9 @@
 "use strict";
 
+import { renderLanes } from "./lanes.js";
+import { renderMap } from "./map.js";
+import { foldEvents } from "./projection.js";
+
 const DEFAULT_CHAT_ID = "demo";
 
 function chatIdFromUrl() {
@@ -29,6 +33,7 @@ const state = {
   requestForPostKey: new Map(),
   projectionById: new Map(),
   lastRequestRows: [],
+  eventRows: [],
   inspecting: null,
 };
 
@@ -526,6 +531,18 @@ function renderControls(controls) {
   }
 }
 
+function renderLiveSystem() {
+  const folded = foldEvents(state.eventRows);
+
+  const rows = [];
+  for (const one of state.projectionById.values()) {
+    rows.push(one);
+  }
+
+  renderMap(el("pipelineMap"), folded, rows);
+  renderLanes(el("requestLanes"), folded, rows);
+}
+
 async function pollOnce() {
   const feed = await getJson("/chats/" + CHAT_ID + "/feed?after=" + state.feedAfter);
   if (feed.entries.length > 0) {
@@ -554,10 +571,16 @@ async function pollOnce() {
   if (events.events.length > 0) {
     appendEvents(events.events);
     state.eventsAfter = events.next_after;
+    for (const one of events.events) {
+      state.eventRows.push(one);
+    }
   }
 
+  await refreshProjections();
+
+  renderLiveSystem();
+
   if (state.inspecting !== null) {
-    await refreshProjections();
     renderInspector();
   }
 }
@@ -651,6 +674,7 @@ async function start() {
   }
   renderUsers();
   renderControls(await getJson("/controls"));
+  renderLiveSystem();
   poll();
 }
 

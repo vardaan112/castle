@@ -62,8 +62,11 @@ __all__ = [
     "DEFAULT_MIN_POST_GAP_MS",
     "DEFAULT_STATUS_AFTER_SECONDS",
     "FIRST_CHUNK_INDEX",
+    "KEEPING_BOTH_TEXT",
+    "KEEPING_THEM_TEXT",
     "MIN_MAX_POST_CHARS",
     "NEVER_POSTING_STATES",
+    "TWO_CANDIDATES",
     "WAKEUP_RESOLUTION",
     "Accept",
     "AckPlan",
@@ -424,6 +427,15 @@ exists to stop.
 """
 
 CLARIFY_EXPIRED_TEXT = "Dropping this one. Ask again any time."
+
+KEEPING_BOTH_TEXT = "Okay, keeping both."
+"""Said when a sender asked which to cancel and answered that they want neither cancelled."""
+
+KEEPING_THEM_TEXT = "Okay, keeping them."
+"""The same answer where the sender had more than two questions running."""
+
+TWO_CANDIDATES = 2
+"""How many live requests make "both" the word for all of them."""
 """What the chat is told when nobody answered a clarifying question in time.
 
 The part brief's own words; ``SPEC.md`` names none. It says nothing about the question, because

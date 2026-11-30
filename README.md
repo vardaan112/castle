@@ -1,3 +1,5 @@
+<!-- Vardaan: replace with your own opener -->
+
 # Castle
 
 [![gate](https://github.com/vardaan112/castle/actions/workflows/ci.yml/badge.svg)](https://github.com/vardaan112/castle/actions/workflows/ci.yml)
@@ -10,6 +12,12 @@ belongs to, and a question that was amended or called off must never be answered
 stood. **Models judge; code decides.** A classifier reads intent and a worker writes prose, but
 what gets posted, in what order, and whether it is still wanted are decided by an event log and a
 state machine.
+
+![Castle answering several questions at once, with the live system pane beside the chat](docs/demo.gif)
+
+Three people ask at once, one changes their mind, one calls theirs off. The right-hand pane is the
+system itself: the six stations a request passes through, one lane per request in arrival order,
+and the event log every one of those views is folded from.
 
 ![Castle answering two overlapping questions](docs/img/1-overlapping-questions.png)
 
@@ -152,6 +160,8 @@ of any one module, and they are written down here because here is where a reader
    NEEDS-REVIEW; it does not show in a fresh process.
 8. **`get_fundamentals` reports no P/E and no trailing revenue.** Massive's overview carries
    neither, and inventing them from other figures would be worse than saying so.
+9. **Two processes on one store don't share a lease.** The second fails fast on its first append
+   instead of double-posting. A lease is the next step.
 
 ## What I would do next
 

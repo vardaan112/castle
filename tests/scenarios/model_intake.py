@@ -374,6 +374,7 @@ class ModelBackedIntake:
         state: ChatState,
         message_ids: tuple[MessageId, ...],
         hint: RequestId | None,
+        cancel_candidate_ids: tuple[RequestId, ...] = (),
     ) -> IntakeResolved:
         """Classify one burst and hand the actor the input it understands.
 

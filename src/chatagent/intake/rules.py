@@ -345,6 +345,39 @@ def bare_reference_forms() -> list[str]:
     return forms
 
 
+def _reply_answers_a_cancel_question(
+    state: ChatState, sender: UserId, target_request_id: RequestId
+) -> bool:
+    """Report whether a reply is this sender's answer to "which one shall I cancel?".
+
+    A reply to one's own live request is normally an amendment, and that reading wins everywhere
+    except here: a sender who has just been asked which request to cancel, and who replies to one
+    of the very requests they were offered, is answering rather than amending. Without this the
+    clearest possible answer would be read as a change of question.
+
+    Args:
+        state: The chat as it stands.
+        sender: Who sent the reply.
+        target_request_id: The request the reply resolved to.
+
+    Returns:
+        Whether an open cancel question offered that request.
+    """
+    open_question = state.open_questions.get(sender)
+
+    if open_question is None:
+        return False
+
+    question_is_about_a_cancel = open_question.about == "cancel"
+
+    if not question_is_about_a_cancel:
+        return False
+
+    reply_names_a_candidate = target_request_id in open_question.candidates
+
+    return reply_names_a_candidate
+
+
 def _live_request_ids_for(state: ChatState, sender: UserId) -> tuple[RequestId, ...]:
     """Return the ids of every request this sender has that has not finished.
 
@@ -571,14 +604,19 @@ def apply_rules(
             target_is_actionable = target_is_live and sender_owns_the_target
 
             if target_is_actionable:
-                if burst_ends_with_a_stop_phrase:
-                    cancelled = _rule_decided(CANCEL_KIND, target_request_id)
+                answers_an_open_cancel = _reply_answers_a_cancel_question(
+                    state, sender, target_request_id
+                )
 
-                    return cancelled
+                if not answers_an_open_cancel:
+                    if burst_ends_with_a_stop_phrase:
+                        cancelled = _rule_decided(CANCEL_KIND, target_request_id)
 
-                hinted = NeedsModel(target_hint=target_request_id)
+                        return cancelled
 
-                return hinted
+                    hinted = NeedsModel(target_hint=target_request_id)
+
+                    return hinted
 
     if burst_ends_with_a_stop_phrase:
         live_request_ids = _live_request_ids_for(state, sender)

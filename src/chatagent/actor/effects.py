@@ -50,11 +50,17 @@ class RunIntakeModel:
 
     ``target_hint`` is the request a reply resolved to, passed through from the rules so the
     classifier starts from what code already worked out.
+
+    ``cancel_candidate_ids`` is what an open "which one shall I cancel?" was choosing between, so
+    the classifier is offered the same list the question offered and its answer can be checked
+    against it rather than trusted.
     """
 
     message_ids: tuple[MessageId, ...]
 
     target_hint: RequestId | None
+
+    cancel_candidate_ids: tuple[RequestId, ...] = ()
 
 
 @dataclass(frozen=True)

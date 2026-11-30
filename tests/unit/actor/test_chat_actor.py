@@ -349,6 +349,7 @@ class CrashingIntake:
         state: ChatState,
         message_ids: tuple[MessageId, ...],
         hint: RequestId | None,
+        cancel_candidate_ids: tuple[RequestId, ...] = (),
     ) -> IntakeResolved:
         """Raise rather than classify.
 
@@ -1533,6 +1534,7 @@ class SlowIntake:
         state: ChatState,
         message_ids: tuple[MessageId, ...],
         hint: RequestId | None,
+        cancel_candidate_ids: tuple[RequestId, ...] = (),
     ) -> IntakeResolved:
         """Wait, then classify.
 
@@ -1869,6 +1871,7 @@ class TwiceCrashingIntake:
         state: ChatState,
         message_ids: tuple[MessageId, ...],
         hint: RequestId | None,
+        cancel_candidate_ids: tuple[RequestId, ...] = (),
     ) -> IntakeResolved:
         """Raise this call's error.
 

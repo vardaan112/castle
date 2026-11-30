@@ -2836,6 +2836,7 @@ def draw_chat_ask_clarification(
         about="question",
         model_call_id=None,
         expires_at=expires_at,
+        candidates=(),
     )
 
     next_walk = replace(walk, open_question_users=(*walk.open_question_users, user_id))
@@ -2884,6 +2885,9 @@ def draw_chat_answer_clarification(
         **arguments,
         user_id=user_id,
         answer_message_id=answer_message_id,
+        cancel_targets=(),
+        chosen_by=None,
+        model_call_id=None,
     )
 
     next_walk = closed_question_walk(walk, user_id)

@@ -388,16 +388,20 @@ class OracleIntake:
         state: ChatState,
         message_ids: tuple[MessageId, ...],
         hint: RequestId | None,
+        cancel_candidate_ids: tuple[RequestId, ...] = (),
     ) -> IntakeResolved:
         """Classify one burst.
 
         ``hint`` is ignored: this fake resolves the reply itself, from the same state, so its
-        answer does not depend on which of the rules referred the burst.
+        answer does not depend on which of the rules referred the burst. ``cancel_candidate_ids``
+        is ignored too: this oracle emits only ``new``, ``amend`` and ``chatter``, so it has no
+        way to name a cancel target and the rules settle every cancel it ever sees.
 
         Args:
             state: The chat as it stood when the effect was decided.
             message_ids: The burst's messages, in arrival order.
             hint: The request the rules resolved, which this fake re-derives.
+            cancel_candidate_ids: What an open cancel question offered, which this fake ignores.
 
         Returns:
             The decision, the burst it is about and the call id that stands for the model.

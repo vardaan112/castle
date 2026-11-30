@@ -79,6 +79,21 @@
           </table>
         </section>
 
+        <section class="panelBlock" id="liveSystem">
+          <h2>Live system</h2>
+          <div
+            class="pipelineMap"
+            id="pipelineMap"
+            aria-label="Which station of the pipeline each request is at"
+          ></div>
+          <h3 class="liveHeading">Request lanes</h3>
+          <div
+            class="lanes"
+            id="requestLanes"
+            aria-label="One row per request, in the order they arrived"
+          ></div>
+        </section>
+
         <section class="panelBlock hidden" id="inspector">
           <h2>
             Request <span id="inspectorId"></span>
@@ -113,6 +128,6 @@
       </aside>
     </main>
 
-    <script src="/static/app.js"></script>
+    <script type="module" src="/static/app.js"></script>
   </body>
 </html>

@@ -14,6 +14,7 @@ The known-limits note carries that.
 from chatagent.actor.inputs import IntakeResolved
 from chatagent.domain.chat_state import ChatState
 from chatagent.domain.ids import MessageId, RequestId
+from chatagent.intake.classifier import cancel_candidates_named
 from chatagent.intake.runner import ModelIntakeRunner, ResolvedBurst
 
 __all__ = ["ModelBackedIntake", "as_actor_input"]
@@ -33,6 +34,7 @@ def as_actor_input(resolved: ResolvedBurst) -> IntakeResolved:
         decision=resolved.decision,
         model_call_id=resolved.model_call_id,
         fell_back=resolved.fell_back,
+        cancel_targets=resolved.cancel_targets,
     )
 
     return actor_input
@@ -60,6 +62,7 @@ class ModelBackedIntake:
         state: ChatState,
         message_ids: tuple[MessageId, ...],
         hint: RequestId | None,
+        cancel_candidate_ids: tuple[RequestId, ...] = (),
     ) -> IntakeResolved:
         """Classify one burst and hand back the actor's own input type.
 
@@ -67,11 +70,14 @@ class ModelBackedIntake:
             state: The chat as it stood when the effect was decided.
             message_ids: The burst's messages, in arrival order.
             hint: The request a reply resolved to.
+            cancel_candidate_ids: What an open cancel question was choosing between.
 
         Returns:
             What the actor's queue takes.
         """
-        resolved = await self._runner.run(state, message_ids, hint)
+        candidates = cancel_candidates_named(state, cancel_candidate_ids)
+
+        resolved = await self._runner.run(state, message_ids, hint, candidates)
 
         actor_input = as_actor_input(resolved)
 

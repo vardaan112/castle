@@ -961,6 +961,7 @@ def make_clarification_asked(
     message_ids: tuple[str, ...],
     question: str,
     about: str,
+    candidates: tuple[str, ...],
     model_call_id: str | None,
     expires_at: datetime,
 ) -> ClarificationAsked:
@@ -975,6 +976,7 @@ def make_clarification_asked(
         "message_ids": message_ids,
         "question": question,
         "about": about,
+        "candidates": candidates,
         "model_call_id": model_call_id,
         "expires_at": expires_at,
     }
@@ -992,6 +994,9 @@ def make_clarification_answered(
     causation_id: str | None,
     user_id: str,
     answer_message_id: str,
+    cancel_targets: tuple[str, ...],
+    chosen_by: str | None,
+    model_call_id: str | None,
 ) -> ClarificationAnswered:
     """Return the event that records one sender answering the open question."""
     arguments: dict[str, Any] = {
@@ -1001,6 +1006,9 @@ def make_clarification_answered(
         "causation_id": causation_id,
         "user_id": user_id,
         "answer_message_id": answer_message_id,
+        "cancel_targets": cancel_targets,
+        "chosen_by": chosen_by,
+        "model_call_id": model_call_id,
     }
 
     event = ClarificationAnswered(**arguments)

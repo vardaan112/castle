@@ -27,7 +27,9 @@ from chatagent.domain.ids import (
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import Request, RequestState
 from chatagent.intake.classifier import (
+    CANCEL_TARGETS_PROPERTY,
     CLASSIFY_TOOL_NAME,
+    CancelCandidate,
     ClassifierConfig,
     RawDecision,
     build_classify_request,
@@ -81,6 +83,10 @@ BURST_TEXT = "and what about MSFT?"
 ALICE_REQUEST_ID = make_request_id("REQ-ALICE")
 
 A_QUESTION = "what is the dividend yield on AAPL"
+
+ANOTHER_QUESTION = "what is the max drawdown on NVDA since 2020"
+
+SECOND_REQUEST_ID = make_request_id("REQ-ALICE-2")
 
 NO_TARGET = "none"
 
@@ -215,8 +221,9 @@ def classify_reply(
     standalone_question: str = BURST_TEXT,
     confidence: str = "high",
     cost_class: str = "medium",
+    cancel_targets: tuple[str, ...] | None = None,
 ) -> ModelResponse:
-    """Return a reply that calls the classify tool with these seven values.
+    """Return a reply that calls the classify tool with the values the schema asks for.
 
     Args:
         kind: What the model says the burst is.
@@ -224,11 +231,13 @@ def classify_reply(
         standalone_question: The rewrite it sends.
         confidence: How sure it says it is.
         cost_class: What it says the answer will cost.
+        cancel_targets: The questions it says to cancel, when the call offered the field, or None
+            for the ordinary reply that was never shown it.
 
     Returns:
         The response.
     """
-    arguments: JsonValue = {
+    arguments: dict[str, JsonValue] = {
         "kind": kind,
         "target_request_id": target_request_id,
         "standalone_question": standalone_question,
@@ -237,6 +246,9 @@ def classify_reply(
         "cost_class": cost_class,
         "confidence": confidence,
     }
+
+    if cancel_targets is not None:
+        arguments[CANCEL_TARGETS_PROPERTY] = list(cancel_targets)
 
     tool_call = make_tool_use_block(id=TOOL_USE_ID, name=CLASSIFY_TOOL_NAME, input=arguments)
 
@@ -609,6 +621,7 @@ def test_the_runner_s_fallback_is_the_classifier_s_own() -> None:
         depends_on=(),
         cost_class="medium",
         confidence="high",
+        cancel_targets=(),
     )
 
     from_the_classifier = validate(illegal, state, burst, None)
@@ -657,3 +670,142 @@ async def test_the_runner_takes_its_three_arguments_in_the_protocol_s_order() ->
     resolved = await runner.run(state, burst_ids(), hint)
 
     assert resolved.message_ids == burst_ids()
+
+
+def alices_second_live_request() -> Request:
+    """Return a second running request of Alice's, so a cancel answer has two to choose between.
+
+    Returns:
+        The request.
+    """
+    spec = make_request_spec(
+        question=ANOTHER_QUESTION, tickers=("NVDA",), as_of=BASE_TIME, cost_class="quick"
+    )
+
+    request = make_request(
+        request_id=SECOND_REQUEST_ID,
+        chat_id=CHAT_ID,
+        requester=ALICE,
+        origin_message_id="m-origin-2",
+        seq=FIRST_SEQ + 1,
+        revision=ONLY_REVISION,
+        spec=spec,
+        state=RequestState.RUNNING,
+        depends_on=frozenset(),
+        replaces=None,
+        posted_revision=None,
+        active_workers=frozenset(),
+    )
+
+    return request
+
+
+def two_live_requests_state() -> ChatState:
+    """Return the chat a cancel clarification is answered in: two live questions of Alice's.
+
+    Returns:
+        The state.
+    """
+    burst_message = chat_message(
+        text="the NVDA one", sender=ALICE, message_id=BURST_MESSAGE_ID, seq=FIRST_SEQ
+    )
+
+    built = state_with(
+        messages=(burst_message,),
+        requests=(alices_live_request(), alices_second_live_request()),
+    )
+
+    return built
+
+
+def alices_candidates() -> tuple[CancelCandidate, ...]:
+    """Return the candidates the actor would carry for Alice's two live questions.
+
+    Returns:
+        Both candidates, in arrival order.
+    """
+    first = CancelCandidate(request_id=ALICE_REQUEST_ID, short_text=A_QUESTION, entities=("AAPL",))
+
+    second = CancelCandidate(
+        request_id=SECOND_REQUEST_ID, short_text=ANOTHER_QUESTION, entities=("NVDA",)
+    )
+
+    candidates = (first, second)
+
+    return candidates
+
+
+async def test_the_candidates_reach_the_classify_call() -> None:
+    """The actor's list is what the model is shown, so a runner that dropped it would ask blind."""
+    runner, model = runner_over(
+        [classify_reply(kind="cancel", cancel_targets=(SECOND_REQUEST_ID,))]
+    )
+
+    await runner.run(two_live_requests_state(), burst_ids(), None, alices_candidates())
+
+    asked = model.calls[0]
+
+    schema = asked.tools[0].input_schema
+
+    assert isinstance(schema, dict)
+
+    properties = schema["properties"]
+
+    assert isinstance(properties, dict)
+
+    assert CANCEL_TARGETS_PROPERTY in properties
+
+
+async def test_the_cancel_an_answer_chose_comes_back_on_the_resolved_burst() -> None:
+    """The decision names one request and the list names them all, so both are carried back."""
+    runner, _ = runner_over(
+        [
+            classify_reply(
+                kind="cancel",
+                standalone_question="",
+                cancel_targets=(SECOND_REQUEST_ID, ALICE_REQUEST_ID),
+            )
+        ]
+    )
+
+    resolved = await runner.run(two_live_requests_state(), burst_ids(), None, alices_candidates())
+
+    assert resolved.cancel_targets == (SECOND_REQUEST_ID, ALICE_REQUEST_ID)
+
+    assert decided(resolved).kind == "cancel"
+
+    assert decided(resolved).target_request_id == SECOND_REQUEST_ID
+
+    assert resolved.fell_back is False
+
+
+async def test_a_burst_nobody_was_asked_about_cancels_nothing() -> None:
+    """Every ordinary resolution has to come back with an empty list."""
+    runner, model = runner_over([classify_reply()])
+
+    resolved = await runner.run(one_message_state(), burst_ids(), None)
+
+    assert resolved.cancel_targets == ()
+
+    schema = model.calls[0].tools[0].input_schema
+
+    assert isinstance(schema, dict)
+
+    properties = schema["properties"]
+
+    assert isinstance(properties, dict)
+
+    assert CANCEL_TARGETS_PROPERTY not in properties
+
+
+async def test_a_fallback_cancels_nothing_even_when_candidates_were_offered() -> None:
+    """A reply nobody could read is not a reply anybody should cancel work on."""
+    runner, _ = runner_over([unreadable_reply()])
+
+    resolved = await runner.run(two_live_requests_state(), burst_ids(), None, alices_candidates())
+
+    assert resolved.fell_back is True
+
+    assert resolved.cancel_targets == ()
+
+    assert decided(resolved).kind == FALLBACK_KIND

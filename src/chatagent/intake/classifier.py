@@ -14,6 +14,12 @@ carry out. Anything that cannot is a ``new`` request carrying the burst's own te
 outrank the model's own words: a reply the rules resolved to a live request of the sender's settles
 the target, and for a burst that only points, the sender's live requests settle the whole decision,
 so a ``Clarify`` is asked from the chat's state rather than from a self-reported confidence.
+
+``cancel_targets`` is the third such signal and the narrowest. It exists only for the burst that
+answers "which of your questions do you want me to cancel?", so the field is in the schema only
+when the caller passes the candidates that answer could name, and an id outside that list is a
+fallback rather than a cancel. The candidates travel from the step that asked, because the question
+is closed by the time the answer is classified and the chat no longer says what was asked.
 """
 
 from dataclasses import dataclass
@@ -50,6 +56,9 @@ from chatagent.ports.model import (
 __all__ = [
     "AMBIGUOUS_TARGET_QUESTION",
     "AMENDING_KINDS",
+    "CANCEL_CANDIDATE_COLUMNS",
+    "CANCEL_CANDIDATE_HEADER",
+    "CANCEL_TARGETS_PROPERTY",
     "CLASSIFY_MAX_TOKENS",
     "CLASSIFY_PROMPT_FILE",
     "CLASSIFY_SYSTEM_PROMPT",
@@ -60,20 +69,28 @@ __all__ = [
     "COST_CLASS_VALUES",
     "DEFAULT_CLASSIFIER_MODEL",
     "KIND_VALUES",
+    "MAX_CANDIDATE_TEXT_LENGTH",
     "NO_TARGET",
+    "PROPERTIES_WITH_CANDIDATES",
     "RECENT_MESSAGE_LIMIT",
     "REQUIRED_PROPERTIES",
+    "CancelCandidate",
     "Clarify",
     "ClassifierConfig",
     "ClassifierOutputError",
     "IntakeOutcome",
     "RawDecision",
+    "ValidatedBurst",
     "build_classify_request",
     "build_classify_tool",
+    "cancel_candidates_for",
+    "cancel_candidates_named",
+    "cancel_candidates_when_asked",
     "classify_user_content",
     "live_request_ids",
     "parse_classify_response",
     "validate",
+    "validated",
 ]
 
 CLASSIFY_TOOL_NAME = "classify_message"
@@ -107,6 +124,8 @@ NEW_KIND: IntakeKind = "new"
 
 AMEND_KIND: IntakeKind = "amend"
 
+CANCEL_KIND: IntakeKind = "cancel"
+
 CHATTER_KIND: IntakeKind = "chatter"
 
 LOW_CONFIDENCE: Confidence = "low"
@@ -136,6 +155,15 @@ REQUIRED_PROPERTIES = (
     "cost_class",
     "confidence",
 )
+
+CANCEL_TARGETS_PROPERTY = "cancel_targets"
+
+PROPERTIES_WITH_CANDIDATES = (*REQUIRED_PROPERTIES, CANCEL_TARGETS_PROPERTY)
+"""Every property the schema carries when the caller offered cancel candidates.
+
+The eighth is offered rather than always present, because a burst nobody asked a cancel question
+of has no candidate to name, and a field whose only legal value is an empty array is a field the
+model can still get wrong."""
 
 EMPTY_ARRAY_MIN_ITEMS = 0
 
@@ -171,6 +199,13 @@ COST_CLASS_DESCRIPTION = (
     "analysis over a long window."
 )
 
+CANCEL_TARGETS_DESCRIPTION = (
+    "The ids of the sender's own questions this burst tells us to cancel, copied from the CANCEL "
+    "CANDIDATES block. Use an empty array when the burst cancels none of them."
+)
+
+CANCEL_TARGETS_ITEM_DESCRIPTION = "One candidate id, copied from the CANCEL CANDIDATES block."
+
 CONFIDENCE_DESCRIPTION = (
     "high when the burst says plainly what it is, low when you are guessing. A low-confidence "
     "amend or cancel is turned into a new request rather than being acted on."
@@ -179,6 +214,16 @@ CONFIDENCE_DESCRIPTION = (
 LIVE_REQUEST_HEADER = "LIVE REQUESTS"
 
 LIVE_REQUEST_COLUMNS = "id | requester | state | revision | spec"
+
+CANCEL_CANDIDATE_HEADER = "CANCEL CANDIDATES"
+
+CANCEL_CANDIDATE_COLUMNS = "id | question | entities"
+
+MAX_CANDIDATE_TEXT_LENGTH = 100
+
+ENTITY_SEPARATOR = ", "
+
+CANCEL_CLARIFICATION: ClarificationAbout = "cancel"
 
 RECENT_MESSAGE_HEADER = "RECENT MESSAGES"
 
@@ -203,8 +248,8 @@ class ClassifierOutputError(Exception):
     """The model's reply could not be read as a classification at all.
 
     This is the shape of the reply being wrong: no tool call, or a tool call whose arguments are
-    not the seven named values. A *value* that is wrong is not this error, because ``validate``
-    turns every wrong value into a usable decision instead.
+    not the named values of the schema it was given. A *value* that is wrong is not this error,
+    because ``validate`` turns every wrong value into a usable decision instead.
     """
 
 
@@ -234,11 +279,14 @@ class ClassifierConfig:
 
 @dataclass(frozen=True)
 class RawDecision:
-    """The seven values the model returned, every one still untrusted.
+    """Every value the model returned, each one still untrusted.
 
     Each field is the JSON type the schema asks for and nothing narrower: ``kind`` is a ``str``
     rather than an ``IntakeKind`` because a build that has never heard of the kind the model sent
     must still be able to hold it long enough for ``validate`` to replace it.
+
+    ``cancel_targets`` is empty whenever the schema did not offer the field, which is every call
+    the caller passed no candidates to, so a model that was never asked cannot have answered.
     """
 
     kind: str
@@ -254,6 +302,25 @@ class RawDecision:
     cost_class: str
 
     confidence: str
+
+    cancel_targets: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CancelCandidate:
+    """One live request of the asking member's, as a cancel answer may name it.
+
+    It carries the id the model may return, a short form of the question and the entities that
+    question is about, which is what lets "the NVDA one" or "the first one" be read off a list
+    rather than guessed at. It is built by the step that asks the question, because the question is
+    closed by the time the answer is classified and the chat no longer says what was asked.
+    """
+
+    request_id: RequestId
+
+    short_text: str
+
+    entities: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -305,6 +372,20 @@ Like ``RuleOutcome`` this carries no discriminator. It is produced here and narr
 with ``isinstance`` in the same process, and the clarification's stored form is the
 ``ClarificationAsked`` event rather than this value, so nothing serialises it.
 """
+
+
+@dataclass(frozen=True)
+class ValidatedBurst:
+    """What validation concluded: the outcome to carry out, and every request it cancels.
+
+    ``cancel_targets`` is the whole of an answer to "which of your questions do you want me to
+    cancel?", which may name more than one, while ``outcome`` can name only the first. The two are
+    built in one place so they cannot disagree, and a fallback carries no targets at all.
+    """
+
+    outcome: IntakeOutcome
+
+    cancel_targets: tuple[RequestId, ...]
 
 
 def _load_classify_prompt() -> str:
@@ -394,7 +475,11 @@ def _enum_property(values: tuple[str, ...], description: str) -> JsonValue:
     return schema
 
 
-def build_classify_tool(state: ChatState, burst: tuple[ChatMessage, ...]) -> ToolSpec:
+def build_classify_tool(
+    state: ChatState,
+    burst: tuple[ChatMessage, ...],
+    candidates: tuple[CancelCandidate, ...] = (),
+) -> ToolSpec:
     """Return the one tool the classifier is offered, with this chat's live ids built into it.
 
     ``target_request_id`` enumerates the live ids plus the string ``none``, and ``depends_on``
@@ -403,9 +488,13 @@ def build_classify_tool(state: ChatState, burst: tuple[ChatMessage, ...]) -> Too
     and ``validate`` drops it: the schema stays inside the supported subset and an invented id
     still cannot reach a decision.
 
+    ``cancel_targets`` is added only when candidates are given, and enumerates their ids alone, so
+    a call nobody asked a cancel question of carries no way to answer one.
+
     Args:
         state: The chat as it stands, which the ledger enum is read from.
         burst: The messages being classified, which must not be empty.
+        candidates: The sender's own live requests, when they were asked which to cancel.
 
     Returns:
         The tool spec, with strict set.
@@ -457,6 +546,28 @@ def build_classify_tool(state: ChatState, burst: tuple[ChatMessage, ...]) -> Too
         "cost_class": _enum_property(COST_CLASS_VALUES, COST_CLASS_DESCRIPTION),
         "confidence": _enum_property(CONFIDENCE_VALUES, CONFIDENCE_DESCRIPTION),
     }
+
+    candidate_count = len(candidates)
+
+    if candidate_count > 0:
+        candidate_values: list[str] = []
+
+        for one_candidate in candidates:
+            already_named = one_candidate.request_id in candidate_values
+
+            if already_named:
+                continue
+
+            candidate_values.append(one_candidate.request_id)
+
+        properties[CANCEL_TARGETS_PROPERTY] = {
+            "type": "array",
+            "items": _enum_property(tuple(candidate_values), CANCEL_TARGETS_ITEM_DESCRIPTION),
+            "minItems": EMPTY_ARRAY_MIN_ITEMS,
+            "description": CANCEL_TARGETS_DESCRIPTION,
+        }
+
+        required_names.append(CANCEL_TARGETS_PROPERTY)
 
     schema: dict[str, JsonValue] = {
         "type": "object",
@@ -620,6 +731,48 @@ def _recent_message_block(state: ChatState, burst: tuple[ChatMessage, ...]) -> s
     return block
 
 
+def _cancel_candidate_line(candidate: CancelCandidate) -> str:
+    """Return one row of the cancel candidate table.
+
+    Args:
+        candidate: One live request the sender may be pointing at.
+
+    Returns:
+        Its row, as the id, a one-line question and the entities that question names.
+    """
+    question_text = _one_line(candidate.short_text, MAX_CANDIDATE_TEXT_LENGTH)
+
+    entities_text = ENTITY_SEPARATOR.join(candidate.entities)
+
+    entity_count = len(candidate.entities)
+
+    if entity_count == 0:
+        entities_text = NOTHING_TO_SHOW
+
+    row = f"{candidate.request_id} | {question_text} | {entities_text}"
+
+    return row
+
+
+def _cancel_candidate_block(candidates: tuple[CancelCandidate, ...]) -> str:
+    """Return the candidate block: the sender's own questions, one of which they may be cancelling.
+
+    Args:
+        candidates: The live requests the sender was asked to choose between.
+
+    Returns:
+        The block, header first.
+    """
+    lines = [CANCEL_CANDIDATE_HEADER, CANCEL_CANDIDATE_COLUMNS]
+
+    for one_candidate in candidates:
+        lines.append(_cancel_candidate_line(one_candidate))
+
+    block = LINE_SEPARATOR.join(lines)
+
+    return block
+
+
 def _burst_block(burst: tuple[ChatMessage, ...]) -> str:
     """Return the burst block: the messages being classified, in arrival order.
 
@@ -639,26 +792,39 @@ def _burst_block(burst: tuple[ChatMessage, ...]) -> str:
     return block
 
 
-def classify_user_content(state: ChatState, burst: tuple[ChatMessage, ...]) -> str:
+def classify_user_content(
+    state: ChatState,
+    burst: tuple[ChatMessage, ...],
+    candidates: tuple[CancelCandidate, ...] = (),
+) -> str:
     """Return the user turn of a classify call: the ledger, the recent messages and the burst.
+
+    The candidate block is a fourth one, written after the ledger and only when there are
+    candidates, so the ordinary call reads exactly as it did before the field existed.
 
     Args:
         state: The chat as it stands.
         burst: The messages being classified, which must not be empty.
+        candidates: The sender's own live requests, when they were asked which to cancel.
 
     Returns:
-        The three blocks, in that order.
+        The blocks, in that order.
 
     Raises:
         ValueError: If the burst holds no messages.
     """
     _check_burst_is_not_empty(burst)
 
-    blocks = [
-        _live_request_block(state),
-        _recent_message_block(state, burst),
-        _burst_block(burst),
-    ]
+    blocks = [_live_request_block(state)]
+
+    candidate_count = len(candidates)
+
+    if candidate_count > 0:
+        blocks.append(_cancel_candidate_block(candidates))
+
+    blocks.append(_recent_message_block(state, burst))
+
+    blocks.append(_burst_block(burst))
 
     content = BLOCK_SEPARATOR.join(blocks)
 
@@ -666,7 +832,10 @@ def classify_user_content(state: ChatState, burst: tuple[ChatMessage, ...]) -> s
 
 
 def build_classify_request(
-    state: ChatState, burst: tuple[ChatMessage, ...], config: ClassifierConfig
+    state: ChatState,
+    burst: tuple[ChatMessage, ...],
+    config: ClassifierConfig,
+    candidates: tuple[CancelCandidate, ...] = (),
 ) -> ModelRequest:
     """Return the whole model call one burst's classification is.
 
@@ -674,6 +843,7 @@ def build_classify_request(
         state: The chat as it stands.
         burst: The messages being classified, which must not be empty.
         config: The tunables, which name the model.
+        candidates: The sender's own live requests, when they were asked which to cancel.
 
     Returns:
         The request, with the tool forced and the temperature at nought.
@@ -681,9 +851,9 @@ def build_classify_request(
     Raises:
         ValueError: If the burst holds no messages.
     """
-    tool = build_classify_tool(state, burst)
+    tool = build_classify_tool(state, burst, candidates)
 
-    content_text = classify_user_content(state, burst)
+    content_text = classify_user_content(state, burst, candidates)
 
     user_block = TextBlock(text=content_text)
 
@@ -804,10 +974,14 @@ def _required_text_tuple(arguments: dict[str, JsonValue], name: str) -> tuple[st
 
 
 def parse_classify_response(response: ModelResponse) -> RawDecision:
-    """Return the seven values the model sent, checked for shape and for nothing else.
+    """Return the values the model sent, checked for shape and for nothing else.
 
     Strict tool use is supposed to make this impossible to fail, so a failure here means the
     provider did not honour the schema and the caller has nothing to validate.
+
+    The accepted key sets are the seven, or the seven and ``cancel_targets``, because the eighth
+    property is in the schema only for a call that offered candidates and this reader is not told
+    which call it is reading. Anything else is still refused whole.
 
     Args:
         response: What the model returned.
@@ -817,7 +991,7 @@ def parse_classify_response(response: ModelResponse) -> RawDecision:
 
     Raises:
         ClassifierOutputError: If there is no classify tool call, or its arguments are not an
-            object carrying exactly the seven named values of the right JSON types.
+            object carrying exactly those values, of the right JSON types.
     """
     arguments = _classify_arguments(response)
 
@@ -834,12 +1008,24 @@ def parse_classify_response(response: ModelResponse) -> RawDecision:
 
     expected_names = sorted(REQUIRED_PROPERTIES)
 
-    if present_names != expected_names:
+    expected_with_candidates = sorted(PROPERTIES_WITH_CANDIDATES)
+
+    names_are_the_required_ones = present_names == expected_names
+
+    names_also_carry_the_candidates = present_names == expected_with_candidates
+
+    if not names_are_the_required_ones and not names_also_carry_the_candidates:
         wrong_keys_message = (
-            f"the classify tool call must carry exactly {expected_names}, got {present_names}"
+            f"the classify tool call must carry exactly {expected_names}, or those and "
+            f"{CANCEL_TARGETS_PROPERTY}, got {present_names}"
         )
 
         raise ClassifierOutputError(wrong_keys_message)
+
+    raw_cancel_targets: tuple[str, ...] = ()
+
+    if names_also_carry_the_candidates:
+        raw_cancel_targets = _required_text_tuple(arguments, CANCEL_TARGETS_PROPERTY)
 
     raw = RawDecision(
         kind=_required_text(arguments, "kind"),
@@ -849,6 +1035,7 @@ def parse_classify_response(response: ModelResponse) -> RawDecision:
         depends_on=_required_text_tuple(arguments, "depends_on"),
         cost_class=_required_text(arguments, "cost_class"),
         confidence=_required_text(arguments, "confidence"),
+        cancel_targets=raw_cancel_targets,
     )
 
     return raw
@@ -1105,6 +1292,224 @@ def _plausible_targets_for(state: ChatState, sender: UserId) -> tuple[RequestId,
     return plausible_targets
 
 
+def _candidate_for(request: Request) -> CancelCandidate:
+    """Return one live request as the candidate a cancel answer may name.
+
+    Args:
+        request: The request to describe.
+
+    Returns:
+        Its id, a one-line question and the entities that question names.
+    """
+    short_text = _one_line(request.spec.question, MAX_CANDIDATE_TEXT_LENGTH)
+
+    candidate = CancelCandidate(
+        request_id=request.request_id,
+        short_text=short_text,
+        entities=request.spec.tickers,
+    )
+
+    return candidate
+
+
+def cancel_candidates_for(state: ChatState, user: UserId) -> tuple[CancelCandidate, ...]:
+    """Return one member's live requests, as the candidates a cancel answer may name.
+
+    Args:
+        state: The chat as it stands.
+        user: The member who is being asked which of their questions to cancel.
+
+    Returns:
+        Their unfinished requests, earliest first, each with a short question and its entities.
+    """
+    collected: list[CancelCandidate] = []
+
+    for one_request_id in _plausible_targets_for(state, user):
+        one_request = state.requests[one_request_id]
+
+        collected.append(_candidate_for(one_request))
+
+    candidates = tuple(collected)
+
+    return candidates
+
+
+def cancel_candidates_named(
+    state: ChatState, request_ids: tuple[RequestId, ...]
+) -> tuple[CancelCandidate, ...]:
+    """Return the candidates for ids a caller has already settled on, in the order it named them.
+
+    This is the adapter between a list of ids and the list the model is shown, for a caller that
+    carries the ids themselves: the step that asked the question chose them, and the answer is
+    classified later. An id this chat no longer holds, or whose request has finished since, is
+    dropped, because there is nothing left to describe or to cancel.
+
+    Args:
+        state: The chat as it stands.
+        request_ids: The candidate ids the caller carries.
+
+    Returns:
+        The candidates, in the caller's own order.
+    """
+    collected: list[CancelCandidate] = []
+
+    for one_request_id in request_ids:
+        one_request = state.requests.get(one_request_id)
+
+        if one_request is None:
+            continue
+
+        request_has_finished = is_terminal(one_request.state)
+
+        if request_has_finished:
+            continue
+
+        collected.append(_candidate_for(one_request))
+
+    candidates = tuple(collected)
+
+    return candidates
+
+
+def cancel_candidates_when_asked(
+    state: ChatState, burst: tuple[ChatMessage, ...]
+) -> tuple[CancelCandidate, ...]:
+    """Return the candidates this burst could be choosing between, when its sender was asked.
+
+    Candidates are offered for one situation only: the sender owes an answer to a question about
+    which of their own questions to cancel. Every other burst gets none, so a model that was never
+    asked has no way to cancel anything through ``cancel_targets``.
+
+    Args:
+        state: The chat as it stood when the question was still open.
+        burst: The messages the window collected, whose last sender owns the burst.
+
+    Returns:
+        The sender's live requests, or nothing when no cancel question is open for them.
+
+    Raises:
+        ValueError: If the burst holds no messages.
+    """
+    _check_burst_is_not_empty(burst)
+
+    sender = burst[-1].sender
+
+    open_question = state.open_questions.get(sender)
+
+    if open_question is None:
+        nothing_was_asked: tuple[CancelCandidate, ...] = ()
+
+        return nothing_was_asked
+
+    question_was_about_a_cancel = open_question.about == CANCEL_CLARIFICATION
+
+    if not question_was_about_a_cancel:
+        asked_about_something_else: tuple[CancelCandidate, ...] = ()
+
+        return asked_about_something_else
+
+    candidates = cancel_candidates_for(state, sender)
+
+    return candidates
+
+
+def _named_candidate(text: str, candidates: tuple[CancelCandidate, ...]) -> RequestId | None:
+    """Return the candidate id one returned string names, or None when it names none.
+
+    Args:
+        text: One entry of ``cancel_targets``, still untrusted.
+        candidates: The ids the caller offered.
+
+    Returns:
+        The candidate's own id, or None.
+    """
+    for one_candidate in candidates:
+        if text == one_candidate.request_id:
+            found = one_candidate.request_id
+
+            return found
+
+    nothing_named = None
+
+    return nothing_named
+
+
+def _check_cancel_targets_are_candidates(
+    raw_targets: tuple[str, ...], candidates: tuple[CancelCandidate, ...]
+) -> None:
+    """Reject a cancel that names anything but the candidates it was offered.
+
+    An invented id is not dropped the way an invented dependency is: a dependency only delays work,
+    while a cancel throws work away, so a list this build cannot account for is refused whole and
+    the burst becomes the fallback. The string ``none`` is the schema's own way of naming nothing,
+    so it is allowed through and ignored.
+
+    Args:
+        raw_targets: The ids the model sent.
+        candidates: The ids the caller offered.
+
+    Raises:
+        ValueError: If any entry is neither a candidate nor the no-target string.
+    """
+    for one_entry in raw_targets:
+        if one_entry == NO_TARGET:
+            continue
+
+        named = _named_candidate(one_entry, candidates)
+
+        if named is None:
+            unknown_message = (
+                f"{CANCEL_TARGETS_PROPERTY} must name only the candidates offered, "
+                f"got {one_entry!r}"
+            )
+
+            raise ValueError(unknown_message)
+
+
+def _kept_cancel_targets(
+    raw_targets: tuple[str, ...],
+    plausible_targets: tuple[RequestId, ...],
+    candidates: tuple[CancelCandidate, ...],
+) -> tuple[RequestId, ...]:
+    """Return the cancels worth carrying out: a candidate the sender still has live work for.
+
+    A candidate whose request has finished since the question was asked is dropped rather than
+    refused, because there is nothing left to cancel and the rest of the answer still stands. The
+    same id twice is one cancel.
+
+    Args:
+        raw_targets: The ids the model sent.
+        plausible_targets: The sender's own live requests, as the state has them now.
+        candidates: The ids the caller offered.
+
+    Returns:
+        The ids to cancel, in the order the model named them.
+    """
+    kept: list[RequestId] = []
+
+    for one_entry in raw_targets:
+        named = _named_candidate(one_entry, candidates)
+
+        if named is None:
+            continue
+
+        target_is_still_live = named in plausible_targets
+
+        if not target_is_still_live:
+            continue
+
+        already_named = named in kept
+
+        if already_named:
+            continue
+
+        kept.append(named)
+
+    targets = tuple(kept)
+
+    return targets
+
+
 def _settled_by_a_reply(
     state: ChatState, sender: UserId, live_ids: tuple[RequestId, ...], hint: RequestId | None
 ) -> RequestId | None:
@@ -1163,7 +1568,7 @@ def _reference_outcome(
     is why the confidence is high, and the amendment still carries the model's words.
 
     Args:
-        raw: The seven values the model sent.
+        raw: The values the model sent.
         state: The chat as it stands.
         burst: The messages the window collected.
         sender: The member who sent the burst.
@@ -1256,7 +1661,7 @@ def _decision_from(
     burst that only points and resolved nothing is settled by the sender's live requests alone.
 
     Args:
-        raw: The seven values the model sent.
+        raw: The values the model sent.
         state: The chat as it stands.
         burst: The messages the window collected.
         hint: The request a reply resolved to, or None.
@@ -1340,29 +1745,131 @@ def _decision_from(
     return decision
 
 
-def validate(
+def _chosen_cancel(
+    raw: RawDecision,
+    state: ChatState,
+    burst: tuple[ChatMessage, ...],
+    candidates: tuple[CancelCandidate, ...],
+) -> ValidatedBurst | None:
+    """Return the cancel the answer chose from its candidates, or None when it chose none.
+
+    The candidates are the sender's own live requests, so a cancel reached this way cannot touch
+    another member's work however the model phrased it. The kind the model sent is not consulted:
+    a burst answering "which of your questions do you want me to cancel?" with an id has told us
+    what to do, and a model calling that an ``answer`` or a ``new`` question has not. The
+    confidence is high for the same reason the reference outcome's is: this is code's conclusion.
+
+    Args:
+        raw: The values the model sent.
+        state: The chat as it stands.
+        burst: The messages the window collected.
+        candidates: The ids the caller offered, which is empty for most calls.
+
+    Returns:
+        The cancel and the ids it covers, or None when the answer named nothing to cancel.
+
+    Raises:
+        ValueError: If the answer names an id that was never a candidate, or the cost class is one
+            this build does not know.
+    """
+    _check_cancel_targets_are_candidates(raw.cancel_targets, candidates)
+
+    sender = burst[-1].sender
+
+    plausible_targets = _plausible_targets_for(state, sender)
+
+    targets = _kept_cancel_targets(raw.cancel_targets, plausible_targets, candidates)
+
+    target_count = len(targets)
+
+    if target_count == 0:
+        nothing_was_chosen = None
+
+        return nothing_was_chosen
+
+    cost_class = _narrowed_cost_class(raw.cost_class)
+
+    cancelled = IntakeDecision(
+        kind=CANCEL_KIND,
+        target_request_id=targets[0],
+        standalone_question=NO_QUESTION,
+        tickers=(),
+        depends_on=frozenset(),
+        cost_class=cost_class,
+        confidence=REFERENCE_CONFIDENCE,
+    )
+
+    chosen = ValidatedBurst(outcome=cancelled, cancel_targets=targets)
+
+    return chosen
+
+
+def _validated_from(
     raw: RawDecision,
     state: ChatState,
     burst: tuple[ChatMessage, ...],
     hint: RequestId | None,
-) -> IntakeOutcome:
+    candidates: tuple[CancelCandidate, ...],
+) -> ValidatedBurst:
+    """Return what one raw classification means, or raise when it means nothing legal.
+
+    A chosen cancel is read first and nothing else is asked: the ids came off a list this side
+    built, which is a stronger signal than any of the words in the same reply.
+
+    Args:
+        raw: The values the model sent.
+        state: The chat as it stands.
+        burst: The messages the window collected.
+        hint: The request a reply resolved to, or None.
+        candidates: The ids the caller offered.
+
+    Returns:
+        The outcome and the requests it cancels.
+
+    Raises:
+        ValueError: If any value is one this build does not know, or the values together do not
+            make a legal decision.
+    """
+    chosen = _chosen_cancel(raw, state, burst, candidates)
+
+    if chosen is not None:
+        return chosen
+
+    outcome = _decision_from(raw, state, burst, hint)
+
+    no_cancels: tuple[RequestId, ...] = ()
+
+    validated_burst = ValidatedBurst(outcome=outcome, cancel_targets=no_cancels)
+
+    return validated_burst
+
+
+def validated(
+    raw: RawDecision,
+    state: ChatState,
+    burst: tuple[ChatMessage, ...],
+    hint: RequestId | None,
+    candidates: tuple[CancelCandidate, ...] = (),
+) -> ValidatedBurst:
     """Return what a raw classification becomes, for every raw classification there is.
 
     This is total over a non-empty burst: whatever the model sent, an outcome comes back. Values
     this build does not know, ids it never had, and combinations ``IntakeDecision`` itself refuses
     all end as a new request carrying the burst's own text, since ``pydantic.ValidationError`` is
     a ``ValueError``. The fallback is a decision rather than a question, because a burst nobody
-    could read is still better answered in the sender's own words than queried.
+    could read is still better answered in the sender's own words than queried, and it cancels
+    nothing: a list that could not be read is not a list anybody should act on.
 
     Args:
-        raw: The seven values the model sent.
+        raw: The values the model sent.
         state: The chat as it stands.
         burst: The messages the window collected, whose last sender owns the burst.
         hint: The request a reply resolved to, or None.
+        candidates: The sender's own live requests, when they were asked which to cancel.
 
     Returns:
         A decision that names a live request or none and never cancels work another user owns, or
-        a ``Clarify`` when guessing would be worse than asking.
+        a ``Clarify`` when guessing would be worse than asking, with every request it cancels.
 
     Raises:
         ValueError: If the burst holds no messages, which is a caller that has nothing to classify.
@@ -1370,8 +1877,42 @@ def validate(
     _check_burst_is_not_empty(burst)
 
     try:
-        outcome = _decision_from(raw, state, burst, hint)
+        validated_burst = _validated_from(raw, state, burst, hint, candidates)
     except ValueError:
-        outcome = _fallback_decision(burst)
+        no_cancels: tuple[RequestId, ...] = ()
+
+        validated_burst = ValidatedBurst(
+            outcome=_fallback_decision(burst), cancel_targets=no_cancels
+        )
+
+    return validated_burst
+
+
+def validate(
+    raw: RawDecision,
+    state: ChatState,
+    burst: tuple[ChatMessage, ...],
+    hint: RequestId | None,
+    candidates: tuple[CancelCandidate, ...] = (),
+) -> IntakeOutcome:
+    """Return the outcome ``validated`` reached, for a caller that cancels at most one request.
+
+    Args:
+        raw: The values the model sent.
+        state: The chat as it stands.
+        burst: The messages the window collected, whose last sender owns the burst.
+        hint: The request a reply resolved to, or None.
+        candidates: The sender's own live requests, when they were asked which to cancel.
+
+    Returns:
+        The outcome alone. A cancel naming several candidates comes back naming the first, so a
+        caller that reads this rather than ``validated`` carries out part of the answer.
+
+    Raises:
+        ValueError: If the burst holds no messages, which is a caller that has nothing to classify.
+    """
+    validated_burst = validated(raw, state, burst, hint, candidates)
+
+    outcome = validated_burst.outcome
 
     return outcome

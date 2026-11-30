@@ -695,6 +695,7 @@ class ChatStateMachine(RuleBasedStateMachine):
             about="question",
             model_call_id=None,
             expires_at=expires_at,
+            candidates=(),
         )
 
         self.apply_event(event)
@@ -715,6 +716,9 @@ class ChatStateMachine(RuleBasedStateMachine):
             **arguments,
             user_id=user_id,
             answer_message_id=self.message_ids[0],
+            cancel_targets=(),
+            chosen_by=None,
+            model_call_id=None,
         )
 
         self.apply_event(event)

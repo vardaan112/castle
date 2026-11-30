@@ -26,6 +26,12 @@ from a worker that lost its race — is ordinary and produces an empty step.
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from chatagent.actor.cancel_choice import (
+    CancelChoice,
+    choice_from_a_reply,
+    choice_from_the_words,
+    live_request_ids_for,
+)
 from chatagent.actor.effects import (
     NO_DELAY,
     AckMessage,
@@ -59,6 +65,7 @@ from chatagent.domain.events import (
     AmendMode,
     AmendRejected,
     BurstCollected,
+    CancelChoicePath,
     ChatterIgnored,
     ClarificationAnswered,
     ClarificationAsked,
@@ -96,6 +103,9 @@ from chatagent.domain.ids import (
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.policy import (
     CLARIFY_EXPIRED_TEXT,
+    KEEPING_BOTH_TEXT,
+    KEEPING_THEM_TEXT,
+    TWO_CANDIDATES,
     WAKEUP_RESOLUTION,
     Accept,
     CancelAckPlan,
@@ -540,6 +550,7 @@ def _create_request(
     run: _Run,
     decision: IntakeDecision,
     origin: ChatMessage,
+    decided_by: ChatMessage,
     request_id: RequestId,
     replaces: RequestId | None,
     now: datetime,
@@ -550,8 +561,9 @@ def _create_request(
     Args:
         run: The step being decided.
         decision: What intake concluded, which supplies the question, tickers and cost class.
-        origin: The burst's first message, which the answer will quote and whose position the
-            request takes.
+        origin: The burst's first message, which the answer will quote.
+        decided_by: The message whose arrival made the request decidable, whose position the
+            request takes unless a later request already holds one.
         request_id: The id the request is created under, minted by the caller because the
             rejected-amendment path has to name it in an event that comes first.
         replaces: The request this one carries the amendment for, or None for an ordinary one.
@@ -574,7 +586,7 @@ def _create_request(
     if dependency_count > 0:
         created_state = RequestState.WAITING
 
-    created_seq = _arrival_position_for(run.state, origin)
+    created_seq = _arrival_position_for(run.state, decided_by)
 
     request = Request(
         request_id=request_id,
@@ -638,7 +650,7 @@ def _create_fresh_request(
 
     request_id = ids.new_request_id()
 
-    _create_request(run, decision, origin, request_id, None, now, ids)
+    _create_request(run, decision, origin, origin, request_id, None, now, ids)
 
 
 def _tickers_are_a_subset(new_spec: RequestSpec, old_spec: RequestSpec) -> bool:
@@ -856,7 +868,7 @@ def _reject_amendment(
 
     run.add_event(rejection)
 
-    _create_request(run, decision, origin, follow_up_id, target.request_id, now, ids)
+    _create_request(run, decision, origin, origin, follow_up_id, target.request_id, now, ids)
 
 
 def _apply_amendment(
@@ -939,6 +951,30 @@ def _apply_cancellation(
     if target_id is None:
         return
 
+    _cancel_one_request(run, target_id, burst[-1], now, config, ids)
+
+
+def _cancel_one_request(
+    run: _Run,
+    target_id: RequestId,
+    cancel_message: ChatMessage,
+    now: datetime,
+    config: ActorConfig,
+    ids: IdGen,
+) -> None:
+    """Cancel one live request and acknowledge it, whatever named it.
+
+    Shared by the cancel a classifier read outright and the cancel an answer to "which one?"
+    chose, because both owe the same event, the same acknowledgement and the same worker stop.
+
+    Args:
+        run: The step being decided.
+        target_id: The request to cancel.
+        cancel_message: The message that asked for it, which the ack quotes.
+        now: The time to stamp the events at.
+        config: The tunables, whose outbox half carries the emoji to react with.
+        ids: Where the event ids come from.
+    """
     target = run.state.requests.get(target_id)
 
     if target is None:
@@ -957,7 +993,7 @@ def _apply_cancellation(
         at=now,
         causation_id=run.caused_by(),
         request_id=target_id,
-        cancel_message_id=burst[-1].message_id,
+        cancel_message_id=cancel_message.message_id,
     )
 
     run.add_event(cancellation)
@@ -965,7 +1001,7 @@ def _apply_cancellation(
     acknowledgement = CancelAckPlan(
         request_id=target_id,
         revision=target.revision,
-        origin_message_id=burst[-1].message_id,
+        origin_message_id=cancel_message.message_id,
     )
 
     intended = intend((acknowledgement,), run.state, ids, now, run.caused_by(), config.outbox)
@@ -1072,6 +1108,13 @@ def _ask_for_clarification(
 
     expires_at = now + window
 
+    question_is_about_a_cancel = clarify.about == "cancel"
+
+    candidates: tuple[RequestId, ...] = ()
+
+    if question_is_about_a_cancel:
+        candidates = live_request_ids_for(run.state, sender)
+
     asked = ClarificationAsked(
         event_id=ids.new_event_id(),
         chat_id=run.state.chat_id,
@@ -1082,6 +1125,7 @@ def _ask_for_clarification(
         message_ids=_message_ids_of(burst),
         question=clarify.question_text,
         about=clarify.about,
+        candidates=candidates,
         model_call_id=model_call_id,
         expires_at=expires_at,
     )
@@ -1166,6 +1210,7 @@ def _apply_answer(
     decision: IntakeDecision,
     burst: tuple[ChatMessage, ...],
     now: datetime,
+    config: ActorConfig,
     ids: IdGen,
 ) -> None:
     """Close the sender's open question and send the whole exchange back through intake.
@@ -1184,6 +1229,7 @@ def _apply_answer(
         decision: What intake concluded, which the new-question path reads.
         burst: The messages that answered, whose last sender owns the answer.
         now: The time to stamp the event at.
+        config: The tunables, whose outbox half shapes the cancel acks and the spoken reply.
         ids: Where the event and request ids come from.
     """
     sender = burst[-1].sender
@@ -1200,6 +1246,22 @@ def _apply_answer(
 
         return
 
+    question_was_about_a_cancel = open_question.about == "cancel"
+
+    settled_by_a_rule = None
+
+    if question_was_about_a_cancel:
+        settled_by_a_rule = _cancel_choice_from_the_rules(run.state, burst[-1], open_question)
+
+    chosen_targets: tuple[RequestId, ...] = ()
+
+    chosen_by: CancelChoicePath | None = None
+
+    if settled_by_a_rule is not None:
+        chosen_targets = settled_by_a_rule.targets
+
+        chosen_by = "rule"
+
     answered = ClarificationAnswered(
         event_id=ids.new_event_id(),
         chat_id=run.state.chat_id,
@@ -1207,37 +1269,116 @@ def _apply_answer(
         causation_id=run.caused_by(),
         user_id=sender,
         answer_message_id=burst[-1].message_id,
+        cancel_targets=chosen_targets,
+        chosen_by=chosen_by,
+        model_call_id=None,
     )
 
     run.add_event(answered)
 
-    question_was_about_a_cancel = open_question.about == "cancel"
+    if settled_by_a_rule is not None:
+        _carry_out_the_cancel_choice(
+            run, settled_by_a_rule, open_question, answered.event_id, burst, now, config, ids
+        )
+
+        return
 
     if question_was_about_a_cancel:
         message_ids = _message_ids_of(burst)
     else:
         message_ids = _clarified_message_ids(open_question.message_ids, burst)
 
-    run.add_effect(RunIntakeModel(message_ids=message_ids, target_hint=open_question.request_id))
+    run.add_effect(
+        RunIntakeModel(
+            message_ids=message_ids,
+            target_hint=open_question.request_id,
+            cancel_candidate_ids=open_question.candidates,
+        )
+    )
 
 
-def _arrival_position_for(state: ChatState, origin: ChatMessage) -> Seq:
-    """Return the position a request created from one message takes in the chat's arrival order.
+def _cancel_choice_from_the_rules(
+    state: ChatState, answer: ChatMessage, open_question: OpenQuestion
+) -> CancelChoice | None:
+    """Return the choice the rules can settle without asking a model, or None when they cannot.
 
-    Its own message's position, unless any request already created came from a **later** message.
-    That happens whenever this one's creation lagged, which answering a clarification guarantees
-    because it costs a second intake pass, and which two model calls returning out of order can do
-    on their own. Such a request takes the next free position instead, so its ack is released
-    after the acks already out rather than claiming a place among them it can no longer have. The
-    fold allows exactly these two positions and advances ``next_seq`` past a reservation.
+    A reply is tried before the words because it is the one signal that cannot be misread, and the
+    words are only read as a whole message, so a sentence that merely mentions both questions is
+    left for the classifier rather than cancelling work nobody asked it to.
 
-    The comparison is against each request rather than against a running maximum, so nothing here
-    rests on positions being handed out in creation order. They are, as it happens, which is why a
-    running maximum had a branch no test could reach.
+    Args:
+        state: The chat as it stands.
+        answer: The message answering the clarification.
+        open_question: The question they are answering, which carries the candidates.
+
+    Returns:
+        The settled choice, or None when the answer needs a judgement.
+    """
+    pointed_at = choice_from_a_reply(state, answer, open_question.candidates)
+
+    if pointed_at is not None:
+        return pointed_at
+
+    said_outright = choice_from_the_words(answer.text, open_question.candidates)
+
+    return said_outright
+
+
+def _carry_out_the_cancel_choice(
+    run: _Run,
+    choice: CancelChoice,
+    open_question: OpenQuestion,
+    answer_event_id: EventId,
+    burst: tuple[ChatMessage, ...],
+    now: datetime,
+    config: ActorConfig,
+    ids: IdGen,
+) -> None:
+    """Cancel what the answer chose, or say plainly that nothing was cancelled.
+
+    A deliberate "keep them" is answered out loud rather than silently, because silence after a
+    question reads as the question having been forgotten.
+
+    Args:
+        run: The step being decided.
+        choice: What the answer resolved to.
+        open_question: The question it answered, which carries the candidates.
+        answer_event_id: The event the spoken reply is keyed by.
+        burst: The messages the answer arrived in.
+        now: The time to stamp the events at.
+        config: The tunables, whose outbox half carries the emoji and the post shape.
+        ids: Where the event ids come from.
+    """
+    if choice.keeps_everything:
+        candidate_count = len(open_question.candidates)
+
+        spoken = KEEPING_THEM_TEXT
+
+        if candidate_count == TWO_CANDIDATES:
+            spoken = KEEPING_BOTH_TEXT
+
+        _intend_clarification_post(
+            run, answer_event_id, burst[-1].message_id, spoken, now, config, ids
+        )
+
+        return
+
+    for one_request_id in choice.targets:
+        _cancel_one_request(run, one_request_id, burst[-1], now, config, ids)
+
+
+def _arrival_position_for(state: ChatState, decided_by: ChatMessage) -> Seq:
+    """Return the position a request takes, given the message whose arrival decided it.
+
+    Its deciding message's own position, unless a request already created sits at a **later** one.
+    That happens whenever a decision lagged, which answering a clarification guarantees because it
+    costs a second intake pass, and which two model calls returning out of order can do on their
+    own. Such a request takes the next free position instead, so its ack is released after the
+    acks already out rather than claiming a place among them it can no longer have.
 
     Args:
         state: The chat as it stands before the request is created.
-        origin: The message the request comes from.
+        decided_by: The message whose arrival made the request decidable.
 
     Returns:
         The position to stamp the request with.
@@ -1245,14 +1386,14 @@ def _arrival_position_for(state: ChatState, origin: ChatMessage) -> Seq:
     for one_request_id in state.requests:
         one_request = state.requests[one_request_id]
 
-        arrived_before_this_one = origin.seq < one_request.seq
+        decided_before_this_one = decided_by.seq < one_request.seq
 
-        if arrived_before_this_one:
+        if decided_before_this_one:
             reserved = state.next_seq
 
             return reserved
 
-    own_position = origin.seq
+    own_position = decided_by.seq
 
     return own_position
 
@@ -1297,7 +1438,7 @@ def _apply_decision(
         return
 
     if kind == "answer":
-        _apply_answer(run, decision, burst, now, ids)
+        _apply_answer(run, decision, burst, now, config, ids)
 
         return
 

@@ -2,7 +2,7 @@
   "max_tokens": 400,
   "model": "claude-haiku-5-5",
   "purpose": "intake",
-  "system_sha256": "2274d78ce31e12e55d428e2a0acb31bdce46d71b48e268e1ab7b9d9c78d90b5a",
+  "system_sha256": "06d65b440669f990c1d689a018fcc8317ef8a9c57acaf551371522ee1808cf29",
   "temperature": 0.0,
   "tool_choice": {
     "tool": "classify_message"

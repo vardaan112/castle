@@ -141,6 +141,7 @@ class IntakeRunner(Protocol):
         state: ChatState,
         message_ids: tuple[MessageId, ...],
         hint: RequestId | None,
+        cancel_candidate_ids: tuple[RequestId, ...] = (),
     ) -> IntakeResolved:
         """Classify one burst and return the input the actor should process.
 
@@ -148,6 +149,7 @@ class IntakeRunner(Protocol):
             state: The chat as it stood when the effect was decided.
             message_ids: The burst's messages, in arrival order.
             hint: The request a reply resolved to, or None when nothing resolved.
+            cancel_candidate_ids: What an open cancel question was choosing between.
 
         Returns:
             The decision, carrying the burst it is about and the model call that produced it.
@@ -1174,7 +1176,9 @@ class ChatActor:
             state: The chat as it stood when the effect was decided.
             effect: The burst to classify and the target the rules resolved.
         """
-        resolved = await self._intake.run(state, effect.message_ids, effect.target_hint)
+        resolved = await self._intake.run(
+            state, effect.message_ids, effect.target_hint, effect.cancel_candidate_ids
+        )
 
         self.submit(resolved)
 

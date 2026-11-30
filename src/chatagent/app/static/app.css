@@ -608,3 +608,331 @@ button:hover {
   margin: 0;
   overflow-wrap: anywhere;
 }
+
+.liveHeading {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--inkFaint);
+  margin: 14px 0 6px;
+  font-weight: 560;
+}
+
+.stationRail {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 6px;
+  counter-reset: station;
+}
+
+.station {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 5px 6px;
+  background: var(--card);
+  min-height: 62px;
+}
+
+.station::before {
+  counter-increment: station;
+  content: counter(station);
+  display: inline-block;
+  min-width: 1.2em;
+  margin-bottom: 2px;
+  color: var(--inkFaint);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stationEmpty {
+  background: var(--page);
+  border-style: dashed;
+}
+
+.stationHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.stationName {
+  font-size: 12px;
+  font-weight: 560;
+}
+
+.stationCount {
+  font-size: 11px;
+  color: var(--inkFaint);
+  font-variant-numeric: tabular-nums;
+}
+
+.stationModule {
+  display: block;
+  font-size: 9.5px;
+  line-height: 1.3;
+  color: var(--inkFaint);
+  overflow-wrap: anywhere;
+}
+
+.stationTokens {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  margin-top: 4px;
+}
+
+.token {
+  display: inline-block;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: var(--accentSoft);
+  color: var(--accent);
+  padding: 0 6px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.token[data-state="WAITING"],
+.token[data-state="QUEUED"] {
+  border-color: var(--warn);
+  background: #fdf8ec;
+  color: #8a6a1f;
+}
+
+.token[data-state="CANCELLED"],
+.token[data-state="FAILED"] {
+  border-color: var(--dead);
+  background: #fdecec;
+  color: var(--dead);
+}
+
+.token[data-state="POSTED"] {
+  border-color: var(--ok);
+  background: #ecf8ee;
+  color: var(--ok);
+}
+
+.tokenDone {
+  opacity: 0.72;
+}
+
+.moreTokens {
+  display: inline-block;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--page);
+  color: var(--inkFaint);
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+
+.doneRail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+  max-height: 72px;
+  overflow-y: auto;
+}
+
+.doneLabel {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--inkFaint);
+}
+
+.doneEmpty {
+  font-size: 11px;
+  color: var(--inkFaint);
+}
+
+.lanes {
+  position: relative;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.laneStack {
+  position: relative;
+}
+
+.laneList {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 17px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lane {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+  padding: 5px 7px;
+  background: var(--card);
+}
+
+.lane.dependent {
+  border-left-color: var(--warn);
+}
+
+.lane.fenced {
+  border-left-color: var(--dead);
+}
+
+.laneHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--inkSoft);
+}
+
+.laneSeq {
+  font-variant-numeric: tabular-nums;
+  color: var(--inkFaint);
+}
+
+.laneWho {
+  font-weight: 560;
+  color: var(--ink);
+}
+
+.laneId,
+.laneRevision,
+.lanePosted,
+.laneCost,
+.laneKind {
+  font-variant-numeric: tabular-nums;
+}
+
+.laneKind {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0 6px;
+}
+
+.laneQuestion {
+  margin: 3px 0;
+  font-size: 11.5px;
+  color: var(--inkSoft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.laneTrack {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.laneStop {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0 6px;
+  font-size: 10px;
+  color: var(--inkFaint);
+  background: var(--page);
+}
+
+.laneStop[data-reached="true"] {
+  border-color: var(--busy);
+  background: var(--accentSoft);
+  color: var(--busy);
+}
+
+.laneStop[data-reached="false"] {
+  border-style: dashed;
+  opacity: 0.7;
+}
+
+.laneFoot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+}
+
+.laneParts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.lanePart {
+  border: 1px solid var(--ok);
+  border-radius: 999px;
+  padding: 0 6px;
+  font-size: 10px;
+  color: var(--ok);
+  background: #ecf8ee;
+}
+
+.laneFence {
+  border: 1px solid var(--dead);
+  border-radius: 999px;
+  padding: 0 6px;
+  font-size: 10px;
+  color: var(--dead);
+  background: #fdecec;
+}
+
+.laneFence.flashing {
+  animation: fenceFlash 280ms ease-in-out 2;
+}
+
+@keyframes fenceFlash {
+  0%,
+  100% {
+    background: #fdecec;
+    color: var(--dead);
+  }
+
+  50% {
+    background: var(--dead);
+    color: #fff;
+  }
+}
+
+.laneWaits {
+  font-size: 10px;
+  color: var(--warn);
+}
+
+.laneArrows {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.laneArrow {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.4;
+}
+
+.laneArrowHead {
+  fill: var(--accent);
+  stroke: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .laneFence.flashing {
+    animation: none;
+    background: var(--dead);
+    color: #fff;
+  }
+}
