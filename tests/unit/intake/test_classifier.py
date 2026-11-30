@@ -80,6 +80,7 @@ from chatagent.intake.classifier import (
     validate,
     validated,
 )
+from chatagent.intake.rules import CANCEL_WHICH_QUESTION
 from chatagent.ports.model import (
     STRICT_SCHEMA_KEYWORDS,
     ModelRequest,
@@ -2449,7 +2450,13 @@ def test_a_chosen_candidate_is_cancelled_whatever_the_model_called_the_burst(kin
 
 
 def test_a_chosen_cancel_outranks_the_question_a_pointing_burst_would_have_asked() -> None:
-    """ "that one" with two of her own is the ambiguity arm, and an id settles what it could not."""
+    """ "that one" with two of her own is the ambiguity arm, and an id settles what it could not.
+
+    When it settles nothing, the question has to go back as the cancel question it was, carrying
+    the candidates again. Letting it come back as the ordinary "which do you mean?" loses them,
+    and the answer to the re-asked question is then read as a bare phrase and becomes a new
+    request - the defect the candidate list exists to stop, one turn later.
+    """
     without_targets = validate(
         a_raw_cancel_answer(targets=()),
         two_live_requests_of_alices(),
@@ -2458,7 +2465,7 @@ def test_a_chosen_cancel_outranks_the_question_a_pointing_burst_would_have_asked
         two_candidates(),
     )
 
-    assert without_targets == Clarify(question_text=AMBIGUOUS_TARGET_QUESTION, about="question")
+    assert without_targets == Clarify(question_text=CANCEL_WHICH_QUESTION, about="cancel")
 
     chosen = validate(
         a_raw_cancel_answer(targets=(ALICE_SECOND_ID,)),

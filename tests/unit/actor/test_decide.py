@@ -4869,3 +4869,25 @@ def test_keeping_three_questions_is_said_without_calling_them_both() -> None:
     assert KEEPING_THEM_TEXT in joined
 
     assert KEEPING_BOTH_TEXT not in joined
+
+
+def test_every_request_a_model_answer_names_is_cancelled_not_only_the_first() -> None:
+    """A decision holds one target and an answer may name several, so the rest cannot be dropped.
+
+    Leaving the second running after a member said in plain words to stop both is worse than
+    cancelling neither: they are told it is handled and then answered anyway.
+    """
+    state = cancel_clarification_state("all of them please", None)
+
+    step = run(
+        state,
+        IntakeResolved(
+            message_ids=(make_message_id("msg-3"),),
+            decision=decision("cancel", target_request_id="req-one"),
+            model_call_id=make_model_call_id("mc_0001_00000000"),
+            fell_back=False,
+            cancel_targets=(make_request_id("req-one"), make_request_id("req-two")),
+        ),
+    )
+
+    assert cancelled_request_ids(step) == ["req-one", "req-two"]

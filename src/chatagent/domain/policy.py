@@ -427,6 +427,11 @@ exists to stop.
 """
 
 CLARIFY_EXPIRED_TEXT = "Dropping this one. Ask again any time."
+"""What the chat is told when nobody answered a clarifying question in time.
+
+The part brief's own words; ``SPEC.md`` names none. It says nothing about the question, because
+the post is a reply to the message that was asked about and the chat can read that for itself.
+"""
 
 KEEPING_BOTH_TEXT = "Okay, keeping both."
 """Said when a sender asked which to cancel and answered that they want neither cancelled."""
@@ -436,11 +441,6 @@ KEEPING_THEM_TEXT = "Okay, keeping them."
 
 TWO_CANDIDATES = 2
 """How many live requests make "both" the word for all of them."""
-"""What the chat is told when nobody answered a clarifying question in time.
-
-The part brief's own words; ``SPEC.md`` names none. It says nothing about the question, because
-the post is a reply to the message that was asked about and the chat can read that for itself.
-"""
 
 APOLOGY_WITHOUT_REASON = "Sorry, I couldn't finish this one. Ask again any time."
 """The apology for a FAILED request whose failure reason the state does not hold.

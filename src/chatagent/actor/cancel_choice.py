@@ -45,7 +45,6 @@ NO_CANDIDATE_PHRASES = frozenset(
         "keep them both",
         "keep all",
         "leave them",
-        "forget it",
     ]
 )
 """Whole-message answers that mean cancel nothing, which is not the same as not answering."""
@@ -105,10 +104,10 @@ def choice_from_a_reply(
 ) -> CancelChoice | None:
     """Return the candidate a reply points at, or None when it points at none of them.
 
-    A reply is the one signal that cannot be misread, so it is tried before the words. Only the
-    member's own question counts as the thing quoted: the chat's message index folds from
-    ``MessageReceived`` alone, so the bot's own posts are not in it and a reply to one of them
-    arrives naming a message this state has never seen.
+    Only the member's own question counts as the thing quoted. A reply to the bot's own post
+    about a candidate is recognised as answering this question by the rules and then resolves to
+    nothing here, so it is handed to the classifier with the candidates attached rather than
+    guessed at.
 
     Args:
         state: The chat as it stands.

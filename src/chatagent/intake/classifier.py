@@ -42,7 +42,7 @@ from chatagent.domain.events import (
 from chatagent.domain.ids import MessageId, RequestId, UserId
 from chatagent.domain.messages import ChatMessage
 from chatagent.domain.requests import MAX_TICKERS, CostClass, Request, is_terminal
-from chatagent.intake.rules import text_is_a_bare_reference
+from chatagent.intake.rules import CANCEL_WHICH_QUESTION, text_is_a_bare_reference
 from chatagent.ports.model import (
     ModelMessage,
     ModelRequest,
@@ -1837,11 +1837,44 @@ def _validated_from(
 
     outcome = _decision_from(raw, state, burst, hint)
 
+    outcome = _kept_about_the_cancel(outcome, candidates)
+
     no_cancels: tuple[RequestId, ...] = ()
 
     validated_burst = ValidatedBurst(outcome=outcome, cancel_targets=no_cancels)
 
     return validated_burst
+
+
+def _kept_about_the_cancel(
+    outcome: IntakeOutcome, candidates: tuple[CancelCandidate, ...]
+) -> IntakeOutcome:
+    """Return the outcome with any question put back still being about the cancel.
+
+    A burst that was offered candidates is an answer to "which of your questions do you want me to
+    cancel?", and an unreadable one has to be asked again as that same question. Letting it come
+    back as the ordinary "which do you mean?" loses the candidate list, and the answer to the
+    re-asked question is then classified as a bare phrase and becomes a new request - which is the
+    defect this whole field exists to fix, reappearing one turn later.
+
+    Args:
+        outcome: What validation settled on.
+        candidates: The requests the open question was choosing between.
+
+    Returns:
+        The outcome, with a question re-badged as being about the cancel when there were any.
+    """
+    candidate_count = len(candidates)
+
+    if candidate_count == 0:
+        return outcome
+
+    if not isinstance(outcome, Clarify):
+        return outcome
+
+    still_about_the_cancel = Clarify(question_text=CANCEL_WHICH_QUESTION, about="cancel")
+
+    return still_about_the_cancel
 
 
 def validated(

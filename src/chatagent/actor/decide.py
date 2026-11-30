@@ -550,7 +550,6 @@ def _create_request(
     run: _Run,
     decision: IntakeDecision,
     origin: ChatMessage,
-    decided_by: ChatMessage,
     request_id: RequestId,
     replaces: RequestId | None,
     now: datetime,
@@ -561,8 +560,7 @@ def _create_request(
     Args:
         run: The step being decided.
         decision: What intake concluded, which supplies the question, tickers and cost class.
-        origin: The burst's first message, which the answer will quote.
-        decided_by: The message whose arrival made the request decidable, whose position the
+        origin: The burst's first message, which the answer will quote and whose position the
             request takes unless a later request already holds one.
         request_id: The id the request is created under, minted by the caller because the
             rejected-amendment path has to name it in an event that comes first.
@@ -586,7 +584,7 @@ def _create_request(
     if dependency_count > 0:
         created_state = RequestState.WAITING
 
-    created_seq = _arrival_position_for(run.state, decided_by)
+    created_seq = _arrival_position_for(run.state, origin)
 
     request = Request(
         request_id=request_id,
@@ -650,7 +648,7 @@ def _create_fresh_request(
 
     request_id = ids.new_request_id()
 
-    _create_request(run, decision, origin, origin, request_id, None, now, ids)
+    _create_request(run, decision, origin, request_id, None, now, ids)
 
 
 def _tickers_are_a_subset(new_spec: RequestSpec, old_spec: RequestSpec) -> bool:
@@ -868,7 +866,7 @@ def _reject_amendment(
 
     run.add_event(rejection)
 
-    _create_request(run, decision, origin, origin, follow_up_id, target.request_id, now, ids)
+    _create_request(run, decision, origin, follow_up_id, target.request_id, now, ids)
 
 
 def _apply_amendment(
@@ -1367,10 +1365,10 @@ def _carry_out_the_cancel_choice(
         _cancel_one_request(run, one_request_id, burst[-1], now, config, ids)
 
 
-def _arrival_position_for(state: ChatState, decided_by: ChatMessage) -> Seq:
-    """Return the position a request takes, given the message whose arrival decided it.
+def _arrival_position_for(state: ChatState, origin: ChatMessage) -> Seq:
+    """Return the position a request created from one message takes in the chat's arrival order.
 
-    Its deciding message's own position, unless a request already created sits at a **later** one.
+    Its own message's position, unless a request already created sits at a **later** one.
     That happens whenever a decision lagged, which answering a clarification guarantees because it
     costs a second intake pass, and which two model calls returning out of order can do on their
     own. Such a request takes the next free position instead, so its ack is released after the
@@ -1378,7 +1376,7 @@ def _arrival_position_for(state: ChatState, decided_by: ChatMessage) -> Seq:
 
     Args:
         state: The chat as it stands before the request is created.
-        decided_by: The message whose arrival made the request decidable.
+        origin: The message the request comes from.
 
     Returns:
         The position to stamp the request with.
@@ -1386,14 +1384,14 @@ def _arrival_position_for(state: ChatState, decided_by: ChatMessage) -> Seq:
     for one_request_id in state.requests:
         one_request = state.requests[one_request_id]
 
-        decided_before_this_one = decided_by.seq < one_request.seq
+        arrived_before_this_one = origin.seq < one_request.seq
 
-        if decided_before_this_one:
+        if arrived_before_this_one:
             reserved = state.next_seq
 
             return reserved
 
-    own_position = decided_by.seq
+    own_position = origin.seq
 
     return own_position
 
@@ -1700,6 +1698,43 @@ def _on_intake_resolved(
     run.add_event(decided)
 
     _apply_decision(run, outcome, burst, now, config, ids)
+
+    _cancel_the_targets_beyond_the_first(run, actor_input, burst, now, config, ids)
+
+
+def _cancel_the_targets_beyond_the_first(
+    run: _Run,
+    actor_input: IntakeResolved,
+    burst: tuple[ChatMessage, ...],
+    now: datetime,
+    config: ActorConfig,
+    ids: IdGen,
+) -> None:
+    """Cancel every request the answer named after the one the decision itself carries.
+
+    A decision holds one target, and an answer to "which of your questions do you want me to
+    cancel?" may name several. Carrying out only the first would leave a request running that the
+    member asked in plain words to stop, which is worse than cancelling none of them.
+
+    Args:
+        run: The step being decided.
+        actor_input: What intake resolved, which carries every named target.
+        burst: The messages the answer arrived in.
+        now: The time to stamp the events at.
+        config: The tunables, whose outbox half carries the emoji to react with.
+        ids: Where the event ids come from.
+    """
+    named = actor_input.cancel_targets
+
+    named_count = len(named)
+
+    if named_count < TWO_CANDIDATES:
+        return
+
+    for one_index in range(1, named_count):
+        one_request_id = named[one_index]
+
+        _cancel_one_request(run, one_request_id, burst[-1], now, config, ids)
 
 
 def _ask_for_a_fast_take(

@@ -5,7 +5,8 @@
 [![gate](https://github.com/vardaan112/castle/actions/workflows/ci.yml/badge.svg)](https://github.com/vardaan112/castle/actions/workflows/ci.yml)
 
 A group chat where a bot answers several questions at once, keeps the answers in an order a reader
-can follow, and copes when somebody changes their mind halfway through. Three people ask about
+can follow, and copes when somebody changes their mind halfway through. Castle is the system; the
+bot it runs answers to **Rook**, which is the name you will see in the screenshots and the demo. Three people ask about
 their portfolios in the same minute; one question is quick, one needs a chart, one is a deep dive.
 The quick answer should not wait behind the deep one, every answer has to say which question it
 belongs to, and a question that was amended or called off must never be answered as it first
@@ -13,13 +14,13 @@ stood. **Models judge; code decides.** A classifier reads intent and a worker wr
 what gets posted, in what order, and whether it is still wanted are decided by an event log and a
 state machine.
 
-![Castle answering several questions at once, with the live system pane beside the chat](docs/demo.gif)
+![Rook answering several questions at once, with the live system pane beside the chat](docs/demo.gif)
 
 Three people ask at once, one changes their mind, one calls theirs off. The right-hand pane is the
 system itself: the six stations a request passes through, one lane per request in arrival order,
 and the event log every one of those views is folded from.
 
-![Castle answering two overlapping questions](docs/img/1-overlapping-questions.png)
+![Rook answering two overlapping questions](docs/img/1-overlapping-questions.png)
 
 A recording of the full demo is at [`docs/demo.webm`](docs/demo.webm).
 `uv run python scripts/demo.py --gif` records it again and converts it, and
@@ -105,13 +106,14 @@ flowchart LR
 
 ## Evidence
 
-Every number below is produced by a named command and written to a file in `.reports/`.
+Every number below is produced by a named command. The ones with a report path are written to a
+file in `.reports/`; the rest are what the named command prints.
 
 | Claim | Number | Where it comes from |
 | --- | --- | --- |
 | Parallel beats serial on a mixed workload | 16 questions: **176.6s serial, 36.6s parallel, 4.83x**, peak 8 workers | `make bench` → `.reports/benchmark.md` |
-| The classifier reads intent correctly | **69/72 kinds (95.8%)**, **72/72 targets (100%)**, **5/6 cancel targets**, measured 2026-11-30 | `uv run eval-intake --live` → `.reports/intake-eval.md` |
-| The simulation finds no broken invariant | 1,000 seeds and 250 crash seeds, **11 passed** | `make sim-ci` |
+| The classifier reads intent correctly | **69/72 kinds (95.8%)**, **72/72 targets (100%)**, **5/6 cancel targets** | `uv run eval-intake --live` → `.reports/intake-eval.md` |
+| The simulation finds no broken invariant | 1,000 seeds and 250 crash seeds, **14 passed** | `make sim-ci` |
 | A crash never costs a duplicate answer | every crash seed, at four boundaries | `tests/sim/test_crash_seeds.py` |
 | Recorded sessions replay with no network | three sessions, empty diff | `uv run replay` |
 | Budgets come from measurement, not guesswork | 12 live runs, all 8 tools touched | `uv run calibrate` → `.reports/calibration-live.md` |
@@ -171,7 +173,7 @@ of any one module, and they are written down here because here is where a reader
   replay this design does by hand.
 - **Speculative start with adoption.** Begin a worker on a question before the classifier returns,
   and adopt the run if the classification matches; today the classifier is on the critical path.
-- **Evals from real chat logs.** The 62 labelled cases were written by hand, so they test the
+- **Evals from real chat logs.** The 72 labelled cases were written by hand, so they test the
   cases somebody thought of. Real transcripts would show which bursts the rules and the classifier
   actually disagree about.
 - **Per-user fairness.** The scheduler is global and cost-aware but has no notion of one member
@@ -183,12 +185,12 @@ of any one module, and they are written down here because here is where a reader
 
 | Command | What it proves | Roughly |
 | --- | --- | --- |
-| `make check` | lint, types, the eight import contracts, every test but the three marked tiers, the coverage bars | about 120s |
+| `make check` | lint, types, the eight import contracts, every test but the three marked tiers, the coverage bars | about 130s, budgeted at 150s |
 | `make ci` | the above plus 1,000 simulated seeds and 250 crash seeds | about 220s |
 | `make sim` | 2,000 seeds and 500 crash seeds | a few minutes |
 | `make sim-big` | 10,000 seeds | long; run it once |
 | `make deep` | the whole suite under Hypothesis's deep profile | about 80 minutes |
-| `make ui-test` | the demo page driven in a real browser | 12s |
+| `make ui-test` | the demo page driven in a real browser | about 40s |
 | `make redpanda-test` | the event store contract against a real broker | needs docker |
 | `make bench` | the parallel-versus-serial benchmark | seconds |
 | `uv run eval-intake --live` | the classifier against 72 labelled cases | 60 model calls |

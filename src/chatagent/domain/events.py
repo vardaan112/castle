@@ -121,15 +121,15 @@ IntakeSource = Literal["rule", "model", "fallback"]
 AmendMode = Literal["in_place", "steer", "restart"]
 
 ClarificationAbout = Literal["question", "cancel"]
-
-CancelChoicePath = Literal["rule", "model", "fallback"]
-"""How a cancel clarification's answer was resolved, so a replay can tell the three apart."""
 """What a clarifying question is trying to settle.
 
 A ``question`` could not be read as a request at all, so the answer completes it and the
 request that follows belongs at the original message's position. A ``cancel`` names which of
 several live requests to drop; the original text carries no question, so folding it into the
 answer would anchor a new request to a stop phrase."""
+
+CancelChoicePath = Literal["rule", "model", "fallback"]
+"""How a cancel clarification's answer was resolved, so a replay can tell the three apart."""
 
 RejectionReason = Literal["already_posted"]
 
