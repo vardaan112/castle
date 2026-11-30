@@ -520,7 +520,7 @@ From part 4.3 on, add a fourth: **Concurrency reviewer**, which looks for races,
 - Sweep findings: (each finding -> fixed / declined + reason)
 - Spec deviations: (none, or what and why)
 - Simulation/scenario added: (name, or n/a)
-- Open questions for Krish:
+- Open questions for Vardaan:
 ```
 
 Coverage bar: `domain/` and `outbox` 100% branch coverage. Everything else 90% line coverage. Adapters that hit the network are excluded and tested by contract tests with fakes.
