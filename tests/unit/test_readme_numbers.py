@@ -113,7 +113,7 @@ def test_the_benchmark_doc_matches_its_own_report(quoted: str) -> None:
     )
 
 
-@pytest.mark.parametrize("quoted", ["58/60", "96.7%", "60/60"])
+@pytest.mark.parametrize("quoted", ["69/72", "95.8%", "72/72", "5/6"])
 def test_every_eval_figure_is_in_the_eval_report(quoted: str) -> None:
     """The classifier's scores move whenever the rules or the model do."""
     assert quoted in readme_text(), f"the README no longer quotes {quoted}"

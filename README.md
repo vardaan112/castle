@@ -110,7 +110,7 @@ Every number below is produced by a named command and written to a file in `.rep
 | Claim | Number | Where it comes from |
 | --- | --- | --- |
 | Parallel beats serial on a mixed workload | 16 questions: **176.6s serial, 36.6s parallel, 4.83x**, peak 8 workers | `make bench` → `.reports/benchmark.md` |
-| The classifier reads intent correctly | **58/60 kinds (96.7%)**, **60/60 targets (100%)**, measured before two cases were added in B1 and not re-run since | `uv run eval-intake --live` → `.reports/intake-eval.md` |
+| The classifier reads intent correctly | **69/72 kinds (95.8%)**, **72/72 targets (100%)**, **5/6 cancel targets**, measured 2026-11-30 | `uv run eval-intake --live` → `.reports/intake-eval.md` |
 | The simulation finds no broken invariant | 1,000 seeds and 250 crash seeds, **11 passed** | `make sim-ci` |
 | A crash never costs a duplicate answer | every crash seed, at four boundaries | `tests/sim/test_crash_seeds.py` |
 | Recorded sessions replay with no network | three sessions, empty diff | `uv run replay` |
@@ -191,7 +191,7 @@ of any one module, and they are written down here because here is where a reader
 | `make ui-test` | the demo page driven in a real browser | 12s |
 | `make redpanda-test` | the event store contract against a real broker | needs docker |
 | `make bench` | the parallel-versus-serial benchmark | seconds |
-| `uv run eval-intake --live` | the classifier against 62 labelled cases | 50 model calls |
+| `uv run eval-intake --live` | the classifier against 72 labelled cases | 60 model calls |
 
 ## Repo map
 
