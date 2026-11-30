@@ -21,32 +21,34 @@ machine.
 
 ```mermaid
 flowchart LR
-    M(["members"]) -->|messages| G["ChatGateway"]
-    G -->|inbound| A
+    IN(["a member asks"]) --> G
+    G["gateway<br/>the chat platform"] --> I
+    I["intake<br/>rules first,<br/>classifier if needed"] --> A
+    A["the actor<br/>the only writer"] --> S
+    S["scheduler<br/>budget and priority"] --> W
+    W["workers<br/>one per request,<br/>running in parallel"] --> O
+    O["outbox<br/>at-most-once,<br/>released in arrival order"] --> OUT(["the answer is posted"])
 
-    subgraph chat["one chat, one actor"]
-        direction TB
-        A["ChatActor<br/>the only writer"]
-        L[("event log<br/>append-only")]
-        A -->|appends| L
-        L -->|folds back to| A
-    end
+    L[("event log")]
 
-    A -->|a burst of messages| I["intake<br/>rules first,<br/>classifier only if needed"]
-    I -->|new, amend, cancel,<br/>answer or chatter| A
+    A -.->|"appends"| L
+    L -.->|"folds back"| A
+    W -.->|"stale revisions fenced"| A
 
-    A -->|start, steer, cancel| W["workers<br/>one task per request,<br/>read-only market tools"]
-    W -->|an answer, stamped with<br/>the revision it answers| A
-
-    A -->|intended posts| O["outbox<br/>at-most-once,<br/>released in arrival order"]
-    O -->|post| G
-    G -->|answers| M
+    style L fill:#fff3c4,stroke:#b8860b
+    style A fill:#dfe7ff,stroke:#3b5bdb
 ```
 
-Read it as one loop. Everything enters through the gateway and reaches **one actor per chat**,
-which is the only thing in the system allowed to write. It never mutates state: it appends an
-event to the log, and the state it decides against is a fold over that log. Intake, the workers
-and the outbox all hand values *back* to the actor rather than writing anything themselves.
+One question's path, left to right. The shape that matters is in the middle: **one actor per
+chat, and it is the only thing allowed to write.** It never mutates state. It appends an event to
+the log, and the state it decides against is a fold over that log, so intake, the scheduler, the
+workers and the outbox all hand values back to it rather than writing anything themselves.
+
+That is what buys the three hard behaviours. Workers run in parallel but the outbox releases in
+arrival order, so a fast answer never jumps the queue it arrived in. An amendment bumps a
+request's revision, so a worker still answering the old one comes back stamped with it and is
+fenced rather than posted. And because the log is the truth, a restarted process folds it and
+carries on, with every post carrying a key the gateway has already seen.
 
 ## Quick start
 
