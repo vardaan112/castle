@@ -24,21 +24,21 @@ flowchart LR
     M(["members"]) -->|messages| G["ChatGateway"]
     G -->|inbound| A
 
-    subgraph chat ["one chat, one actor"]
+    subgraph chat["one chat, one actor"]
         direction TB
-        A["<b>ChatActor</b><br/>the only writer"]
+        A["ChatActor<br/>the only writer"]
         L[("event log<br/>append-only")]
         A -->|appends| L
         L -->|folds back to| A
     end
 
-    A -->|a burst of messages| I["<b>intake</b><br/>rules first,<br/>classifier only if needed"]
-    I -->|new · amend · cancel · answer · chatter| A
+    A -->|a burst of messages| I["intake<br/>rules first,<br/>classifier only if needed"]
+    I -->|new, amend, cancel,<br/>answer or chatter| A
 
-    A -->|start · steer · cancel| W["<b>workers</b><br/>one task per request,<br/>read-only market tools"]
+    A -->|start, steer, cancel| W["workers<br/>one task per request,<br/>read-only market tools"]
     W -->|an answer, stamped with<br/>the revision it answers| A
 
-    A -->|intended posts| O["<b>outbox</b><br/>at-most-once,<br/>released in arrival order"]
+    A -->|intended posts| O["outbox<br/>at-most-once,<br/>released in arrival order"]
     O -->|post| G
     G -->|answers| M
 ```
