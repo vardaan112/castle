@@ -8,6 +8,7 @@ one process's memory.
 
 import pathlib
 import time
+from typing import Any, cast
 
 import pytest
 from fastapi.testclient import TestClient
@@ -548,3 +549,49 @@ async def test_a_process_over_a_durable_log_cannot_repeat_an_earlier_process_pla
     await fresh.aclose()
 
     assert str(fresh_delivered.message_id) == "web_000001"
+
+
+@pytest.mark.asyncio
+async def test_a_created_request_names_itself_in_the_event_log() -> None:
+    """The panel groups the log by request, so the event that creates one may not be anonymous.
+
+    `RequestCreated` carries its request nested rather than named, so reading `request_id` off the
+    event alone left a request's own first event unattributed, and a reader asking what happened
+    to one would be handed its history with the opening missing. A burst's own events stay
+    unattributed on purpose: one burst can decide several requests, so naming one would be a guess.
+    """
+    app = build_app(web_settings())
+
+    with TestClient(app) as client:
+        client.post(f"/chats/{CHAT}/messages", json={"sender": "alice", "text": A_QUESTION})
+
+        wait_for_a_post(client, CHAT)
+
+        log = client.get(f"/chats/{CHAT}/events").json()
+
+    created_rows: list[dict[str, Any]] = []
+
+    burst_rows: list[dict[str, Any]] = []
+
+    for one_row in log["events"]:
+        if one_row["kind"] == "RequestCreated":
+            created_rows.append(one_row)
+
+        if one_row["kind"] == "BurstCollected":
+            burst_rows.append(one_row)
+
+    assert len(created_rows) == 1
+
+    created = created_rows[0]
+
+    assert created["request_id"] is not None
+
+    created_payload = cast(dict[str, Any], created["payload"])
+
+    created_request = cast(dict[str, Any], created_payload["request"])
+
+    assert created["request_id"] == created_request["request_id"]
+
+    assert len(burst_rows) == 1
+
+    assert burst_rows[0]["request_id"] is None

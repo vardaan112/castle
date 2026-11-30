@@ -218,6 +218,35 @@ class ChatStatePage(BaseModel):
     requests: tuple[RequestRow, ...]
 
 
+def request_named_by(event: object) -> str | None:
+    """Return the request an event belongs to, for an event panel to group by.
+
+    Most events carry a ``request_id`` outright. ``RequestCreated`` instead carries the whole
+    request, so its id is read from there rather than left unattributed, which would hide a
+    request's own first event from a reader asking what happened to it. A ``post_key`` is never
+    split to find one: `policy.clarify_post_key` says a clarification's key holds an event id
+    where a reader would expect a request, so pairing a confirmation with its intent is a fold
+    over the log and not a parse of a key.
+
+    Args:
+        event: The applied event.
+
+    Returns:
+        The request's id, or None when the event belongs to no single request.
+    """
+    named = getattr(event, "request_id", None)
+
+    if named is not None:
+        return str(named)
+
+    carried_request = getattr(event, "request", None)
+
+    if carried_request is not None:
+        return str(carried_request.request_id)
+
+    return None
+
+
 class EventPage(BaseModel):
     """The events a panel does not have yet, with the position to ask from next."""
 
@@ -609,12 +638,7 @@ def build_app(settings: Settings, state: ServerState | None = None) -> FastAPI:
         highest = after
 
         for one_stored in stored:
-            named_request = getattr(one_stored.event, "request_id", None)
-
-            request_text = None
-
-            if named_request is not None:
-                request_text = str(named_request)
+            request_text = request_named_by(one_stored.event)
 
             as_json = one_stored.event.model_dump(mode="json")
 

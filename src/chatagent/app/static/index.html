@@ -79,6 +79,17 @@
           </table>
         </section>
 
+        <section class="panelBlock hidden" id="inspector">
+          <h2>
+            Request <span id="inspectorId"></span>
+            <button type="button" class="ghost inspectorClose" id="inspectorClose">Close</button>
+          </h2>
+          <p class="inspectorQuestion" id="inspectorQuestion"></p>
+          <dl class="readOnly" id="inspectorFacts"></dl>
+          <h3 class="inspectorHeading">Everything that happened</h3>
+          <ol class="events steps" id="inspectorEvents"></ol>
+        </section>
+
         <section class="panelBlock">
           <h2>Event log</h2>
           <ol class="events" id="events">

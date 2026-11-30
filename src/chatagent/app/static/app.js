@@ -13,6 +13,7 @@ const STATUS_PREFIXES = ["On it", "Updated", "Quick take", "Still working"];
 const ACK_EMOJI = "\u{1F440}";
 const CANCEL_EMOJI = "\u{1F44C}";
 const BOT_NAME = "Rook";
+const PAYLOAD_FIELDS_SHOWN_ALREADY = ["chat_id", "request_id", "version", "type"];
 
 const state = {
   sender: null,
@@ -24,6 +25,11 @@ const state = {
   entriesById: new Map(),
   reactionsFor: new Map(),
   colourForRequest: new Map(),
+  eventsByRequest: new Map(),
+  requestForPostKey: new Map(),
+  projectionById: new Map(),
+  lastRequestRows: [],
+  inspecting: null,
 };
 
 function el(id) {
@@ -209,6 +215,7 @@ function renderReplyingTo() {
 
 function renderRequests(rows) {
   const holder = el("requestRows");
+  state.lastRequestRows = rows;
   holder.replaceChildren();
   if (rows.length === 0) {
     const empty = document.createElement("tr");
@@ -237,6 +244,20 @@ function renderRequests(rows) {
       line.append(cell);
     }
     line.title = row.question;
+    line.className = "pick";
+    line.tabIndex = 0;
+    if (row.request_id === state.inspecting) {
+      line.classList.add("picked");
+    }
+    line.addEventListener("click", function () {
+      openInspector(row.request_id);
+    });
+    line.addEventListener("keydown", function (event) {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        openInspector(row.request_id);
+      }
+    });
     holder.append(line);
   }
 }
@@ -250,6 +271,7 @@ function appendEvents(rows) {
     }
   }
   for (const row of rows) {
+    rememberEvent(row);
     const item = document.createElement("li");
     item.style.borderLeftColor = colourFor(row.request_id);
     const version = document.createElement("span");
@@ -264,6 +286,223 @@ function appendEvents(rows) {
     holder.append(item);
   }
   holder.scrollTop = holder.scrollHeight;
+}
+
+function ownerOf(row) {
+  const payload = row.payload;
+  let postKey = null;
+  if (payload !== null && typeof payload === "object" && payload.post_key) {
+    postKey = String(payload.post_key);
+  }
+  if (row.request_id) {
+    if (postKey !== null) {
+      state.requestForPostKey.set(postKey, row.request_id);
+    }
+    return row.request_id;
+  }
+  if (postKey !== null && state.requestForPostKey.has(postKey)) {
+    return state.requestForPostKey.get(postKey);
+  }
+  return null;
+}
+
+function rememberEvent(row) {
+  const owner = ownerOf(row);
+  if (owner === null) {
+    return;
+  }
+  if (!state.eventsByRequest.has(owner)) {
+    state.eventsByRequest.set(owner, []);
+  }
+  state.eventsByRequest.get(owner).push(row);
+}
+
+function shortIdOf(requestId) {
+  return requestId.slice(-8);
+}
+
+function describeScalar(value) {
+  if (value === null || value === undefined) {
+    return "";
+  }
+  if (typeof value === "object") {
+    return JSON.stringify(value);
+  }
+  return String(value);
+}
+
+function flattenInto(details, path, value) {
+  if (path.endsWith("chat_id")) {
+    return;
+  }
+  if (value === null || value === undefined) {
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      return;
+    }
+    const parts = [];
+    for (const one of value) {
+      parts.push(describeScalar(one));
+    }
+    details.push([path, parts.join(", ")]);
+    return;
+  }
+  if (typeof value === "object") {
+    for (const name of Object.keys(value)) {
+      flattenInto(details, path + "." + name, value[name]);
+    }
+    return;
+  }
+  const described = String(value);
+  if (described === "") {
+    return;
+  }
+  details.push([path, described]);
+}
+
+function payloadDetailsOf(row) {
+  const details = [];
+  const payload = row.payload;
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+    return details;
+  }
+  for (const name of Object.keys(payload)) {
+    if (PAYLOAD_FIELDS_SHOWN_ALREADY.includes(name)) {
+      continue;
+    }
+    flattenInto(details, name, payload[name]);
+  }
+  return details;
+}
+
+function factsFor(projection) {
+  const facts = [];
+  facts.push(["Who", projection.requester]);
+  facts.push(["Arrived", "#" + projection.seq]);
+  facts.push(["State", projection.state]);
+  facts.push(["Revision", String(projection.revision)]);
+  let posted = "not posted yet";
+  if (projection.posted_revision !== null) {
+    posted = "revision " + projection.posted_revision;
+  }
+  facts.push(["Posted", posted]);
+  facts.push(["Cost class", projection.cost_class]);
+  let workers = "none";
+  if (projection.active_workers.length > 0) {
+    workers = projection.active_workers.join(", ");
+  }
+  facts.push(["Workers now", workers]);
+  let waitsOn = "nothing";
+  if (projection.depends_on.length > 0) {
+    const shortened = [];
+    for (const one of projection.depends_on) {
+      shortened.push(shortIdOf(one));
+    }
+    waitsOn = shortened.join(", ");
+  }
+  facts.push(["Waits on", waitsOn]);
+  return facts;
+}
+
+function renderInspectorFacts() {
+  const question = el("inspectorQuestion");
+  const holder = el("inspectorFacts");
+  holder.replaceChildren();
+  const projection = state.projectionById.get(state.inspecting);
+  if (!projection) {
+    question.textContent = "";
+    return;
+  }
+  question.textContent = projection.question;
+  for (const pair of factsFor(projection)) {
+    const name = document.createElement("dt");
+    name.textContent = pair[0];
+    const value = document.createElement("dd");
+    value.textContent = pair[1];
+    holder.append(name, value);
+  }
+}
+
+function renderInspectorSteps() {
+  const holder = el("inspectorEvents");
+  holder.replaceChildren();
+  const rows = state.eventsByRequest.get(state.inspecting);
+  if (!rows || rows.length === 0) {
+    const empty = document.createElement("li");
+    empty.className = "empty";
+    empty.textContent = "Nothing recorded against this request yet.";
+    holder.append(empty);
+    return;
+  }
+  for (const row of rows) {
+    const item = document.createElement("li");
+    item.className = "step";
+    item.style.borderLeftColor = colourFor(state.inspecting);
+    const head = document.createElement("div");
+    head.className = "stepHead";
+    const version = document.createElement("span");
+    version.className = "version";
+    version.textContent = row.version;
+    const kind = document.createElement("span");
+    kind.className = "stepKind";
+    kind.textContent = row.kind;
+    head.append(version, kind);
+    item.append(head);
+    const details = payloadDetailsOf(row);
+    if (details.length > 0) {
+      const sheet = document.createElement("dl");
+      sheet.className = "stepFields";
+      for (const pair of details) {
+        const name = document.createElement("dt");
+        name.textContent = pair[0];
+        const value = document.createElement("dd");
+        value.textContent = pair[1];
+        sheet.append(name, value);
+      }
+      item.append(sheet);
+    }
+    holder.append(item);
+  }
+}
+
+function renderInspector() {
+  const holder = el("inspector");
+  if (state.inspecting === null) {
+    holder.classList.add("hidden");
+    return;
+  }
+  holder.classList.remove("hidden");
+  el("inspectorId").textContent = shortIdOf(state.inspecting);
+  renderInspectorFacts();
+  renderInspectorSteps();
+}
+
+async function refreshProjections() {
+  try {
+    const page = await getJson("/chats/" + CHAT_ID + "/requests");
+    state.projectionById.clear();
+    for (const one of page.requests) {
+      state.projectionById.set(one.request_id, one);
+    }
+  } catch (failure) {
+    console.error("[rook] request projections failed", failure);
+  }
+}
+
+async function openInspector(requestId) {
+  state.inspecting = requestId;
+  renderRequests(state.lastRequestRows);
+  renderInspector();
+  await refreshProjections();
+  renderInspector();
+}
+
+function closeInspector() {
+  state.inspecting = null;
+  renderRequests(state.lastRequestRows);
+  renderInspector();
 }
 
 function renderControls(controls) {
@@ -316,6 +555,11 @@ async function pollOnce() {
     appendEvents(events.events);
     state.eventsAfter = events.next_after;
   }
+
+  if (state.inspecting !== null) {
+    await refreshProjections();
+    renderInspector();
+  }
 }
 
 async function poll() {
@@ -356,6 +600,10 @@ function wire() {
       event.preventDefault();
       send();
     }
+  });
+
+  el("inspectorClose").addEventListener("click", function () {
+    closeInspector();
   });
 
   el("cancelReply").addEventListener("click", function () {

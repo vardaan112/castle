@@ -97,11 +97,12 @@ SCENARIOS = (
 Only quick questions wherever the speed is raised: a medium question takes twenty fake seconds,
 and at 1.5 that is half a minute of real waiting for nothing.
 
-**`amended` expects two requests, not one.** That was measured rather than assumed: "actually make
-that AMD" changes the subject, which the oracle reads as a restart, and a restart creates a
-replacement request rather than mutating the one it replaces. Raising the speed to 1.5 and then to
-3.0 changed nothing, which is what ruled timing out as the cause - at both speeds the first
-request was posted and a second was running. The lanes have to draw that pair, so it is a better
+**`amended` expects two requests, not one.** That was measured rather than assumed, and the cause
+is the oracle's own rule rather than anything about restarts: it resolves an amendment only against
+a reply target, so a bare "actually make that AMD" that replies to nothing falls through and
+becomes a new request. Raising the speed to 1.5 and then to 3.0 changed nothing, which is what
+ruled timing out as the cause - at both speeds the first request was posted and a second was
+running. The lanes have to draw that pair, so it is a better
 third scenario than the one-request shape this was originally written to expect.
 """
 

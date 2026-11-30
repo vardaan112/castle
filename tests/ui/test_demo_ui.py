@@ -196,3 +196,58 @@ def test_a_new_member_can_be_added_and_speaks_as_themselves(page: Page, live_ser
     say(page, A_SECOND_QUESTION)
 
     expect(page.locator(".turn.fromMember .sender").last).to_contain_text("dave")
+
+
+def test_clicking_a_request_opens_its_own_history_and_nobody_else_s(
+    page: Page, live_server: str
+) -> None:
+    """A reader asking what happened to one question gets that question's log and only that one.
+
+    Two members ask different things, so a leak between them is visible as a word: the inspector
+    opened on the AMD request must not mention NVDA anywhere. The first step has to be
+    `RequestCreated`, which is the event the panel used to drop because it carries its request
+    nested rather than named, and a `PostConfirmed` has to be there, which is the event the
+    server cannot attribute at all and the page pairs to its intent through the post key.
+    """
+    open_demo(page, live_server, "inspect-one-request")
+
+    say(page, A_SECOND_QUESTION)
+
+    page.locator("#userSwitcher button", has_text="bob").click()
+
+    say(page, A_PRICE_QUESTION)
+
+    expect(page.locator(".turn.fromBot")).to_have_count(2, timeout=ANSWER_TIMEOUT_MS)
+
+    page.locator("#requestRows tr", has_text="alice").click()
+
+    expect(page.locator("#inspector")).to_be_visible(timeout=SHORT_TIMEOUT_MS)
+
+    expect(page.locator("#inspectorQuestion")).to_contain_text("AMD", timeout=SHORT_TIMEOUT_MS)
+
+    expect(page.locator("#inspectorEvents .step").first).to_contain_text(
+        "RequestCreated", timeout=SHORT_TIMEOUT_MS
+    )
+
+    expect(page.locator("#inspectorEvents")).to_contain_text("PostConfirmed")
+
+    expect(page.locator("#inspectorEvents")).not_to_contain_text("NVDA")
+
+
+def test_the_inspector_can_be_closed_again(page: Page, live_server: str) -> None:
+    """The panel has to give the table back, since it sits between the rows and the controls."""
+    open_demo(page, live_server, "inspect-close")
+
+    say(page, A_PRICE_QUESTION)
+
+    expect(page.locator("#requestRows tr").first).to_contain_text(
+        "alice", timeout=ANSWER_TIMEOUT_MS
+    )
+
+    page.locator("#requestRows tr").first.click()
+
+    expect(page.locator("#inspector")).to_be_visible(timeout=SHORT_TIMEOUT_MS)
+
+    page.locator("#inspectorClose").click()
+
+    expect(page.locator("#inspector")).to_be_hidden()

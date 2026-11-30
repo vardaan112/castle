@@ -538,3 +538,73 @@ button:hover {
     max-height: none;
   }
 }
+
+.requests tbody tr.pick {
+  cursor: pointer;
+}
+
+.requests tbody tr.pick:hover td,
+.requests tbody tr.pick:focus-visible td {
+  background: var(--line);
+}
+
+.requests tbody tr.picked td {
+  background: var(--line);
+  font-weight: 560;
+}
+
+.inspectorClose {
+  float: right;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.inspectorQuestion {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.inspectorHeading {
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--inkFaint);
+  margin: 14px 0 6px;
+  font-weight: 560;
+}
+
+.steps {
+  max-height: 320px;
+}
+
+.steps li.step {
+  display: block;
+  padding: 6px;
+}
+
+.stepHead {
+  display: flex;
+  gap: 8px;
+}
+
+.stepKind {
+  font-weight: 560;
+}
+
+.stepFields {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 1px 10px;
+  margin: 4px 0 0 28px;
+  font-size: 11.5px;
+}
+
+.stepFields dt {
+  color: var(--inkFaint);
+}
+
+.stepFields dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}

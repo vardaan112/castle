@@ -91,3 +91,18 @@ def live_server() -> Iterator[str]:
     server.should_exit = True
 
     thread.join(timeout=10.0)
+
+
+@pytest.fixture(autouse=True)
+def speed_reset_before_each_test(live_server: str) -> None:
+    """Put the server's fake speed back before every test, so test order cannot change a result.
+
+    The speed is one process-wide setting and the page can change it, so a test that sets it
+    leaves it set for everything after. That is not hypothetical: the control test raises it and
+    the next test wanting a medium-cost answer waited on a worker running a hundred times slower
+    than the fixture asks for, which reads as a hang rather than as the test before it.
+
+    Args:
+        live_server: The running server's base URL.
+    """
+    httpx.post(f"{live_server}/controls/speed", json={"fake_speed": FAST_ENOUGH}, timeout=5.0)
