@@ -5,7 +5,7 @@ answers the chat and the other is cancelled, so the member waits for the faster 
 for the one that happened to be started.
 
 The simulation never reaches this: its quick runs take two seconds against a ten-second threshold,
-so nothing there is ever slow enough. `KNOWN_LIMITS.md` carries that, and this file is the cover.
+so nothing there is ever slow enough. The known-limits note carries that, and this file covers it.
 """
 
 from chatagent.domain.events import Event, ResultDiscarded, ResultReady, WorkerStarted

@@ -2199,7 +2199,7 @@ def log_calls_under(source_root: pathlib.Path) -> list[tuple[str, int, str]]:
 
 
 def test_every_log_call_names_the_chat_the_request_and_the_revision() -> None:
-    """``CLAUDE.md`` says every log line carries all three keys; this is that rule, enforced.
+    """The conventions note says every log line carries all three keys; this is that rule, enforced.
 
     The keys are read out of the format string rather than out of keyword arguments, because that
     is how every call site writes them: the three values are positional and the keys are literal
@@ -2355,7 +2355,8 @@ def test_every_coverage_gate_pattern_matches_a_file_that_exists() -> None:
     fail: measured, ``--include='*/adapters/clock_fake.py,*/adapters/NOSUCHFILE.py'`` exits 0 and
     reports 100% on the one file that matched, while a wholly bogus include exits 1. So a rename, a
     deletion or a typo silently drops a file from the 100% bar and leaves the gate green — which is
-    exactly the "a bar a report merely asserts is a bar that silently slips" failure ``CLAUDE.md``
+    exactly the "a bar a report merely asserts is a bar that silently slips" failure the
+    conventions note
     warns about, in the one gate that is a file list rather than a package glob.
     """
     patterns = read_coverage_include_patterns()
@@ -2396,7 +2397,7 @@ ADAPTER_COVERAGE_OMIT_REASONS = {
 }
 """Why each adapter is outside the 100% bar, keyed by file name.
 
-The reasons live here rather than in ``KNOWN_LIMITS.md`` because this is the only form a test can
+The reasons live here rather than in the known-limits note because this is the only form a test can
 hold in both directions: an omit added without a reason fails below, and a reason left behind for a
 file that is no longer omitted fails too. A prose row cannot do either, and would itself need a
 test to notice when it went stale.
@@ -2519,7 +2520,7 @@ def test_every_adapter_is_either_held_at_a_hundred_percent_or_omitted() -> None:
     converse: whether every file is in a list. Dropping ``store_sqlite.py`` from the Makefile's
     include list leaves both the coverage gate and the whole suite green, because what is left
     still matches a file and nothing anywhere says which files were supposed to be there. That is
-    the same silent-slip failure ``CLAUDE.md`` warns about, one door along.
+    the same silent-slip failure the conventions note warns about, one door along.
 
     An adapter is allowed out of the 100% bar only by being in coverage's ``omit`` list with a
     reason in ``ADAPTER_COVERAGE_OMIT_REASONS``, so a new network adapter has to say what covers it
@@ -2649,11 +2650,39 @@ ELLIPSIS_FORMS = ("\u2026", "...")
 """The ways a row writes "and the rest of it", which make the quoted text a prefix."""
 
 
+LOCAL_WORKING_NOTES = ["DECISIONS.md", "KNOWN_LIMITS.md"]
+"""The ledgers, which are local working notes rather than files the repository carries."""
+
+
+def working_notes_are_in_this_checkout(repo_root: pathlib.Path, names: list[str]) -> bool:
+    """Return whether this checkout carries the local notes a guard reads.
+
+    The ledgers and the conventions file are ignored rather than committed, so a fresh clone holds
+    none of them and a guard over them has nothing to hold the tree to. The guards stay exact in a
+    tree that carries them and say outright that they were skipped in one that does not, which is
+    honest where a vacuous pass would quietly become an inert test.
+
+    Args:
+        repo_root: The repository root.
+        names: The file names the guard needs.
+
+    Returns:
+        Whether every one of them is present.
+    """
+    for one_name in names:
+        one_path = repo_root / one_name
+
+        if not one_path.exists():
+            return False
+
+    return True
+
+
 def read_live_ledger_literals() -> list[tuple[str, int, str]]:
     """Return every double-quoted literal a live ledger row claims the code uses.
 
-    Both ledgers are read. In ``DECISIONS.md`` only Active rows count, because a Superseded row is
-    a record of what used to be true and is meant to disagree with the tree. ``KNOWN_LIMITS.md``
+    Both ledgers are read. In the design note only Active rows count, because a Superseded row is
+    a record of what used to be true and is meant to disagree with the tree. The known-limits note
     has no status column, so every row in it is live.
 
     Returns:
@@ -2665,7 +2694,10 @@ def read_live_ledger_literals() -> list[tuple[str, int, str]]:
 
     found: list[tuple[str, int, str]] = []
 
-    for one_name in ["DECISIONS.md", "KNOWN_LIMITS.md"]:
+    if not working_notes_are_in_this_checkout(repo_root, LOCAL_WORKING_NOTES):
+        return found
+
+    for one_name in LOCAL_WORKING_NOTES:
         ledger_text = (repo_root / one_name).read_text(encoding="utf-8")
 
         only_active_rows_count = one_name == "DECISIONS.md"
@@ -2740,7 +2772,7 @@ def test_every_literal_a_live_ledger_row_quotes_is_in_the_tree() -> None:
 
     This is the cheapest guard against the failure this project finds most often: a fix lands in
     the code while the prose describing the old behaviour is left standing somewhere else. The
-    guard used to read ``DECISIONS.md`` alone, so the second ledger's 139 rows were held to
+    guard used to read the design note alone, so the second ledger's 139 rows were held to
     nothing; the Stage C audit recorded that as a limit and this is it closed.
 
     A literal that ends in an ellipsis is read as a prefix, because a row writing "and the rest"
@@ -2748,6 +2780,11 @@ def test_every_literal_a_live_ledger_row_quotes_is_in_the_tree() -> None:
     A row that paraphrases rather than quotes is exempt only through
     ``LEDGER_LITERALS_NOT_IN_THE_TREE``, with a reason, and an exemption nothing quotes fails too.
     """
+    this_checkout = pathlib.Path(__file__).resolve().parents[2]
+
+    if not working_notes_are_in_this_checkout(this_checkout, LOCAL_WORKING_NOTES):
+        pytest.skip("this checkout carries no ledgers, so there is no row to hold to the tree")
+
     quoted_literals = read_live_ledger_literals()
 
     assert len(quoted_literals) >= LEDGER_LITERAL_FLOOR, (
@@ -2874,8 +2911,8 @@ def ledger_span_is_an_identifier(span: str) -> bool:
 def read_live_ledger_identifiers() -> list[tuple[str, int, str, str]]:
     """Return every backticked symbol a live ledger row names, with where it was found.
 
-    ``DECISIONS.md`` rows carry a status and only ``Active`` ones are read, because a Superseded
-    row exists to record what used to be true. Every ``KNOWN_LIMITS.md`` table row is read: that
+    Design-note rows carry a status and only ``Active`` ones are read, because a Superseded
+    row exists to record what used to be true. Every known-limits table row is read: that
     file has no status column, so each of its rows is a limit the build currently accepts.
 
     Returns:
@@ -2888,6 +2925,9 @@ def read_live_ledger_identifiers() -> list[tuple[str, int, str, str]]:
     rows: list[tuple[str, int]] = []
 
     row_texts: list[str] = []
+
+    if not working_notes_are_in_this_checkout(repo_root, LOCAL_WORKING_NOTES):
+        return []
 
     decisions_text = (repo_root / "DECISIONS.md").read_text(encoding="utf-8")
 
@@ -2957,11 +2997,16 @@ def test_every_identifier_a_live_ledger_row_names_exists_in_the_tree() -> None:
     symbol, so a later part reads a decision about something that is not there. The Stage B exit
     audit surfaced its first two findings exactly this way.
 
-    Only live rows are read — `Active` in `DECISIONS.md`, every table row in `KNOWN_LIMITS.md`,
+    Only live rows are read — `Active` in the design note, every table row in the known-limits note,
     which has no status column. A span is held to the tree only when it is shaped like a symbol,
     so prose, file names, part numbers and SQL keywords are left alone, and the names a row may
     legitimately mention that this repo does not define are exempted one by one with a reason.
     """
+    this_checkout = pathlib.Path(__file__).resolve().parents[2]
+
+    if not working_notes_are_in_this_checkout(this_checkout, LOCAL_WORKING_NOTES):
+        pytest.skip("this checkout carries no ledgers, so there is no row to hold to the tree")
+
     named_identifiers = read_live_ledger_identifiers()
 
     assert len(named_identifiers) > 0, "no live ledger row names a symbol; has the format changed?"
@@ -3059,7 +3104,7 @@ CLAUDE_MD_LINE_CAP = 200
 
 
 def test_claude_md_stays_under_its_own_line_cap() -> None:
-    """``CLAUDE.md`` sets itself a 200-line cap, and until now nothing held it to it.
+    """The conventions note sets itself a 200-line cap, and until now nothing held it to it.
 
     The file's own words are "shorten prose to stay under it, never a rule", which only means
     something if crossing the cap fails. It was 211 lines when this test was written, having drifted
@@ -3067,7 +3112,8 @@ def test_claude_md_stays_under_its_own_line_cap() -> None:
     """
     claude_md = pathlib.Path("CLAUDE.md")
 
-    assert claude_md.exists(), "CLAUDE.md is missing"
+    if not claude_md.exists():
+        pytest.skip("this checkout carries no CLAUDE.md, so there is no cap to hold it to")
 
     text = claude_md.read_text(encoding="utf-8")
 

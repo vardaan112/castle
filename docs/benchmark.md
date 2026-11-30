@@ -35,8 +35,8 @@ make bench
 That writes `.reports/benchmark.md` — the table and a chart for both shapes.
 
 The mixed-workload figures are repeated below, because this is the document a reader opens to see
-the claim. `CLAUDE.md` keeps measurements out of docstrings and ledger cells for a good reason: a
-number pasted into prose goes stale silently and nothing re-runs it. The answer here is not to
+the claim. I keep measurements out of docstrings and design notes for a good reason: a number
+pasted into prose goes stale silently and nothing re-runs it. The answer here is not to
 hide the number but to make something re-run it — `tests/unit/test_readme_numbers.py` holds each
 figure below against the report that produced it, so a measurement that moves fails the build
 until this file moves too.

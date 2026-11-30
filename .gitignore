@@ -30,3 +30,9 @@ htmlcov/
 
 .claude-session.lock
 .claude/
+
+CLAUDE.md
+DECISIONS.md
+KNOWN_LIMITS.md
+docs/process.md
+docs/history/

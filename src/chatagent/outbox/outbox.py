@@ -28,8 +28,8 @@ follow.
 
 The gap is slept **between** sends within one call, so a single post is never delayed and three
 posts are paced twice. A delivery resumed after a failure does not re-pace against the last send
-of the previous call, because nothing here remembers when that was; ``KNOWN_LIMITS.md`` carries the
-row.
+of the previous call, because nothing here remembers when that was; the known-limits note
+carries the row.
 """
 
 from dataclasses import dataclass

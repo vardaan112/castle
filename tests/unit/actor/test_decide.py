@@ -4592,7 +4592,7 @@ def test_a_stop_phrase_from_a_member_who_owes_an_answer_leaves_the_question_open
     """Rule 2 cancels rather than answers, so the question is still outstanding afterwards.
 
     The notice therefore reaches her a whole window after she said she was done, which is the
-    cost of rule 2 running before rule 3; ``KNOWN_LIMITS.md`` carries the row.
+    cost of rule 2 running before rule 3; the known-limits note carries the row.
     """
     chat = chat_with_an_open_question()
 

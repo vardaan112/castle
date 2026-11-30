@@ -126,7 +126,7 @@ def quiet_the_provider_logger() -> None:
     """Stop the provider SDK logging whole request bodies, the model's thinking included.
 
     `anthropic._base_client` logs at DEBUG, and nothing inside the adapter can prevent it, which
-    `KNOWN_LIMITS.md` records. The composition root is the one place entitled to set a library's
+    the known-limits note records. The composition root is the one place entitled to set a library's
     level, so it is set here rather than left to whoever runs the process.
     """
     provider_logger = logging.getLogger(PROVIDER_LOG_NAME)

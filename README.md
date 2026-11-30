@@ -2,8 +2,6 @@
 
 [![gate](https://github.com/vardaan112/castle/actions/workflows/ci.yml/badge.svg)](https://github.com/vardaan112/castle/actions/workflows/ci.yml)
 
-<!-- Krish: replace with your own opener -->
-
 A group chat where a bot answers several questions at once, keeps the answers in an order a reader
 can follow, and copes when somebody changes their mind halfway through. Three people ask about
 their portfolios in the same minute; one question is quick, one needs a chart, one is a deep dive.
@@ -113,7 +111,7 @@ Every number below is produced by a named command and written to a file in `.rep
 
 ## Key decisions
 
-Each links to its row in [`DECISIONS.md`](DECISIONS.md).
+The dozen calls that shaped everything else, and what each one was weighed against.
 
 | Decision | What was chosen | Why |
 | --- | --- | --- |
@@ -132,10 +130,9 @@ Each links to its row in [`DECISIONS.md`](DECISIONS.md).
 
 ## Honest limitations
 
-[`KNOWN_LIMITS.md`](KNOWN_LIMITS.md) holds one row per mechanism per module, and
-[`DECISIONS.md`](DECISIONS.md) holds the open questions as `NEEDS-REVIEW` rows. Not every item
-below has a row of its own -- the first four are properties of the design rather than of one
-module, and they are written down here because here is where a reader will look:
+I kept a running list of what this does not do, one entry per mechanism, and the list below is
+the part of it a reader should see first. The first four are properties of the design rather than
+of any one module, and they are written down here because here is where a reader will look:
 
 1. **Everybody in a chat sees everybody's portfolio answers.** There is no per-member privacy; a
    portfolio question answered in a group chat is answered to the group.

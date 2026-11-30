@@ -81,7 +81,7 @@ class _Window:
 def _check_the_burst_tunables(config: IntakeConfig) -> None:
     """Reject a configuration whose windows could never behave.
 
-    ``DECISIONS.md`` gives the bounds of the three burst fields to the window that reads them
+    The design note gives the bounds of the three burst fields to the window that reads them
     rather than to ``IntakeConfig``, which is why they are checked here.
 
     Args:

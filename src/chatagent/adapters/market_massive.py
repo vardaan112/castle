@@ -1,6 +1,6 @@
 """The Massive market adapter: real quotes, history, fundamentals and ETF holdings over HTTP.
 
-Massive is the renamed Polygon.io and `api.polygon.io` still answers, which `DECISIONS.md`
+Massive is the renamed Polygon.io and `api.polygon.io` still answers, which the design note
 records with the probes that confirmed it. The key travels in an `Authorization: Bearer` header,
 never in a URL, so nothing a client or a proxy logs can carry it.
 
@@ -12,7 +12,7 @@ on that field answer 400, so the adapter walks back from `as_of` to the most rec
 endpoint will answer for.
 
 Massive documents no status codes and no `Retry-After`, so the mapping here is from observation
-plus defensive handling, and `DECISIONS.md` says which part is which.
+plus defensive handling, and the design note says which part is which.
 """
 
 from __future__ import annotations
@@ -471,7 +471,7 @@ def _ticker_the_domain_accepts(raw: str) -> str | None:
     Real constituent lists carry share-class rows written with a space, such as `BF B` for
     Brown-Forman's B shares, and `normalised_ticker` refuses a space. Found live against SPY: the
     first such row raised out of the whole call, so one odd line cost the other five hundred
-    holdings. Skipping it loses that row and keeps the rest, which `KNOWN_LIMITS.md` records.
+    holdings. Skipping it loses that row and keeps the rest, which the known-limits note records.
 
     Args:
         raw: The symbol as the source wrote it.

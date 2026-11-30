@@ -374,7 +374,7 @@ class ActorRegistry:
         **Whether a chat still has a writer is asked of this registry, not of the actor.** The
         actor records its failure a moment before its loop ends, and the loop ending is what
         releases the chat, so the one message that can arrive inside that moment is queued to a
-        loop that will never read it. ``KNOWN_LIMITS.md`` carries the row.
+        loop that will never read it. The known-limits note carries the row.
 
         Args:
             message: The message the platform delivered.

@@ -263,7 +263,7 @@ The alternative is never acking the early message at all, which is worse: the me
 would get nothing. So the break is counted and reported rather than treated as a defect, and it is
 not hidden by weakening the check: the ordinary simulation still runs invariant 5 unchanged.
 
-`DECISIONS.md` carries the question of whether the spec's rule needs the caveat.
+The design note carries the question of whether the spec's rule needs the caveat.
 """
 
 RESTART_ID_OFFSET = 1_000_000

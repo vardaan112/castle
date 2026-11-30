@@ -216,7 +216,7 @@ def scripted_state(
     """Return the state these four indexes add up to, with the requests taken as the arrival order.
 
     The defaults carry no values at all, so each test names only the index its own rule turns on.
-    The no-default rule in ``CLAUDE.md`` is about ``tests/builders.py``, whose job is to stop
+    The no-default rule in the conventions note is about ``tests/builders.py``, whose job is to stop
     several files disagreeing about one model's field list; this helper lives in the only file
     that calls it.
     """

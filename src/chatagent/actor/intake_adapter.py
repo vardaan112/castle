@@ -8,7 +8,7 @@ it leaves a member's amendment quietly becoming a new question with nothing in t
 
 ``attempts`` is still dropped, because nothing reads it: the retry count the actor fences on is its
 own, counted from ``WorkerStarted``, and the runner's is about model calls inside one resolution.
-``KNOWN_LIMITS.md`` carries that.
+The known-limits note carries that.
 """
 
 from chatagent.actor.inputs import IntakeResolved

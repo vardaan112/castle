@@ -4,7 +4,7 @@
 debouncer. This module plays the whole process instead: messages go in through the gateway and the
 registry's router is what finds them, so a scenario here exercises the window's timers, the
 round-robin over chats and one registry's shutdown. Both runners stay, for the reason
-``DECISIONS.md`` records.
+the design note records.
 
 A rendered run is one ``render_run`` block per chat, so the single-chat format a reader already
 knows is the format here too, and a golden is compared and rewritten exactly as ``runner.py``'s

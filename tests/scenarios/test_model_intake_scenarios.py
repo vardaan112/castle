@@ -191,7 +191,7 @@ rather than going quiet, and the runner has recorded that it fell back. The scri
 ``chatter`` on purpose: had the budget not run out, the chat would have stayed silent, so the
 question being answered at all is the fallback and nothing else.
 What it does not show: the ledger telling a fallback apart from a low-confidence ``new`` the model
-chose, which it cannot; ``KNOWN_LIMITS.md`` carries that row.
+chose, which it cannot; the known-limits note carries that row.
 """
 
 CLARIFY_THEN_ANSWER = ModelScenario(
@@ -394,7 +394,7 @@ async def test_every_decision_in_these_scenarios_came_from_the_model() -> None:
 
     A decision the model answered is recorded with its call id, which is what makes
     ``IntakeDecided.source`` say ``model``; a fallback has no answer and so records neither, and a
-    clarification records no decision at all, which ``KNOWN_LIMITS.md`` carries a row for.
+    clarification records no decision at all, which the known-limits note carries a row for.
     """
     for one_scenario in EVERY_SCENARIO:
         run = await run_model_scenario(one_scenario)

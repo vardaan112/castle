@@ -101,7 +101,7 @@ TARGET_BEARING_KINDS = ("amend", "cancel")
 makes ``_resolved_target`` substitute its hint for ``none``, so a follow-up that replies to a
 request comes back carrying that request as a target it does not target. Scoring that as a miss
 would be measuring a promise the system does not make, and scoring it as a hit would be asserting
-one. It is reported and not counted, and `KNOWN_LIMITS.md` carries the trap.
+one. It is reported and not counted, and the known-limits note carries the trap.
 """
 
 

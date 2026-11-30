@@ -369,7 +369,7 @@ class FakeClock:
         has not yet fired. Once it has, this clock cannot tell a cancellation that came from the
         deadline from one that arrived at the same moment from outside, and reports a timeout; the
         real clock can, because ``asyncio.timeout`` compares the task's cancellation counter.
-        ``KNOWN_LIMITS.md`` carries the row.
+        The known-limits note carries the row.
 
         Args:
             awaitable: The work to wait for. It is cancelled if the deadline passes first.

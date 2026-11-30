@@ -11,8 +11,9 @@ the guards ``plan`` has to hold are unreachable by any legal event log — a REA
 answer key is already pending, a dependency the chat never created — so a state built only from
 events could not exercise them, and a guard with no test is the finding this part is meant to
 avoid. The defaults keep each test naming only the fields its own rule turns on; the no-default
-rule in ``CLAUDE.md`` is about ``tests/builders.py``, whose job is to stop four files disagreeing
-about one model's field list, and these helpers live in the single file that calls them.
+rule in the conventions note is about ``tests/builders.py``, whose job is to stop four files
+disagreeing about one model's field list, and these helpers live in the single file that calls
+them.
 
 The totality and determinism properties at the end do the opposite: they fold the real generators
 in ``tests/histories.py``, so every state they reach is one some event log really produces.

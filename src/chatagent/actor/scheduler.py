@@ -25,7 +25,7 @@ two runs over the same arrivals grant in the same order, which is what lets a se
 
 This lives under ``actor/`` rather than at ``workers/scheduler.py`` where the spec's tree puts it,
 because a scheduler hands the actor a ``SlotGranted`` through an ``InputSink`` and both belong to
-``actor``, which sits above ``workers`` in the import contracts. ``DECISIONS.md`` carries the row.
+``actor``, which sits above ``workers`` in the import contracts. The design note carries the row.
 """
 
 from dataclasses import dataclass

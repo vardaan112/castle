@@ -54,7 +54,7 @@ class Settings(BaseSettings):
 
     `extra` stays `forbid`, which  holds every model in the package to. The
     cost is that a `.env` carrying a variable this program does not know refuses to start, and
-    `KNOWN_LIMITS.md` records it: a person's `.env` is their own file and may hold anything.
+    the known-limits note records it: a person's `.env` is their own file and may hold anything.
     """
 
     mode: RunMode = "fake"

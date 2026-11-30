@@ -309,7 +309,7 @@ def render_transcript(entries: Sequence[TranscriptEntry]) -> str:
     One line per entry, in transcript order, each line beginning with the time of day and the
     platform id so the columns line up. The time carries no date, because a chat log is read as a
     conversation and a date on every line is noise; a run spanning midnight is the one case that
-    reads badly, and `KNOWN_LIMITS.md` records it.
+    reads badly, and the known-limits note records it.
 
     A post or a delivery that quotes another message renders that message's id **and its words**,
     which is what makes the log answer "did the bot answer the question it was asked". A reaction
