@@ -72,7 +72,7 @@ body {
 
 .shell {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 380px;
+  grid-template-columns: minmax(0, 65fr) minmax(0, 35fr);
   gap: var(--gap);
   padding: var(--gap);
   align-items: start;
