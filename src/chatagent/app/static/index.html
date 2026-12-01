@@ -23,6 +23,31 @@
 
     <main class="shell">
       <section class="chat" aria-label="Group chat">
+        <section
+          class="demoScenarios hidden"
+          id="demoScenarios"
+          aria-labelledby="demoScenariosHeading"
+        >
+          <h2 class="demoHeading" id="demoScenariosHeading">Demo scenarios</h2>
+          <div
+            class="scenarioRow"
+            id="scenarioButtons"
+            role="group"
+            aria-labelledby="demoScenariosHeading"
+          ></div>
+          <div class="demoFoot">
+            <button
+              type="button"
+              class="ghost"
+              id="resetChat"
+              title="Switches to a fresh empty chat"
+            >
+              Reset chat
+            </button>
+            <p class="demoMessage hidden" id="demoMessage" role="status" aria-live="polite"></p>
+          </div>
+        </section>
+
         <div class="who">
           <span class="whoLabel" id="senderLabel">Speaking as</span>
           <div class="whoButtons" role="group" aria-labelledby="senderLabel" id="userSwitcher"></div>

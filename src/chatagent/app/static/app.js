@@ -18,10 +18,15 @@ const ACK_EMOJI = "\u{1F440}";
 const CANCEL_EMOJI = "\u{1F44C}";
 const BOT_NAME = "Rook";
 const PAYLOAD_FIELDS_SHOWN_ALREADY = ["chat_id", "request_id", "version", "type"];
+const SCENARIOS_PATH = "/api/demo/scenarios";
+const SCENARIO_RUN_PREFIX = "/api/demo/run/";
+const RESET_PATH = "/api/demo/reset";
 
 const state = {
   sender: null,
   users: [],
+  scenarios: [],
+  demoBusy: false,
   feedAfter: 0,
   eventsAfter: 0,
   replyTo: null,
@@ -531,6 +536,179 @@ function renderControls(controls) {
   }
 }
 
+async function postForDemo(path) {
+  const answered = await fetch(path, { method: "POST", headers: { Accept: "application/json" } });
+  let body = null;
+  try {
+    body = await answered.json();
+  } catch {
+    body = null;
+  }
+  const outcome = { ok: answered.ok, status: answered.status, body: body };
+  return outcome;
+}
+
+function demoFailureText(outcome) {
+  const body = outcome.body;
+  if (body !== null && typeof body === "object") {
+    const detail = body.detail;
+    if (typeof detail === "string" && detail !== "") {
+      return detail;
+    }
+  }
+  const generic = "The server answered " + outcome.status + ".";
+  return generic;
+}
+
+async function askForDemoChat(path) {
+  let outcome = null;
+  try {
+    outcome = await postForDemo(path);
+  } catch (failure) {
+    console.error("[rook] demo request failed", failure);
+    const unreachable = { chatId: null, message: "Could not reach the server." };
+    return unreachable;
+  }
+
+  if (!outcome.ok) {
+    const refused = { chatId: null, message: demoFailureText(outcome) };
+    return refused;
+  }
+
+  const body = outcome.body;
+  let chatId = null;
+  if (body !== null && typeof body === "object") {
+    const given = body.chat_id;
+    if (typeof given === "string" && given !== "") {
+      chatId = given;
+    }
+  }
+
+  if (chatId === null) {
+    const nameless = { chatId: null, message: "The server did not name a chat to watch." };
+    return nameless;
+  }
+
+  const started = { chatId: chatId, message: "" };
+  return started;
+}
+
+function showDemoMessage(text) {
+  const holder = el("demoMessage");
+  holder.textContent = text;
+  holder.classList.remove("hidden");
+}
+
+function clearDemoMessage() {
+  const holder = el("demoMessage");
+  holder.textContent = "";
+  holder.classList.add("hidden");
+}
+
+function setDemoButtonsDisabled(disabled) {
+  const buttons = el("demoScenarios").querySelectorAll("button");
+  for (const one of buttons) {
+    one.disabled = disabled;
+  }
+}
+
+function beginDemoRun(button) {
+  state.demoBusy = true;
+  clearDemoMessage();
+  setDemoButtonsDisabled(true);
+  button.classList.add("busy");
+  button.setAttribute("aria-busy", "true");
+}
+
+function endDemoRun(button) {
+  button.classList.remove("busy");
+  button.removeAttribute("aria-busy");
+  setDemoButtonsDisabled(false);
+  state.demoBusy = false;
+}
+
+function switchToChat(chatId) {
+  const target = new URL(window.location.href);
+  target.searchParams.set("chat", chatId);
+  window.location.assign(target.toString());
+}
+
+async function runDemo(path, button) {
+  if (state.demoBusy) {
+    return;
+  }
+  beginDemoRun(button);
+  const answer = await askForDemoChat(path);
+  if (answer.chatId === null) {
+    endDemoRun(button);
+    showDemoMessage(answer.message);
+    return;
+  }
+  switchToChat(answer.chatId);
+}
+
+function buildScenarioButton(scenario) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "scenarioButton";
+  button.dataset.scenario = scenario.name;
+
+  let labelled = scenario.name;
+  if (typeof scenario.label === "string" && scenario.label !== "") {
+    labelled = scenario.label;
+  }
+  button.textContent = labelled;
+
+  let described = "";
+  if (typeof scenario.description === "string") {
+    described = scenario.description;
+  }
+  button.title = described;
+
+  if (typeof scenario.point_at === "string") {
+    button.dataset.pointAt = scenario.point_at;
+  }
+
+  const path = SCENARIO_RUN_PREFIX + encodeURIComponent(scenario.name);
+  button.addEventListener("click", function () {
+    runDemo(path, button);
+  });
+  return button;
+}
+
+function renderScenarioButtons() {
+  const holder = el("scenarioButtons");
+  holder.replaceChildren();
+  for (const one of state.scenarios) {
+    holder.append(buildScenarioButton(one));
+  }
+}
+
+async function loadScenarios() {
+  const panel = el("demoScenarios");
+  let page = null;
+  try {
+    page = await getJson(SCENARIOS_PATH);
+  } catch {
+    panel.classList.add("hidden");
+    return;
+  }
+
+  let given = [];
+  if (page !== null && Array.isArray(page.scenarios)) {
+    given = page.scenarios;
+  }
+
+  if (given.length === 0) {
+    panel.classList.add("hidden");
+    return;
+  }
+
+  state.scenarios = given;
+  renderScenarioButtons();
+  panel.classList.remove("hidden");
+}
+
 function renderLiveSystem() {
   const folded = foldEvents(state.eventRows);
 
@@ -648,6 +826,11 @@ function wire() {
     renderUsers();
   });
 
+  const reset = el("resetChat");
+  reset.addEventListener("click", function () {
+    runDemo(RESET_PATH, reset);
+  });
+
   el("panelToggle").addEventListener("click", function () {
     const shell = document.querySelector(".shell");
     const hidden = shell.classList.toggle("panelHidden");
@@ -673,6 +856,7 @@ async function start() {
     state.sender = state.users[0];
   }
   renderUsers();
+  await loadScenarios();
   renderControls(await getJson("/controls"));
   renderLiveSystem();
   poll();

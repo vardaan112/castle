@@ -96,9 +96,90 @@ body {
 
 .chat {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
   height: calc(100vh - 54px - (var(--gap) * 2));
   overflow: hidden;
+}
+
+.chat > .demoScenarios {
+  grid-row: 1;
+}
+
+.chat > .who {
+  grid-row: 2;
+}
+
+.chat > .transcript {
+  grid-row: 3;
+}
+
+.chat > .composer {
+  grid-row: 4;
+}
+
+.demoScenarios {
+  padding: 10px 16px 12px;
+  border-bottom: 1px solid var(--line);
+  max-width: 852px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.demoHeading {
+  margin: 0 0 7px;
+  font-size: 13px;
+  letter-spacing: 0.01em;
+  color: var(--inkSoft);
+  font-weight: 560;
+}
+
+.scenarioRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 148px;
+  overflow-y: auto;
+}
+
+.scenarioButton {
+  padding: 4px 9px;
+  font-size: 12.5px;
+  color: var(--inkSoft);
+  white-space: nowrap;
+}
+
+.scenarioButton:hover {
+  background: var(--accentSoft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.demoFoot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.demoScenarios button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.demoScenarios button.busy,
+.demoScenarios button.busy:disabled {
+  background: var(--accentSoft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 560;
+  opacity: 1;
+}
+
+.demoMessage {
+  margin: 0;
+  font-size: 12px;
+  color: var(--dead);
 }
 
 .who {
