@@ -1,0 +1,52 @@
+{
+  "name": "waits-on-someone-else",
+  "label": "Waits on someone else",
+  "description": "Alice's follow-up in Bob's thread waits for Bob's long answer first.",
+  "point_at": "Live requests: alice sits WAITING while bob's question runs, and her lane says it waits on his. RequestUnblocked lands only after bob's answer is confirmed, WorkerStarted for alice comes after that, and her answer posts last.",
+  "users": ["alice", "bob"],
+  "messages": [
+    {
+      "at_ms": 0,
+      "sender": "bob",
+      "text": "@rook how did NVDA do over the last 5 years?",
+      "label": "bobs",
+      "decide_as": {"cost_class": "deep"}
+    },
+    {
+      "at_ms": 2000,
+      "sender": "alice",
+      "text": "@rook how does that compare to AMD over the same period?",
+      "label": "alices",
+      "reply_to": "bobs",
+      "decide_as": {
+        "cost_class": "medium",
+        "depends_on_text": "@rook how did NVDA do over the last 5 years?"
+      }
+    }
+  ],
+  "workers": [
+    {
+      "question": "@rook how did NVDA do over the last 5 years?",
+      "seconds": 20.0,
+      "answer": "NVDA has gone from about $206 to about $1,278 over the five years, a little over six times over. It is down about 0.7% today, which barely registers on that scale."
+    },
+    {
+      "question": "@rook how does that compare to AMD over the same period?",
+      "seconds": 5.0,
+      "answer": "AMD went from about $15 to about $72 over the same five years, about four and a half times over. A real climb, but the slower of the two."
+    }
+  ],
+  "pinned_speed": 0.25,
+  "expect": {
+    "posts": 4,
+    "events": [
+      "RequestCreated",
+      "FastTakeReady",
+      "RequestUnblocked",
+      "WorkerStarted",
+      "ResultReady",
+      "PostConfirmed"
+    ],
+    "absent_events": ["RequestAmended", "RequestCancelled", "AmendRejected"]
+  }
+}

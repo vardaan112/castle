@@ -3536,6 +3536,117 @@ def build_chain_of_two(target: RequestState) -> ChatState:
     return state
 
 
+def build_cross_member_chain() -> list[Event]:
+    """Return the log of a chat where one member's question waits on another member's.
+
+    `build_request` hardwires one requester, and the point here is two different ones, so the
+    pair is built through the shared builder instead. The parent is driven to RUNNING, which is
+    where a quick take can happen at all.
+
+    Returns:
+        The events, with the parent RUNNING and the child WAITING on it.
+    """
+    events = ingest_many(2)
+
+    parent = make_request(
+        request_id="r-parent",
+        chat_id=CHAT_ID,
+        requester="bob",
+        origin_message_id="m-0",
+        seq=0,
+        revision=1,
+        spec=build_spec(),
+        state=RequestState.QUEUED,
+        depends_on=frozenset(),
+        replaces=None,
+        posted_revision=None,
+        active_workers=frozenset(),
+    )
+
+    events.append(build_request_created(3, parent))
+
+    child = make_request(
+        request_id="r-child",
+        chat_id=CHAT_ID,
+        requester="alice",
+        origin_message_id="m-1",
+        seq=1,
+        revision=1,
+        spec=build_spec(),
+        state=RequestState.WAITING,
+        depends_on=frozenset({"r-parent"}),
+        replaces=None,
+        posted_revision=None,
+        active_workers=frozenset(),
+    )
+
+    events.append(build_request_created(4, child))
+
+    events = drive_request_to(events, "r-parent", RequestState.RUNNING)
+
+    return events
+
+
+def test_a_quick_take_does_not_unblock_another_member_s_waiting_request() -> None:
+    """A holding reply is not an answer, so it must not release whoever is waiting on one.
+
+    This is the rule a demo leans on when one member's follow-up waits on another's long
+    question: the deep request posts a quick take first, and if that counted as finishing, the
+    follow-up would start while the question it builds on was still running. Two things are
+    checked rather than one, because either alone would let it through: the `FastTakeReady`
+    event, and the `fast` post that carries the take to the chat.
+    """
+    events = build_cross_member_chain()
+
+    parent_id = make_request_id("r-parent")
+
+    waiting = folded(events)
+
+    assert unblockable(waiting) == ()
+
+    events.append(build_fast_take_ready(len(events) + 1, request_id="r-parent"))
+
+    after_the_take = folded(events)
+
+    assert unblockable(after_the_take) == ()
+
+    assert after_the_take.requests[parent_id].state == RequestState.RUNNING
+
+    events.append(
+        build_post_intended(
+            len(events) + 1,
+            post_key="r-parent:1:fast",
+            part="fast",
+            request_id="r-parent",
+            revision=1,
+        )
+    )
+
+    after_the_post = folded(events)
+
+    assert unblockable(after_the_post) == (), "a posted quick take released a waiting request"
+
+    assert after_the_post.requests[parent_id].state == RequestState.RUNNING
+
+    events.append(build_result_ready(len(events) + 1, "r-parent"))
+
+    events.append(
+        build_post_intended(
+            len(events) + 1,
+            post_key="p-r-parent",
+            part="full",
+            request_id="r-parent",
+            revision=1,
+        )
+    )
+
+    after_the_answer = folded(events)
+
+    assert after_the_answer.requests[parent_id].state == RequestState.POSTED
+
+    assert unblockable(after_the_answer) == ("r-child",)
+
+
 def test_a_chat_with_nothing_waiting_has_nothing_to_unblock() -> None:
     """``unblockable`` reports, so an empty chat and a busy one with no WAITING both report none."""
     assert unblockable(empty(make_chat_id(CHAT_ID))) == ()

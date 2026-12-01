@@ -9,6 +9,7 @@ from chatagent.demo.scenario import DemoScenario, ScenarioWorker
 from chatagent.demo.scripts import ScenarioScripts
 from tests.builders import (
     make_demo_scenario,
+    make_scenario_decision,
     make_scenario_expectation,
     make_scenario_failure,
     make_scenario_message,
@@ -37,6 +38,7 @@ def a_scenario(workers: tuple[ScenarioWorker, ...], clarify_with: str | None) ->
         label=None,
         reply_to=None,
         clarify_with=clarify_with,
+        decide_as=None,
     )
 
     expectation = make_scenario_expectation(posts=1, events=(), absent_events=())
@@ -113,6 +115,45 @@ def test_installing_a_second_scenario_forgets_the_first() -> None:
     assert scripts.durations == {ANOTHER_QUESTION: 2.0}
 
     assert scripts.answers == {ANOTHER_QUESTION: "second"}
+
+
+def test_a_scripted_decision_reaches_the_table_the_classifier_reads() -> None:
+    """A line whose decision the scenario overrides is keyed by its own text, like the rest."""
+    decision = make_scenario_decision(cost_class="deep", depends_on_text=None)
+
+    message = make_scenario_message(
+        at_ms=0,
+        sender="alice",
+        text=A_QUESTION,
+        label=None,
+        reply_to=None,
+        clarify_with=None,
+        decide_as=decision,
+    )
+
+    expectation = make_scenario_expectation(posts=1, events=(), absent_events=())
+
+    scenario = make_demo_scenario(
+        name="rush-hour",
+        label="Rush hour",
+        description="Written by a test.",
+        point_at="Nothing.",
+        users=("alice",),
+        messages=(message,),
+        workers=(),
+        pinned_speed=None,
+        expect=expectation,
+    )
+
+    scripts = ScenarioScripts()
+
+    scripts.install(scenario)
+
+    assert scripts.decisions == {A_QUESTION: decision}
+
+    scripts.clear()
+
+    assert scripts.decisions == {}
 
 
 def test_clearing_leaves_an_unscripted_chat() -> None:

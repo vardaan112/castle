@@ -1122,3 +1122,364 @@ def test_a_slow_quick_question_gets_a_holding_reply_then_the_answer(
     )
 
     assert asked in answer_quote, f"the answer quotes {answer_quote!r}, which is not the question"
+
+
+WAITS_ON_SOMEONE_ELSE_HOVER = "Alice's follow-up in Bob's thread waits for Bob's long answer first."
+"""What the scenario table promises the button says when a presenter hovers it."""
+
+
+def events_for_request(page: Page, kind: str, request_id: str) -> Locator:
+    """Return the log lines of one kind that belong to one named request.
+
+    Every line the log draws for an event that carries a request hangs that request's id off the
+    line as its hover title, which is the only place the page says whose event a line is. Reading
+    it is how a test tells two members' requests apart when both produce the same kinds of event.
+
+    Args:
+        page: The browser page.
+        kind: The event type's name, as the log prints it.
+        request_id: The request whose lines to keep.
+
+    Returns:
+        That request's lines of that kind.
+    """
+    found = page.locator(f'#events li[title="{request_id}"]', has_text=kind)
+
+    return found
+
+
+def versions_for_request(page: Page, kind: str, request_id: str) -> list[int]:
+    """Return the versions one request's events of one kind were logged at, oldest first.
+
+    The log is drawn in the order the chat applied the events, so the list climbs: its first
+    entry is that request's earliest event of the kind and its last entry the latest.
+
+    Args:
+        page: The browser page.
+        kind: The event type's name.
+        request_id: The request to read.
+
+    Returns:
+        One version per matching line.
+    """
+    logged = events_for_request(page, kind, request_id)
+
+    total = logged.count()
+
+    collected: list[int] = []
+
+    position = 0
+
+    while position < total:
+        chip = logged.nth(position).locator(".version")
+
+        printed = chip.inner_text()
+
+        version = int(printed)
+
+        collected.append(version)
+
+        position = position + 1
+
+    return collected
+
+
+def versions_of_kind(page: Page, kind: str) -> list[int]:
+    """Return the versions every event of one kind was logged at, whoever it belongs to.
+
+    Args:
+        page: The browser page.
+        kind: The event type's name.
+
+    Returns:
+        One version per line of that kind, oldest first.
+    """
+    logged = events_named(page, kind)
+
+    total = logged.count()
+
+    collected: list[int] = []
+
+    position = 0
+
+    while position < total:
+        version = version_of_event(page, kind, position)
+
+        collected.append(version)
+
+        position = position + 1
+
+    return collected
+
+
+def how_many_below(versions: list[int], limit: int) -> int:
+    """Count the versions that come before one other version.
+
+    Args:
+        versions: The versions to count.
+        limit: The version to count below.
+
+    Returns:
+        How many of them are lower than the limit.
+    """
+    counted = 0
+
+    for one_version in versions:
+        if one_version < limit:
+            counted = counted + 1
+
+    return counted
+
+
+def test_waits_on_someone_else_holds_her_question_until_his_answer_is_confirmed(
+    page: Page, live_server: str
+) -> None:
+    """Alice's question in bob's thread is her own question, and it waits for his answer to land.
+
+    The wait is read off the versions the log prints rather than off the clock: no worker may
+    start for her request until every post his request intended has been confirmed. The
+    transcript carries the rest - both acks in asking order, his holding line and his answer
+    before hers, and her answer last, quoting her own question rather than his.
+    """
+    open_demo(page, live_server, "demo-waits-on-someone-else")
+
+    start_scenario(page, "waits-on-someone-else", "Waits on someone else")
+
+    button = page.locator('#demoScenarios .scenarioButton[data-scenario="waits-on-someone-else"]')
+
+    expect(
+        button, "the button's hover text is not the one the scenario table promises"
+    ).to_have_attribute("title", WAITS_ON_SOMEONE_ELSE_HOVER)
+
+    wait_for_member_lines(page, 2)
+
+    blocked_while_he_runs = page.locator(
+        "#requestRows"
+        ':has(tr:has(.state.RUNNING):has(td:text-is("bob")))'
+        ':has(tr:has(.state.WAITING):has(td:text-is("alice")))'
+    )
+
+    expect(
+        blocked_while_he_runs,
+        "alice's request was never WAITING while bob's was still RUNNING, so nothing held her back",
+    ).to_have_count(1, timeout=SCENARIO_TIMEOUT_MS)
+
+    wait_until_quiet(page)
+
+    expect(
+        events_named(page, "RequestCreated"),
+        "bob's question and alice's reply did not make exactly two requests",
+    ).to_have_count(2)
+
+    expect(
+        events_named(page, "RequestAmended"),
+        "alice's reply in bob's thread was taken as an edit of his question",
+    ).to_have_count(0)
+
+    expect(
+        events_named(page, "IntakeDecided").nth(1).locator(".eventNote"),
+        "alice's reply was not classified as a new question of her own",
+    ).to_contain_text("kind=new")
+
+    expect(lanes(page), "the two questions did not draw two lanes").to_have_count(2)
+
+    expect(
+        lanes(page).nth(0).locator(".laneWho"), "the first lane does not belong to bob"
+    ).to_contain_text("bob")
+
+    expect(
+        lanes(page).nth(1).locator(".laneWho"), "the second lane does not belong to alice"
+    ).to_contain_text("alice")
+
+    expect(
+        lanes(page).nth(0).locator(".laneRevision"),
+        "bob's request moved off revision 1, so her reply edited his question",
+    ).to_contain_text("rev 1")
+
+    his_request = lanes(page).nth(0).get_attribute("data-request-id")
+
+    her_request = lanes(page).nth(1).get_attribute("data-request-id")
+
+    assert his_request is not None, "the first lane names no request"
+
+    assert her_request is not None, "the second lane names no request"
+
+    expect(lanes(page).nth(1), "her question does not say it depends on his").to_have_attribute(
+        "data-depends-on", his_request
+    )
+
+    expect(member_turns(page).nth(0).locator(".sender"), "bob did not ask first").to_have_text(
+        "bob"
+    )
+
+    expect(member_turns(page).nth(1).locator(".sender"), "alice did not ask second").to_have_text(
+        "alice"
+    )
+
+    expect(
+        member_turns(page).nth(0).locator(".reaction"),
+        "bob's question was never acknowledged",
+    ).to_have_count(1)
+
+    expect(
+        member_turns(page).nth(1).locator(".reaction"),
+        "alice's question was never acknowledged",
+    ).to_have_count(1)
+
+    asked_by_him = body_text(member_turns(page).nth(0))
+
+    asked_by_her = body_text(member_turns(page).nth(1))
+
+    her_quote = quote_text(member_turns(page).nth(1))
+
+    assert asked_by_him in her_quote, (
+        f"alice's question quotes {her_quote!r}, so she did not reply in bob's thread"
+    )
+
+    expect(
+        bot_turns(page).first, "bob's deep question got no holding reply before anything else"
+    ).to_have_class(MARKED_STATUS)
+
+    expect(
+        bot_turns(page).last, "a holding line was posted after the last answer"
+    ).not_to_have_class(MARKED_STATUS)
+
+    expect(answers(page), "both questions did not both get an answer").to_have_count(2)
+
+    expect(
+        posted_parts(page, "full"), "the two requests did not post one answer each"
+    ).to_have_count(2)
+
+    first_answer_quote = quote_text(answers(page).nth(0))
+
+    last_answer_quote = quote_text(bot_turns(page).last)
+
+    assert asked_by_him in first_answer_quote, (
+        f"the first answer quotes {first_answer_quote!r}, which is not bob's question"
+    )
+
+    assert asked_by_her in last_answer_quote, (
+        f"the last post quotes {last_answer_quote!r}, so alice's answer did not come last"
+    )
+
+    assert asked_by_him not in last_answer_quote, (
+        f"alice's answer quotes {last_answer_quote!r}, which is bob's question rather than hers"
+    )
+
+    expect(
+        events_for_request(page, "RequestCreated", her_request),
+        "alice's question was not created exactly once",
+    ).to_have_count(1)
+
+    expect(
+        events_for_request(page, "ResultReady", his_request),
+        "bob's question did not produce exactly one answer",
+    ).to_have_count(1)
+
+    expect(
+        events_for_request(page, "RequestUnblocked", her_request),
+        "alice's question was not unblocked exactly once",
+    ).to_have_count(1)
+
+    expect(
+        events_for_request(page, "WorkerStarted", her_request),
+        "alice's question did not run exactly one worker",
+    ).to_have_count(1)
+
+    expect(
+        events_for_request(page, "ResultReady", her_request),
+        "alice's question did not produce exactly one answer",
+    ).to_have_count(1)
+
+    her_created_at = versions_for_request(page, "RequestCreated", her_request)[0]
+
+    his_result_ready_at = versions_for_request(page, "ResultReady", his_request)[0]
+
+    her_unblocked_at = versions_for_request(page, "RequestUnblocked", her_request)[0]
+
+    her_worker_started_at = versions_for_request(page, "WorkerStarted", her_request)[0]
+
+    her_result_ready_at = versions_for_request(page, "ResultReady", her_request)[0]
+
+    his_post_versions = versions_for_request(page, "PostIntended", his_request)
+
+    her_post_versions = versions_for_request(page, "PostIntended", her_request)
+
+    assert len(his_post_versions) > 1, (
+        "bob's request posted fewer than two things, so it has no holding reply and no answer"
+    )
+
+    assert len(her_post_versions) > 1, (
+        "alice's request posted fewer than two things, so it has no acknowledgement and no answer"
+    )
+
+    his_ack_at = his_post_versions[0]
+
+    her_ack_at = her_post_versions[0]
+
+    his_answer_posted_at = his_post_versions[len(his_post_versions) - 1]
+
+    her_answer_posted_at = her_post_versions[len(her_post_versions) - 1]
+
+    assert his_ack_at < her_ack_at, (
+        f"alice's question was acknowledged at version {her_ack_at} and bob's at {his_ack_at}, so "
+        "they were not acknowledged in the order they were asked"
+    )
+
+    assert her_ack_at < his_result_ready_at, (
+        f"alice's question was acknowledged at version {her_ack_at}, after bob's answer was ready "
+        f"at {his_result_ready_at}, so she was left waiting without a sign it had been heard"
+    )
+
+    assert her_created_at < his_result_ready_at, (
+        f"alice's question was created at version {her_created_at}, after bob's answer was ready "
+        f"at {his_result_ready_at}, so she never waited on anything"
+    )
+
+    assert his_result_ready_at < his_answer_posted_at, (
+        f"bob's last post was intended at version {his_answer_posted_at}, before his answer was "
+        f"ready at {his_result_ready_at}"
+    )
+
+    assert his_answer_posted_at < her_unblocked_at, (
+        f"alice's question was unblocked at version {her_unblocked_at}, before bob's answer was "
+        f"even intended at {his_answer_posted_at}"
+    )
+
+    assert her_unblocked_at < her_worker_started_at, (
+        f"alice's worker started at version {her_worker_started_at}, before her question was "
+        f"unblocked at {her_unblocked_at}"
+    )
+
+    assert her_worker_started_at < her_result_ready_at, (
+        f"alice's answer was ready at version {her_result_ready_at}, before her worker started at "
+        f"{her_worker_started_at}"
+    )
+
+    assert her_result_ready_at < her_answer_posted_at, (
+        f"alice's answer was intended at version {her_answer_posted_at}, before it was ready at "
+        f"{her_result_ready_at}"
+    )
+
+    her_workers_before_his_answer = how_many_below(
+        versions_for_request(page, "WorkerStarted", her_request), his_answer_posted_at
+    )
+
+    assert her_workers_before_his_answer == 0, (
+        f"{her_workers_before_his_answer} worker(s) started for alice's question before bob's "
+        f"answer was intended at version {his_answer_posted_at}, so she was never held"
+    )
+
+    intended_before_she_ran = how_many_below(
+        versions_of_kind(page, "PostIntended"), her_worker_started_at
+    )
+
+    confirmed_before_she_ran = how_many_below(
+        versions_of_kind(page, "PostConfirmed"), her_worker_started_at
+    )
+
+    assert confirmed_before_she_ran == intended_before_she_ran, (
+        f"{intended_before_she_ran} posts had been intended by version {her_worker_started_at}, "
+        f"when alice's worker started, but only {confirmed_before_she_ran} had been confirmed, so "
+        "bob's answer was still unconfirmed when she was released"
+    )

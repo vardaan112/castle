@@ -367,7 +367,7 @@ def build_collaborators(
     if settings.mode == "fake":
         oracle = OracleIntake(ids, NO_NOISE, None)
 
-        fake_intake = ScenarioIntake(oracle, scripts.clarifications)
+        fake_intake = ScenarioIntake(oracle, scripts.clarifications, scripts.decisions)
 
         fake_workers = FakeWorkerRunner(
             clock,

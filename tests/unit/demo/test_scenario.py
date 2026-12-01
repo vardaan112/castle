@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from chatagent.demo.scenario import DemoScenario, ScenarioMessage, event_type_names
 from tests.builders import (
     make_demo_scenario,
+    make_scenario_decision,
     make_scenario_expectation,
     make_scenario_message,
 )
@@ -43,6 +44,7 @@ def a_message(
         label=label,
         reply_to=reply_to,
         clarify_with=None,
+        decide_as=None,
     )
 
     return message
@@ -170,3 +172,64 @@ def test_the_event_names_come_from_the_event_classes() -> None:
     assert "ClarificationAsked" in names
 
     assert "EventBase" not in names
+
+
+def test_a_scripted_dependency_must_name_a_line_somebody_said() -> None:
+    """A scenario cannot wait on words no line carries: nothing would ever unblock it."""
+    asking = a_message(0, "bob", "how did NVDA do over the last 5 years?")
+
+    waiting_on_nothing = make_scenario_message(
+        at_ms=900,
+        sender="alice",
+        text="how does that compare to AMD?",
+        label=None,
+        reply_to=None,
+        clarify_with=None,
+        decide_as=make_scenario_decision(cost_class=None, depends_on_text="a line nobody said"),
+    )
+
+    with pytest.raises(ValidationError, match="which no earlier line says"):
+        a_scenario((asking, waiting_on_nothing))
+
+
+def test_a_scripted_dependency_may_not_name_a_line_below_it() -> None:
+    """The line waited on has to have become a request already, so it must come first."""
+    waiting_early = make_scenario_message(
+        at_ms=0,
+        sender="alice",
+        text="how does that compare to AMD?",
+        label=None,
+        reply_to=None,
+        clarify_with=None,
+        decide_as=make_scenario_decision(
+            cost_class=None, depends_on_text="how did NVDA do over the last 5 years?"
+        ),
+    )
+
+    asking_later = a_message(900, "bob", "how did NVDA do over the last 5 years?")
+
+    with pytest.raises(ValidationError, match="which no earlier line says"):
+        a_scenario((waiting_early, asking_later))
+
+
+def test_a_scripted_dependency_on_an_earlier_line_is_accepted() -> None:
+    """The shape the one cross-member scenario needs, accepted as written."""
+    asking = a_message(0, "bob", "how did NVDA do over the last 5 years?")
+
+    waiting = make_scenario_message(
+        at_ms=2000,
+        sender="alice",
+        text="how does that compare to AMD?",
+        label=None,
+        reply_to=None,
+        clarify_with=None,
+        decide_as=make_scenario_decision(
+            cost_class="medium", depends_on_text="how did NVDA do over the last 5 years?"
+        ),
+    )
+
+    scenario = a_scenario((asking, waiting))
+
+    assert scenario.messages[1].decide_as is not None
+
+    assert scenario.messages[1].decide_as.cost_class == "medium"

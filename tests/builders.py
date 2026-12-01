@@ -47,6 +47,7 @@ from pydantic import JsonValue
 from chatagent.adapters.model_recorded import ErrorRecord, RecordedCall
 from chatagent.demo.scenario import (
     DemoScenario,
+    ScenarioDecision,
     ScenarioExpectation,
     ScenarioFailure,
     ScenarioMessage,
@@ -1503,6 +1504,20 @@ def make_tool_call_record(
     return record
 
 
+def make_scenario_decision(
+    *, cost_class: str | None, depends_on_text: str | None
+) -> ScenarioDecision:
+    """Return what a scenario overlays on the classifier's answer for one line."""
+    arguments: dict[str, Any] = {
+        "cost_class": cost_class,
+        "depends_on_text": depends_on_text,
+    }
+
+    decision = ScenarioDecision(**arguments)
+
+    return decision
+
+
 def make_scenario_message(
     *,
     at_ms: int,
@@ -1511,6 +1526,7 @@ def make_scenario_message(
     label: str | None,
     reply_to: str | None,
     clarify_with: str | None,
+    decide_as: ScenarioDecision | None,
 ) -> ScenarioMessage:
     """Return one line of a scenario."""
     arguments: dict[str, Any] = {
@@ -1520,6 +1536,7 @@ def make_scenario_message(
         "label": label,
         "reply_to": reply_to,
         "clarify_with": clarify_with,
+        "decide_as": decide_as,
     }
 
     message = ScenarioMessage(**arguments)

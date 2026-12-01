@@ -22,6 +22,7 @@ from pydantic import BaseModel
 from chatagent.adapters.model_recorded import ErrorRecord, RecordedCall
 from chatagent.demo.scenario import (
     DemoScenario,
+    ScenarioDecision,
     ScenarioExpectation,
     ScenarioFailure,
     ScenarioMessage,
@@ -107,6 +108,7 @@ from tests.builders import (
     make_request_spec,
     make_returns_input,
     make_returns_result,
+    make_scenario_decision,
     make_scenario_expectation,
     make_scenario_failure,
     make_scenario_message,
@@ -199,6 +201,7 @@ VALUE_BUILDERS: list[tuple[type[BaseModel], ValueBuilder]] = [
     (IntakeDecision, make_intake_decision),
     (DemoScenario, make_demo_scenario),
     (ScenarioMessage, make_scenario_message),
+    (ScenarioDecision, make_scenario_decision),
     (ScenarioWorker, make_scenario_worker),
     (ScenarioFailure, make_scenario_failure),
     (ScenarioExpectation, make_scenario_expectation),

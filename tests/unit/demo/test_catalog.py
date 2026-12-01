@@ -1,4 +1,4 @@
-"""Tests for the catalog: sixteen files, in button order, saying what the catalog says they say.
+"""Tests for the catalog: every file, in button order, saying what the catalog says it says.
 
 The brief fixes both the order of the buttons and their labels, so those two facts are checked
 against the catalog rather than against the files: a file that renamed its own button would
@@ -19,7 +19,7 @@ from chatagent.demo.catalog import (
     scenario_named,
 )
 
-EXPECTED_COUNT = 16
+EXPECTED_COUNT = 17
 
 
 def a_file_body(name: str, label: str) -> str:

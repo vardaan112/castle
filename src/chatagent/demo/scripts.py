@@ -7,14 +7,14 @@ mutable where everything else under `src/` is frozen, and that is the whole reas
 exists rather than a dataclass: the tables are handed out once and written to later.
 """
 
-from chatagent.demo.scenario import DemoScenario
+from chatagent.demo.scenario import DemoScenario, ScenarioDecision
 from chatagent.sim.worker_fake import ScriptedFailure
 
 __all__ = ["ScenarioScripts"]
 
 
 class ScenarioScripts:
-    """The durations, answers, failures and clarifications the running scenario has installed."""
+    """The durations, answers, failures, clarifications and decisions a scenario has installed."""
 
     def __init__(self) -> None:
         """Start with nothing scripted, which is how the page behaves when a person types."""
@@ -26,6 +26,8 @@ class ScenarioScripts:
 
         self.clarifications: dict[str, str] = {}
 
+        self.decisions: dict[str, ScenarioDecision] = {}
+
     def clear(self) -> None:
         """Forget every script, so a chat a person types into behaves like an unscripted one."""
         self.durations.clear()
@@ -35,6 +37,8 @@ class ScenarioScripts:
         self.failures.clear()
 
         self.clarifications.clear()
+
+        self.decisions.clear()
 
     def install(self, scenario: DemoScenario) -> None:
         """Replace every table with this scenario's own.
@@ -65,3 +69,6 @@ class ScenarioScripts:
         for one_message in scenario.messages:
             if one_message.clarify_with is not None:
                 self.clarifications[one_message.text] = one_message.clarify_with
+
+            if one_message.decide_as is not None:
+                self.decisions[one_message.text] = one_message.decide_as

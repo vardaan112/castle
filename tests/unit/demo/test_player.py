@@ -72,6 +72,7 @@ def a_message(
         label=label,
         reply_to=reply_to,
         clarify_with=None,
+        decide_as=None,
     )
 
     return message

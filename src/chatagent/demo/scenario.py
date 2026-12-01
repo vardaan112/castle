@@ -10,10 +10,12 @@ something different at every speed. Worker seconds are virtual and are scaled.
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chatagent.domain.events import EventBase, FailureReason
+from chatagent.domain.requests import CostClass
 
 __all__ = [
     "MAX_SCENARIO_SECONDS",
     "DemoScenario",
+    "ScenarioDecision",
     "ScenarioExpectation",
     "ScenarioFailure",
     "ScenarioMessage",
@@ -60,13 +62,31 @@ class ScenarioFailure(BaseModel):
     retry_after: float | None = Field(default=None, ge=0.0, le=MAX_SCENARIO_SECONDS)
 
 
+class ScenarioDecision(BaseModel):
+    """What a scenario overrides on the classifier's answer for one line.
+
+    The oracle classifies fake mode, and two of the things it concludes are read off the words:
+    a question is deep only when it says "deep dive" or "analysis", and a dependency is only ever
+    on the sender's **own** earlier question. A demo that has to show one member waiting on
+    another cannot be written in words the oracle would read that way, so the scenario says what
+    it needs and the wrapper overlays it on everything else the oracle worked out.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    cost_class: CostClass | None = None
+
+    depends_on_text: str | None = Field(default=None, min_length=1, max_length=400)
+
+
 class ScenarioMessage(BaseModel):
     """One line somebody types, when they type it, and what it is a reply to.
 
     `label` is how a later message points at this one: the player does not know a platform
     message id until it has injected the message, so a file quotes a name it chose itself.
-    `clarify_with` makes intake unsure about this line on purpose, which is the one decision the
-    oracle classifier cannot reach on its own.
+    `clarify_with` makes intake unsure about this line on purpose, and `decide_as` overrides what
+    the classifier concluded about it. Both exist for the same reason: the oracle that classifies
+    fake mode is never unsure, and it never makes one member's question wait on another's.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -82,6 +102,8 @@ class ScenarioMessage(BaseModel):
     reply_to: str | None = Field(default=None, min_length=1, max_length=40)
 
     clarify_with: str | None = Field(default=None, min_length=1, max_length=400)
+
+    decide_as: ScenarioDecision | None = None
 
 
 class ScenarioWorker(BaseModel):
@@ -182,9 +204,12 @@ class DemoScenario(BaseModel):
 
         Raises:
             ValueError: If a message names a sender outside `users`, two messages share a label,
-                a message quotes a label no earlier message carries, or the times go backwards.
+                a message quotes a label no earlier message carries, the times go backwards, or a
+                scripted decision waits on a line no earlier message says.
         """
         seen_labels: set[str] = set()
+
+        seen_texts: set[str] = set()
 
         last_at_ms = -1
 
@@ -222,5 +247,20 @@ class DemoScenario(BaseModel):
                     raise ValueError(label_message)
 
                 seen_labels.add(one_message.label)
+
+            if one_message.decide_as is not None:
+                wanted = one_message.decide_as.depends_on_text
+
+                if wanted is not None:
+                    waits_on_a_line_above = wanted in seen_texts
+
+                    if not waits_on_a_line_above:
+                        waiting_message = (
+                            f"decide_as waits on {wanted!r}, which no earlier line says"
+                        )
+
+                        raise ValueError(waiting_message)
+
+            seen_texts.add(one_message.text)
 
         return self
