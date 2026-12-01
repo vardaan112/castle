@@ -1,0 +1,20 @@
+{
+  "name": "friends-chatting",
+  "label": "Friends chatting",
+  "description": "Alice and carol swap one-liners that are not questions. The bot stays quiet and creates nothing.",
+  "point_at": "The event log: an IntakeDecided with kind=chatter and a ChatterIgnored for every line, an empty live-requests table, and not one post.",
+  "users": ["alice", "carol"],
+  "messages": [
+    {"at_ms": 0, "sender": "alice", "text": "morning all", "label": "hello"},
+    {"at_ms": 900, "sender": "carol", "text": "same here", "label": "agree"},
+    {"at_ms": 1800, "sender": "alice", "text": "nice one", "label": "nice"},
+    {"at_ms": 2700, "sender": "carol", "text": "ha", "label": "laugh"},
+    {"at_ms": 3600, "sender": "alice", "text": "brb", "label": "away"}
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 0,
+    "events": ["MessageReceived", "BurstCollected", "IntakeDecided", "ChatterIgnored"],
+    "absent_events": ["RequestCreated", "WorkerStarted", "PostIntended", "PostConfirmed"]
+  }
+}

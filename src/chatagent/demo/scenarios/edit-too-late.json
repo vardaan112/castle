@@ -1,0 +1,29 @@
+{
+  "name": "edit-too-late",
+  "label": "Edit too late",
+  "description": "Bob edits a question that has already been answered. The amendment is refused and read as a follow-up question instead.",
+  "point_at": "AmendRejected with reason=already_posted and a follow-up request beside it: two answers, the second quoting the follow-up, and no revision 2 on the first request.",
+  "users": ["bob"],
+  "messages": [
+    {"at_ms": 0, "sender": "bob", "text": "what's the price of NVDA?", "label": "nvda"},
+    {"at_ms": 4500, "sender": "bob", "text": "actually I meant AMD, what is the price of AMD?", "label": "amd", "reply_to": "nvda"}
+  ],
+  "workers": [
+    {
+      "question": "what's the price of NVDA?",
+      "seconds": 6.0,
+      "answer": "NVDA is around $1,300, up about 1.7% on the day."
+    },
+    {
+      "question": "actually I meant AMD, what is the price of AMD?",
+      "seconds": 6.0,
+      "answer": "AMD is around $71, down about 1.5% on the day."
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 2,
+    "events": ["AmendRejected", "RequestCreated", "ResultReady", "PostConfirmed"],
+    "absent_events": ["RequestAmended", "WorkerSteered", "ResultDiscarded"]
+  }
+}

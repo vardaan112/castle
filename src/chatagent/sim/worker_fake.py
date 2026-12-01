@@ -147,6 +147,7 @@ class FakeWorkerRunner:
         durations: Mapping[str, float] | None = None,
         failures: Mapping[str, tuple[ScriptedFailure, ...]] | None = None,
         speed: float = NORMAL_SPEED,
+        answers: Mapping[str, str] | None = None,
     ) -> None:
         """Start a runner with optional per-question durations and failure scripts.
 
@@ -161,6 +162,8 @@ class FakeWorkerRunner:
                 its cost class's default.
             failures: The failures to script, keyed by the question. The nth entry is the nth
                 attempt's failure, and an attempt past the end of the tuple succeeds.
+            answers: What to answer, keyed by the question. A question not named here is answered
+                in this fake's own words, which quote the question and name the revision.
         """
         self._clock = clock
 
@@ -177,6 +180,11 @@ class FakeWorkerRunner:
 
         if failures is not None:
             self._failures = failures
+
+        self._answers: Mapping[str, str] = {}
+
+        if answers is not None:
+            self._answers = answers
 
         self.started: list[StartWorker] = []
 
@@ -280,7 +288,7 @@ class FakeWorkerRunner:
 
             return failed
 
-        answer = answer_for(answered_spec.question, answered_revision)
+        answer = self._answer_for(answered_spec.question, answered_revision)
 
         reported = WorkerReported(
             request_id=start.request_id,
@@ -350,6 +358,29 @@ class FakeWorkerRunner:
             )
 
             applied(one_worker_id, steer.revision)
+
+    def _answer_for(self, question: str, revision: int) -> str:
+        """Return what this run answers: the script's words for this question, or the fake's own.
+
+        A demo scenario writes the answer a reviewer reads, so a scripted answer is served as it
+        stands and says nothing about the revision. Anything not scripted falls back to the
+        quoted answer every other test reads.
+
+        Args:
+            question: The request's question.
+            revision: The revision the worker was started at.
+
+        Returns:
+            The answer text.
+        """
+        scripted = self._answers.get(question)
+
+        if scripted is not None:
+            return scripted
+
+        quoted = answer_for(question, revision)
+
+        return quoted
 
     def _duration_for(self, question: str, cost_class: CostClass) -> float:
         """Return how long this question takes to answer.

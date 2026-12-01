@@ -120,6 +120,7 @@ forbidden_modules = [
     "chatagent.actor",
     "chatagent.outbox",
     "chatagent.sim",
+    "chatagent.demo",
     "chatagent.app",
     "chatagent.cli",
 ]
@@ -149,6 +150,7 @@ forbidden_modules = [
     "chatagent.actor",
     "chatagent.outbox",
     "chatagent.sim",
+    "chatagent.demo",
     "chatagent.app",
     "chatagent.cli",
 ]
@@ -164,6 +166,7 @@ source_modules = [
 ]
 forbidden_modules = [
     "chatagent.adapters",
+    "chatagent.demo",
     "chatagent.app",
     "chatagent.cli",
 ]
@@ -178,6 +181,7 @@ forbidden_modules = [
     "chatagent.actor",
     "chatagent.outbox",
     "chatagent.sim",
+    "chatagent.demo",
     "chatagent.app",
     "chatagent.cli",
 ]
@@ -188,6 +192,7 @@ type = "layers"
 layers = [
     "chatagent.cli",
     "chatagent.app",
+    "chatagent.demo",
     "chatagent.sim",
     "chatagent.actor",
     "chatagent.intake | chatagent.workers | chatagent.outbox",
@@ -203,6 +208,7 @@ source_modules = [
     "chatagent.intake",
     "chatagent.workers",
     "chatagent.outbox",
+    "chatagent.demo",
     "chatagent.app",
     "chatagent.cli",
 ]

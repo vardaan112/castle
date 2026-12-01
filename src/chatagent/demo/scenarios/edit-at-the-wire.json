@@ -1,0 +1,29 @@
+{
+  "name": "edit-at-the-wire",
+  "label": "Edit just as it finishes",
+  "description": "Bob's edit lands in the run's last quarter. The worker refuses it, its answer is fenced as stale, and a fresh run answers revision 2.",
+  "point_at": "ResultDiscarded with reason=stale_revision in the event log, no WorkerSteered anywhere, and the fence mark in the lanes where the first run's answer was thrown away.",
+  "users": ["bob"],
+  "messages": [
+    {"at_ms": 0, "sender": "bob", "text": "how has NVDA done since the summer?", "label": "summer"},
+    {"at_ms": 6300, "sender": "bob", "text": "actually make it since January instead", "label": "january", "reply_to": "summer"}
+  ],
+  "workers": [
+    {
+      "question": "how has NVDA done since the summer?",
+      "seconds": 64.0,
+      "answer": "NVDA is up about 18% since the summer, from about $1,100 to near $1,300."
+    },
+    {
+      "question": "actually make it since January instead",
+      "seconds": 10.0,
+      "answer": "Since January NVDA has gone from about $1,030 to near $1,300, a gain of about 26%, and most of it arrived in the last three months."
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 2,
+    "events": ["RequestAmended", "ResultDiscarded", "WorkerStarted", "ResultReady", "PostConfirmed"],
+    "absent_events": ["WorkerSteered", "AmendRejected"]
+  }
+}

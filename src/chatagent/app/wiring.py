@@ -36,6 +36,8 @@ from chatagent.adapters.model_anthropic import AnthropicModelClient
 from chatagent.adapters.store_memory import MemoryEventStore
 from chatagent.adapters.store_sqlite import SqliteEventStore
 from chatagent.app.config import Settings
+from chatagent.demo.intake import ScenarioIntake
+from chatagent.demo.scripts import ScenarioScripts
 from chatagent.intake.debounce import ClockDebouncer
 from chatagent.intake.runner import ModelIntakeRunner
 from chatagent.ports.clock import Clock
@@ -104,6 +106,14 @@ class Runtime:
 
     cache: ToolCache
 
+    demo_scripts: ScenarioScripts | None = None
+    """The tables a demo scenario installs, or None when this runtime has no fake to script.
+
+    Real mode has nothing to script: the worker calls a provider and the classifier is a model, so
+    a scenario's durations and answers would have nowhere to go. The web server reads this to
+    decide whether the scenario endpoints exist at all.
+    """
+
     async def aclose(self) -> None:
         """Close everything this runtime owns, actors before the things they were using.
 
@@ -160,13 +170,20 @@ async def build_runtime(settings: Settings) -> Runtime:
 
     cache = ToolCache(clock)
 
-    collaborators = build_collaborators(settings, clock, ids, cache)
+    scripts = ScenarioScripts()
+
+    collaborators = build_collaborators(settings, clock, ids, cache, scripts)
 
     config = ActorConfig(intake=settings.intake, outbox=settings.outbox)
 
     registry = ActorRegistry(gateway, store, clock, ids, collaborators, config)
 
     registry.start()
+
+    scriptable = None
+
+    if settings.mode == "fake":
+        scriptable = scripts
 
     runtime = Runtime(
         registry=registry,
@@ -176,6 +193,7 @@ async def build_runtime(settings: Settings) -> Runtime:
         ids=ids,
         settings=settings,
         cache=cache,
+        demo_scripts=scriptable,
     )
 
     return runtime
@@ -322,7 +340,7 @@ def build_market(settings: Settings, clock: Clock) -> MarketData:
 
 
 def build_collaborators(
-    settings: Settings, clock: Clock, ids: IdGen, cache: ToolCache
+    settings: Settings, clock: Clock, ids: IdGen, cache: ToolCache, scripts: ScenarioScripts
 ) -> ChatCollaborators:
     """Return the four collaborators every actor in this process shares.
 
@@ -331,6 +349,8 @@ def build_collaborators(
         clock: The process's only clock.
         ids: The process's only id source.
         cache: The tool cache the workers share, so two members asking one question fetch once.
+        scripts: The tables a demo scenario installs, which the fake worker and the fake
+            classifier read live. Real mode ignores them.
 
     Returns:
         The collaborators.
@@ -345,9 +365,18 @@ def build_collaborators(
     slots = PriorityScheduler(clock, ids)
 
     if settings.mode == "fake":
-        fake_intake = OracleIntake(ids, NO_NOISE, None)
+        oracle = OracleIntake(ids, NO_NOISE, None)
 
-        fake_workers = FakeWorkerRunner(clock, ids, NO_DURATIONS, NO_FAILURES, settings.fake_speed)
+        fake_intake = ScenarioIntake(oracle, scripts.clarifications)
+
+        fake_workers = FakeWorkerRunner(
+            clock,
+            ids,
+            scripts.durations,
+            scripts.failures,
+            settings.fake_speed,
+            scripts.answers,
+        )
 
         fake_collaborators = ChatCollaborators(
             intake=fake_intake, workers=fake_workers, slots=slots, debouncer=debouncer

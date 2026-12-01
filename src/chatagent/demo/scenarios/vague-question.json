@@ -1,0 +1,22 @@
+{
+  "name": "vague-question",
+  "label": "Vague question",
+  "description": "Carol asks something nobody could answer. Intake is unsure, so the bot asks back instead of guessing.",
+  "point_at": "ClarificationAsked with about=question and an empty live-requests table: the vague line created no request, and nothing was guessed from it.",
+  "users": ["carol"],
+  "messages": [
+    {
+      "at_ms": 0,
+      "sender": "carol",
+      "text": "what do you think?",
+      "label": "vague",
+      "clarify_with": "Happy to look - which symbol, and over what period?"
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 1,
+    "events": ["MessageReceived", "BurstCollected", "ClarificationAsked"],
+    "absent_events": ["RequestCreated", "WorkerStarted", "ResultReady", "IntakeDecided"]
+  }
+}

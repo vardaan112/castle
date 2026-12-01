@@ -1,0 +1,29 @@
+{
+  "name": "edit-steer",
+  "label": "Edit mid-run (steer)",
+  "description": "Bob narrows his deep dive six seconds in. The running worker takes the change and answers revision 2.",
+  "point_at": "RequestAmended with mode=steer at revision 2, then WorkerSteered on the same worker id: one worker, one answer, and the revision 1 version never posted.",
+  "users": ["bob"],
+  "messages": [
+    {"at_ms": 0, "sender": "bob", "text": "deep dive on NVDA margins", "label": "margins"},
+    {"at_ms": 6000, "sender": "bob", "text": "actually make that deep dive just the last 5 years", "label": "narrower", "reply_to": "margins"}
+  ],
+  "workers": [
+    {
+      "question": "deep dive on NVDA margins",
+      "seconds": 80.0,
+      "answer": "NVDA's gross margin has sat in the low 70s in percent for four straight quarters, held there by data-centre mix rather than by price."
+    },
+    {
+      "question": "actually make that deep dive just the last 5 years",
+      "seconds": 20.0,
+      "answer": "Across five years NVDA's gross margin went from the mid-50s to the low 70s in percent while the stock went from about $206 to near $1,300. The mix shift into data centre is the whole of it."
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 4,
+    "events": ["RequestAmended", "WorkerSteered", "FastTakeReady", "ResultReady", "PostConfirmed"],
+    "absent_events": ["ResultDiscarded", "AmendRejected", "RequestCancelled"]
+  }
+}

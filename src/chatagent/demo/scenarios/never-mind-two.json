@@ -1,0 +1,31 @@
+{
+  "name": "never-mind-two",
+  "label": "Never mind (two questions)",
+  "description": "Carol has two questions running when she says never mind. The bot asks which one, and her reply settles it in code.",
+  "point_at": "ClarificationAsked with about=cancel and two candidates, then ClarificationAnswered chosen_by=rule and one RequestCancelled. The other question still posts, and no third request is created.",
+  "users": ["carol"],
+  "messages": [
+    {"at_ms": 0, "sender": "carol", "text": "how did NVDA do last year?", "label": "nvda"},
+    {"at_ms": 1000, "sender": "carol", "text": "how is AMD looking this month?", "label": "amd"},
+    {"at_ms": 2000, "sender": "carol", "text": "never mind", "label": "stop"},
+    {"at_ms": 3200, "sender": "carol", "text": "that one please", "label": "pick", "reply_to": "nvda"}
+  ],
+  "workers": [
+    {
+      "question": "how did NVDA do last year?",
+      "seconds": 50.0,
+      "answer": "NVDA is up about 26% over the year to near $1,300."
+    },
+    {
+      "question": "how is AMD looking this month?",
+      "seconds": 40.0,
+      "answer": "AMD is near $71, down about 6% over the month and about 1.5% today, though still up about 35% on the year."
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 2,
+    "events": ["ClarificationAsked", "ClarificationAnswered", "RequestCancelled", "ResultReady", "PostConfirmed"],
+    "absent_events": ["RequestAmended", "ClarificationExpired"]
+  }
+}

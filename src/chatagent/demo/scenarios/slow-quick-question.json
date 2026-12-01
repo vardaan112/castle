@@ -1,0 +1,23 @@
+{
+  "name": "slow-quick-question",
+  "label": "Slow quick question",
+  "description": "A question that takes far longer than it looks. A quick take and a status line land first, then the real answer.",
+  "point_at": "Three posts for one request: the quick take, the On it line, then the answer. The take is not the answer, and all three reply to the same question.",
+  "users": ["alice"],
+  "messages": [
+    {"at_ms": 0, "sender": "alice", "text": "deep dive on NVDA: should I trim my position?", "label": "trim"}
+  ],
+  "workers": [
+    {
+      "question": "deep dive on NVDA: should I trim my position?",
+      "seconds": 55.0,
+      "answer": "You hold 40 NVDA near $1,300, about four fifths of your whole book against 25 AAPL and 10 QQQ. Trimming a third would raise roughly $17,000 and still leave NVDA your largest line by far."
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 3,
+    "events": ["RequestCreated", "FastTakeReady", "ResultReady", "PostConfirmed"],
+    "absent_events": ["RequestAmended", "RequestCancelled", "WorkerFailed"]
+  }
+}

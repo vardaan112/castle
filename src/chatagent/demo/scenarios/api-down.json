@@ -1,0 +1,27 @@
+{
+  "name": "api-down",
+  "label": "API down",
+  "description": "Every attempt fails. The retry budget of three is spent and the bot says so rather than going quiet.",
+  "point_at": "Three WorkerFailed events, the last with will_retry=false, a FAILED row, and an apology in the transcript quoting the question instead of silence.",
+  "users": ["alice"],
+  "messages": [
+    {"at_ms": 0, "sender": "alice", "text": "what's the price of TSM?", "label": "tsm"}
+  ],
+  "workers": [
+    {
+      "question": "what's the price of TSM?",
+      "seconds": 10.0,
+      "failures": [
+        {"reason": "server_error"},
+        {"reason": "server_error"},
+        {"reason": "server_error"}
+      ]
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 1,
+    "events": ["WorkerStarted", "WorkerFailed", "PostIntended", "PostConfirmed"],
+    "absent_events": ["ResultReady", "RequestCancelled"]
+  }
+}

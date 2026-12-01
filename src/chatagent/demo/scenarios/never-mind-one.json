@@ -1,0 +1,24 @@
+{
+  "name": "never-mind-one",
+  "label": "Never mind (one question)",
+  "description": "Carol withdraws her only live question. The run is cancelled and nothing is ever posted about it.",
+  "point_at": "RequestCancelled in the log, a CANCELLED row in the live requests, and a transcript with the acknowledgement reactions but no answer in it.",
+  "users": ["carol"],
+  "messages": [
+    {"at_ms": 0, "sender": "carol", "text": "how did TSM do last quarter?", "label": "tsm"},
+    {"at_ms": 1500, "sender": "carol", "text": "never mind", "label": "stop"}
+  ],
+  "workers": [
+    {
+      "question": "how did TSM do last quarter?",
+      "seconds": 40.0,
+      "answer": "TSM is near $207, down about 10% over the quarter."
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 0,
+    "events": ["RequestCreated", "IntakeDecided", "RequestCancelled"],
+    "absent_events": ["ResultReady", "RequestAmended", "ClarificationAsked"]
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "fast-beats-slow",
+  "label": "Fast beats slow",
+  "description": "A price question asked second is answered long before the deep dive it overtook.",
+  "point_at": "The lanes: alice's quick request opens and closes while bob's deep one is still running, and each answer replies to the question it came from.",
+  "users": ["alice", "bob"],
+  "messages": [
+    {"at_ms": 0, "sender": "bob", "text": "deep dive on how chip tariffs hit my portfolio", "label": "tariffs"},
+    {"at_ms": 900, "sender": "alice", "text": "NVDA price?", "label": "price"}
+  ],
+  "workers": [
+    {
+      "question": "deep dive on how chip tariffs hit my portfolio",
+      "seconds": 45.0,
+      "answer": "Two of your three lines are import-exposed: AMD at about $10,600 and INTC at about $7,600, together roughly seven tenths of the book. SPY spreads the rest. A 10% duty on imported chips would cost you most in AMD, which has already given back about 15% this quarter."
+    },
+    {
+      "question": "NVDA price?",
+      "seconds": 8.0,
+      "answer": "NVDA is around $1,300, up about 1.7% on the day."
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 4,
+    "events": ["RequestCreated", "WorkerStarted", "FastTakeReady", "ResultReady", "PostConfirmed"],
+    "absent_events": ["RequestCancelled", "RequestAmended"]
+  }
+}

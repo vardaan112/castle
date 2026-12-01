@@ -1,0 +1,24 @@
+{
+  "name": "flaky-api",
+  "label": "Flaky API",
+  "description": "The first attempt is rate limited. The worker waits, tries again, and the answer still arrives exactly once.",
+  "point_at": "WorkerFailed with will_retry=true, the attempts column going to 2, and one answer in the transcript rather than two.",
+  "users": ["alice"],
+  "messages": [
+    {"at_ms": 0, "sender": "alice", "text": "what's the price of QQQ?", "label": "qqq"}
+  ],
+  "workers": [
+    {
+      "question": "what's the price of QQQ?",
+      "seconds": 10.0,
+      "answer": "QQQ is around $572, down about 0.7% on the day.",
+      "failures": [{"reason": "rate_limited"}]
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 1,
+    "events": ["WorkerFailed", "WorkerStarted", "ResultReady", "PostConfirmed"],
+    "absent_events": ["RequestCancelled", "ResultDiscarded"]
+  }
+}

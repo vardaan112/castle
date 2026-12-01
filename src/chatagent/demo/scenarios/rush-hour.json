@@ -1,0 +1,47 @@
+{
+  "name": "rush-hour",
+  "label": "Rush hour",
+  "description": "Five questions from three members inside two seconds. Four run at once, the fifth waits for a slot.",
+  "point_at": "Live requests: four RUNNING and one QUEUED while the chat is at its worker cap, then all five POSTED.",
+  "users": ["alice", "bob", "carol"],
+  "messages": [
+    {"at_ms": 0, "sender": "alice", "text": "how did NVDA do last year?", "label": "nvda"},
+    {"at_ms": 400, "sender": "bob", "text": "what is the outlook for AMD this quarter?", "label": "amd"},
+    {"at_ms": 800, "sender": "carol", "text": "how is MSFT holding up?", "label": "msft"},
+    {"at_ms": 1200, "sender": "alice", "text": "what happened to INTC last week?", "label": "intc"},
+    {"at_ms": 1600, "sender": "bob", "text": "is SPY still above its 200-day average?", "label": "spy"}
+  ],
+  "workers": [
+    {
+      "question": "how did NVDA do last year?",
+      "seconds": 25.0,
+      "answer": "NVDA went from about $1,030 to about $1,300 over the year, a gain near 26%, and most of it came in the last three months."
+    },
+    {
+      "question": "what is the outlook for AMD this quarter?",
+      "seconds": 25.0,
+      "answer": "AMD is near $71, down about 15% over the quarter and about 6% in the last month. The year is still up about 35%, so this reads as giving back a run rather than breaking it."
+    },
+    {
+      "question": "how is MSFT holding up?",
+      "seconds": 25.0,
+      "answer": "MSFT is near $403, up about 5% in the last month and about 28% over the year. It is the steadiest of the big names here."
+    },
+    {
+      "question": "what happened to INTC last week?",
+      "seconds": 25.0,
+      "answer": "INTC slipped about 2% last week to near $38. That is part of a longer slide: down about 10% in a month and about 16% over the year."
+    },
+    {
+      "question": "is SPY still above its 200-day average?",
+      "seconds": 15.0,
+      "answer": "Yes. SPY is near $658, about 11% above where it sat six months ago, so the 200-day line sits well below the price."
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 5,
+    "events": ["RequestCreated", "WorkerStarted", "ResultReady", "PostConfirmed"],
+    "absent_events": ["RequestCancelled", "RequestAmended", "WorkerFailed"]
+  }
+}

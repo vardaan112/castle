@@ -12,6 +12,8 @@ in the log is not posted twice.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import pathlib
 
 from fastapi import FastAPI, HTTPException
@@ -23,8 +25,19 @@ from chatagent.adapters.gateway_web import WebGateway
 from chatagent.adapters.market_fake import FAKE_PORTFOLIO_USER_IDS
 from chatagent.app.config import Settings
 from chatagent.app.wiring import Runtime, build_runtime
-from chatagent.domain.ids import make_chat_id, make_message_id, make_user_id
+from chatagent.demo.catalog import load_scenarios, scenario_named
+from chatagent.demo.player import MessageSender, play_scenario
+from chatagent.demo.scripts import ScenarioScripts
+from chatagent.domain.ids import (
+    ChatId,
+    MessageId,
+    UserId,
+    make_chat_id,
+    make_message_id,
+    make_user_id,
+)
 from chatagent.domain.messages import MAX_TEXT_LENGTH, MIN_TEXT_LENGTH
+from chatagent.ports.clock import Clock
 from chatagent.ports.gateway import RejectedSendError
 from chatagent.sim.worker_fake import FakeWorkerRunner
 
@@ -33,9 +46,13 @@ __all__ = [
     "Controls",
     "EventPage",
     "FeedPage",
+    "FreshChat",
     "KnownUsers",
     "RuntimeLifespan",
     "SaidSomething",
+    "ScenarioCard",
+    "ScenarioList",
+    "ScenarioRun",
     "ServerState",
     "SpeedChange",
     "app_from_environment",
@@ -49,6 +66,54 @@ NOT_FOUND = 404
 BAD_REQUEST = 400
 
 MAX_FAKE_SPEED = 10.0
+
+RESET_SLUG = "reset"
+
+NO_SCENARIOS_MESSAGE = "the demo scenarios need fake mode"
+
+MAX_SCENARIO_FIELD_LENGTH = 300
+
+
+class ScenarioCard(BaseModel):
+    """One demo scenario as the page lists it: the button's name, label and hover text."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str = Field(min_length=1, max_length=40)
+
+    label: str = Field(min_length=1, max_length=40)
+
+    description: str = Field(min_length=1, max_length=MAX_SCENARIO_FIELD_LENGTH)
+
+    point_at: str = Field(min_length=1, max_length=MAX_SCENARIO_FIELD_LENGTH)
+
+
+class ScenarioList(BaseModel):
+    """Every demo scenario, in the order the buttons appear in."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    scenarios: tuple[ScenarioCard, ...]
+
+
+class ScenarioRun(BaseModel):
+    """A scenario that has just started, and the fresh chat it is playing in."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    chat_id: str = Field(min_length=1)
+
+    name: str = Field(min_length=1, max_length=40)
+
+    label: str = Field(min_length=1, max_length=40)
+
+
+class FreshChat(BaseModel):
+    """An empty chat nothing has been said in yet."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    chat_id: str = Field(min_length=1)
 
 
 class SaidSomething(BaseModel):
@@ -283,6 +348,55 @@ class ServerState:
         """
         self.runtime = runtime
 
+        self.playing: asyncio.Task[tuple[MessageId, ...]] | None = None
+
+        self.runs_started = 0
+
+    async def stop_playing(self) -> None:
+        """Stop whatever scenario is still injecting messages, and wait for it to let go.
+
+        Only the player is stopped. The chat it has already fed carries on answering in its own
+        chat id, which is what a viewer who clicks the next button expects: the run they were
+        watching does not unwind, it just stops being typed into.
+        """
+        playing = self.playing
+
+        self.playing = None
+
+        if playing is None:
+            return
+
+        if playing.done():
+            return
+
+        playing.cancel()
+
+        with contextlib.suppress(asyncio.CancelledError):
+            await playing
+
+    def fresh_demo_chat_id(self, slug: str, clock: Clock) -> ChatId:
+        """Return a chat id nothing has used yet, named after what is about to play in it.
+
+        The instant is in the id as well as the counter, so a restart over a store that outlives
+        the process cannot land a new run on an old run's log.
+
+        Args:
+            slug: The scenario's name, or `RESET_SLUG` for an empty chat.
+            clock: The only place the instant comes from.
+
+        Returns:
+            The chat id.
+        """
+        self.runs_started = self.runs_started + 1
+
+        now = clock.now()
+
+        stamp = int(now.timestamp())
+
+        chat_id = make_chat_id(f"demo-{slug}-{stamp}-{self.runs_started}")
+
+        return chat_id
+
     def require(self) -> Runtime:
         """Return the runtime, or say plainly that the app has not started.
 
@@ -317,6 +431,47 @@ class ServerState:
             )
 
         return runtime.gateway
+
+
+def _scripts_of(state: ServerState) -> ScenarioScripts:
+    """Return the scenario tables this runtime can install, or refuse outside fake mode.
+
+    Args:
+        state: Where the running runtime is kept.
+
+    Returns:
+        The tables.
+
+    Raises:
+        HTTPException: 404 when the runtime is a real one, because a scenario's durations,
+            answers and failures have nothing to script when the worker calls a provider.
+    """
+    runtime = state.require()
+
+    scripts = runtime.demo_scripts
+
+    if scripts is None:
+        raise HTTPException(status_code=NOT_FOUND, detail=NO_SCENARIOS_MESSAGE)
+
+    return scripts
+
+
+def _sender_through(gateway: WebGateway) -> MessageSender:
+    """Return the one call a player needs: inject a line, and say which message it became.
+
+    Args:
+        gateway: The platform the page is on.
+
+    Returns:
+        The sender.
+    """
+
+    def send(chat_id: ChatId, sender: UserId, text: str, reply_to: MessageId | None) -> MessageId:
+        accepted = gateway.inject(chat_id, sender, text, reply_to)
+
+        return accepted.message_id
+
+    return send
 
 
 def _speed_of(runtime: Runtime) -> float:
@@ -387,6 +542,8 @@ class RuntimeLifespan:
         self._started = None
 
         self._state.runtime = None
+
+        await self._state.stop_playing()
 
         if closing is not None:
             await closing.aclose()
@@ -700,6 +857,122 @@ def build_app(settings: Settings, state: ServerState | None = None) -> FastAPI:
         workers.set_speed(change.fake_speed)
 
         return await controls()
+
+    @app.get("/api/demo/scenarios")
+    async def demo_scenarios() -> ScenarioList:
+        """List the scripted demo chats a click can start, in button order.
+
+        Returns:
+            The scenarios.
+
+        Raises:
+            HTTPException: 404 outside fake mode, which is how the page knows to hide the panel.
+        """
+        _scripts_of(held)
+
+        scenarios = load_scenarios()
+
+        cards: list[ScenarioCard] = []
+
+        for one_scenario in scenarios:
+            cards.append(
+                ScenarioCard(
+                    name=one_scenario.name,
+                    label=one_scenario.label,
+                    description=one_scenario.description,
+                    point_at=one_scenario.point_at,
+                )
+            )
+
+        listed = ScenarioList(scenarios=tuple(cards))
+
+        return listed
+
+    @app.post("/api/demo/run/{name}")
+    async def run_demo_scenario(name: str) -> ScenarioRun:
+        """Install one scenario's scripts and start playing it into a fresh chat.
+
+        A click while another scenario is still being typed in stops that player rather than
+        refusing the new one: a viewer who moves on has moved on, and the chat already fed keeps
+        answering in its own id.
+
+        Every run sets the worker's speed, to the scenario's own when it names one and to this
+        process's default otherwise. A scenario that did not reset it would leave the last
+        scenario's speed behind, and three of the thresholds these scenarios turn on -- the status
+        line, the restart cutoff and the retry backoff -- are real seconds that no speed scales.
+
+        Args:
+            name: The scenario's slug.
+
+        Returns:
+            The run, carrying the chat id the page should switch to.
+
+        Raises:
+            HTTPException: 404 outside fake mode, for a slug the catalog does not hold, or when
+                this runtime has no fake worker to script.
+        """
+        scripts = _scripts_of(held)
+
+        runtime = held.require()
+
+        gateway = held.require_web_gateway()
+
+        scenario = scenario_named(name)
+
+        if scenario is None:
+            raise HTTPException(status_code=NOT_FOUND, detail=f"no demo scenario called {name}")
+
+        workers = runtime.registry.collaborators_for_demo().workers
+
+        if not isinstance(workers, FakeWorkerRunner):
+            raise HTTPException(status_code=NOT_FOUND, detail=NO_SCENARIOS_MESSAGE)
+
+        await held.stop_playing()
+
+        scripts.install(scenario)
+
+        speed = runtime.settings.fake_speed
+
+        if scenario.pinned_speed is not None:
+            speed = scenario.pinned_speed
+
+        workers.set_speed(speed)
+
+        chat_id = held.fresh_demo_chat_id(scenario.name, runtime.clock)
+
+        send = _sender_through(gateway)
+
+        playing = asyncio.create_task(play_scenario(scenario, chat_id, send, runtime.clock))
+
+        held.playing = playing
+
+        started = ScenarioRun(chat_id=str(chat_id), name=scenario.name, label=scenario.label)
+
+        return started
+
+    @app.post("/api/demo/reset")
+    async def reset_demo_chat() -> FreshChat:
+        """Stop any scenario, forget its scripts, and hand back an empty chat to type into.
+
+        Returns:
+            The fresh chat.
+
+        Raises:
+            HTTPException: 404 outside fake mode.
+        """
+        scripts = _scripts_of(held)
+
+        runtime = held.require()
+
+        await held.stop_playing()
+
+        scripts.clear()
+
+        chat_id = held.fresh_demo_chat_id(RESET_SLUG, runtime.clock)
+
+        fresh = FreshChat(chat_id=str(chat_id))
+
+        return fresh
 
     if STATIC_DIRECTORY.is_dir():
         app.mount("/static", StaticFiles(directory=STATIC_DIRECTORY), name="static")

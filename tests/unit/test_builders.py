@@ -20,6 +20,13 @@ import pytest
 from pydantic import BaseModel
 
 from chatagent.adapters.model_recorded import ErrorRecord, RecordedCall
+from chatagent.demo.scenario import (
+    DemoScenario,
+    ScenarioExpectation,
+    ScenarioFailure,
+    ScenarioMessage,
+    ScenarioWorker,
+)
 from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.events import EVENT_TYPE_NAMES, Event
 from chatagent.domain.messages import ChatMessage, InboundMessage, OutgoingPost, Reaction
@@ -72,6 +79,7 @@ from tests.builders import (
     make_clarify_plan,
     make_correlation_input,
     make_correlation_result,
+    make_demo_scenario,
     make_drawdown_input,
     make_drawdown_result,
     make_error_record,
@@ -99,6 +107,10 @@ from tests.builders import (
     make_request_spec,
     make_returns_input,
     make_returns_result,
+    make_scenario_expectation,
+    make_scenario_failure,
+    make_scenario_message,
+    make_scenario_worker,
     make_status_plan,
     make_stored_event,
     make_text_block,
@@ -147,6 +159,10 @@ VALUE_BUILDER_EXEMPTIONS: dict[str, str] = {
     "EventPage": "same, the events a panel does not have yet",
     "KnownUsers": "same, the members a switcher offers",
     "Controls": "same, what a viewer may change and what they may only see",
+    "ScenarioCard": "same, one demo button as the page lists it",
+    "ScenarioList": "same, every demo button in one response",
+    "ScenarioRun": "same, the chat a click just started playing in",
+    "FreshChat": "same, an empty chat the reset button hands back",
     "SpeedChange": "a request body the server parses from JSON",
 }
 """Models with no value builder, each with the reason there is none.
@@ -181,6 +197,11 @@ VALUE_BUILDERS: list[tuple[type[BaseModel], ValueBuilder]] = [
     (RequestSpec, make_request_spec),
     (Request, make_request),
     (IntakeDecision, make_intake_decision),
+    (DemoScenario, make_demo_scenario),
+    (ScenarioMessage, make_scenario_message),
+    (ScenarioWorker, make_scenario_worker),
+    (ScenarioFailure, make_scenario_failure),
+    (ScenarioExpectation, make_scenario_expectation),
     (StoredEvent, make_stored_event),
     (ErrorRecord, make_error_record),
     (RecordedCall, make_recorded_call),

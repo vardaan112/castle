@@ -1,0 +1,29 @@
+{
+  "name": "someone-else-edits",
+  "label": "Someone else edits",
+  "description": "Alice replies to bob's question with what reads as an edit. Only the requester may amend, so it becomes her own question.",
+  "point_at": "Two requests and two answers, with no RequestAmended and no AmendRejected anywhere: bob's run is untouched and alice's reply is a request of her own.",
+  "users": ["alice", "bob"],
+  "messages": [
+    {"at_ms": 0, "sender": "bob", "text": "how did MSFT do last year?", "label": "msft"},
+    {"at_ms": 1200, "sender": "alice", "text": "actually make it MSFT versus AAPL instead", "label": "versus", "reply_to": "msft"}
+  ],
+  "workers": [
+    {
+      "question": "how did MSFT do last year?",
+      "seconds": 25.0,
+      "answer": "MSFT is up about 28% over the year to near $403, with a soft patch three months ago that it has since made back."
+    },
+    {
+      "question": "actually make it MSFT versus AAPL instead",
+      "seconds": 20.0,
+      "answer": "Over the year MSFT is up about 28% to near $403 and AAPL about 13% to near $245. AAPL is the larger company by market value, MSFT the better performer."
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 2,
+    "events": ["RequestCreated", "WorkerStarted", "ResultReady", "PostConfirmed"],
+    "absent_events": ["RequestAmended", "AmendRejected", "WorkerSteered"]
+  }
+}

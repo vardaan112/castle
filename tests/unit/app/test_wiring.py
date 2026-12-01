@@ -33,6 +33,8 @@ from chatagent.app.wiring import (
     build_store,
     quiet_the_provider_logger,
 )
+from chatagent.demo.intake import ScenarioIntake
+from chatagent.demo.scripts import ScenarioScripts
 from chatagent.domain.ids import make_chat_id, make_user_id
 from chatagent.sim.oracle_intake import OracleIntake
 from chatagent.workers.cache import ToolCache
@@ -63,7 +65,9 @@ def built_collaborators(settings: Settings) -> ChatCollaborators:
 
     cache = ToolCache(clock)
 
-    made = build_collaborators(settings, clock, ids, cache)
+    scripts = ScenarioScripts()
+
+    made = build_collaborators(settings, clock, ids, cache, scripts)
 
     return made
 
@@ -132,10 +136,17 @@ def test_the_wired_process_runs_the_priority_scheduler() -> None:
 
 
 def test_fake_mode_uses_the_simulation_s_own_intake() -> None:
-    """Fake mode needs no API key, so its classifier is the oracle rather than the model."""
+    """Fake mode needs no API key, so the classifier behind the demo wrapper is the oracle.
+
+    The wrapper is what lets a demo scenario script one burst as unclear, and it is the only
+    thing between the actor and the oracle. Both layers are named here: a wrapper standing in
+    front of a model would need a key, which is the thing fake mode promises not to want.
+    """
     collaborators = built_collaborators(fake_settings())
 
-    assert isinstance(collaborators.intake, OracleIntake)
+    assert isinstance(collaborators.intake, ScenarioIntake)
+
+    assert isinstance(collaborators.intake.inner, OracleIntake)
 
 
 @pytest.mark.asyncio

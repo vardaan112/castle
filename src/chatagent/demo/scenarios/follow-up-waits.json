@@ -1,0 +1,29 @@
+{
+  "name": "follow-up-waits",
+  "label": "Follow-up waits",
+  "description": "Alice's second question leans on the answer to her first, so it is held until that answer is out.",
+  "point_at": "The lanes: a dependency arrow from the second request to the first, a WAITING row that becomes RUNNING on RequestUnblocked, and the two answers in order.",
+  "users": ["alice"],
+  "messages": [
+    {"at_ms": 0, "sender": "alice", "text": "NVDA price?", "label": "nvda"},
+    {"at_ms": 1000, "sender": "alice", "text": "and how does that compare to AMD?", "label": "versus"}
+  ],
+  "workers": [
+    {
+      "question": "NVDA price?",
+      "seconds": 15.0,
+      "answer": "NVDA is around $1,300, up about 1.7% on the day."
+    },
+    {
+      "question": "and how does that compare to AMD?",
+      "seconds": 15.0,
+      "answer": "AMD is around $71, so one NVDA share costs about 18 AMD shares. Over the year AMD is up about 35% against NVDA's 26%, but AMD has given back about 15% this quarter."
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 2,
+    "events": ["RequestCreated", "RequestUnblocked", "ResultReady", "PostConfirmed"],
+    "absent_events": ["RequestAmended", "RequestCancelled"]
+  }
+}

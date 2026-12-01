@@ -45,6 +45,13 @@ from typing import Any
 from pydantic import JsonValue
 
 from chatagent.adapters.model_recorded import ErrorRecord, RecordedCall
+from chatagent.demo.scenario import (
+    DemoScenario,
+    ScenarioExpectation,
+    ScenarioFailure,
+    ScenarioMessage,
+    ScenarioWorker,
+)
 from chatagent.domain.decisions import IntakeDecision
 from chatagent.domain.events import (
     AmendRejected,
@@ -1494,3 +1501,101 @@ def make_tool_call_record(
     record = ToolCallRecord(**arguments)
 
     return record
+
+
+def make_scenario_message(
+    *,
+    at_ms: int,
+    sender: str,
+    text: str,
+    label: str | None,
+    reply_to: str | None,
+    clarify_with: str | None,
+) -> ScenarioMessage:
+    """Return one line of a scenario."""
+    arguments: dict[str, Any] = {
+        "at_ms": at_ms,
+        "sender": sender,
+        "text": text,
+        "label": label,
+        "reply_to": reply_to,
+        "clarify_with": clarify_with,
+    }
+
+    message = ScenarioMessage(**arguments)
+
+    return message
+
+
+def make_scenario_failure(*, reason: str, retry_after: float | None) -> ScenarioFailure:
+    """Return one scripted failure."""
+    arguments: dict[str, Any] = {"reason": reason, "retry_after": retry_after}
+
+    failure = ScenarioFailure(**arguments)
+
+    return failure
+
+
+def make_scenario_worker(
+    *,
+    question: str,
+    seconds: float,
+    answer: str | None,
+    failures: tuple[ScenarioFailure, ...],
+) -> ScenarioWorker:
+    """Return one question's scripted duration, answer and failures."""
+    arguments: dict[str, Any] = {
+        "question": question,
+        "seconds": seconds,
+        "answer": answer,
+        "failures": failures,
+    }
+
+    worker = ScenarioWorker(**arguments)
+
+    return worker
+
+
+def make_scenario_expectation(
+    *, posts: int, events: tuple[str, ...], absent_events: tuple[str, ...]
+) -> ScenarioExpectation:
+    """Return what a scenario must show when it has finished."""
+    arguments: dict[str, Any] = {
+        "posts": posts,
+        "events": events,
+        "absent_events": absent_events,
+    }
+
+    expectation = ScenarioExpectation(**arguments)
+
+    return expectation
+
+
+def make_demo_scenario(
+    *,
+    name: str,
+    label: str,
+    description: str,
+    point_at: str,
+    users: tuple[str, ...],
+    messages: tuple[ScenarioMessage, ...],
+    workers: tuple[ScenarioWorker, ...],
+    pinned_speed: float | None,
+    expect: ScenarioExpectation,
+) -> DemoScenario:
+    """Return one whole scenario."""
+    arguments: dict[str, Any] = {
+        "name": name,
+        "label": label,
+        "description": description,
+        "point_at": point_at,
+        "users": users,
+        "messages": messages,
+        "workers": workers,
+        "pinned_speed": pinned_speed,
+        "expect": expect,
+    }
+
+    scenario = DemoScenario(**arguments)
+
+    return scenario

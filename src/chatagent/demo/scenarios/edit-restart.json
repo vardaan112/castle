@@ -1,0 +1,29 @@
+{
+  "name": "edit-restart",
+  "label": "Edit mid-run (restart)",
+  "description": "Bob swaps NVDA for AMD six seconds in. The symbols changed, so the run starts again instead of being steered.",
+  "point_at": "RequestAmended with mode=restart: the first worker's mark ends, a second begins at attempt 2, and only one answer posts, about AMD.",
+  "users": ["bob"],
+  "messages": [
+    {"at_ms": 0, "sender": "bob", "text": "how did NVDA do last year?", "label": "nvda"},
+    {"at_ms": 6000, "sender": "bob", "text": "actually make it AMD instead", "label": "swap", "reply_to": "nvda"}
+  ],
+  "workers": [
+    {
+      "question": "how did NVDA do last year?",
+      "seconds": 80.0,
+      "answer": "NVDA is up about 26% over the year to near $1,300."
+    },
+    {
+      "question": "actually make it AMD instead",
+      "seconds": 15.0,
+      "answer": "AMD finished the year up about 35%, from about $52 to near $71. A steeper climb than NVDA's, but it has given back about 15% in the last quarter."
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 2,
+    "events": ["RequestAmended", "WorkerStarted", "ResultReady", "PostConfirmed"],
+    "absent_events": ["WorkerSteered", "AmendRejected", "RequestCancelled"]
+  }
+}

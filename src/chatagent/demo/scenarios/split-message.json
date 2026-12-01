@@ -1,0 +1,25 @@
+{
+  "name": "split-message",
+  "label": "Split message",
+  "description": "One question typed as three lines inside the 600 ms burst window becomes one request, not three.",
+  "point_at": "The event log: three MessageReceived, one BurstCollected, one RequestCreated, and an answer quoting all three lines joined up.",
+  "users": ["alice"],
+  "messages": [
+    {"at_ms": 0, "sender": "alice", "text": "how did NVDA do", "label": "line1"},
+    {"at_ms": 250, "sender": "alice", "text": "over the last year", "label": "line2"},
+    {"at_ms": 500, "sender": "alice", "text": "versus AMD", "label": "line3"}
+  ],
+  "workers": [
+    {
+      "question": "how did NVDA do over the last year versus AMD",
+      "seconds": 15.0,
+      "answer": "NVDA is up about 26% over the year to near $1,300; AMD is up about 35% to near $71. AMD ran further, but it has given back about 15% this quarter while NVDA's whole gain came in the last three months."
+    }
+  ],
+  "pinned_speed": 0.1,
+  "expect": {
+    "posts": 1,
+    "events": ["MessageReceived", "BurstCollected", "RequestCreated", "ResultReady", "PostConfirmed"],
+    "absent_events": ["RequestAmended", "RequestCancelled"]
+  }
+}
