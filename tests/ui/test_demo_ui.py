@@ -145,6 +145,29 @@ def test_the_event_panel_shows_the_request_and_can_be_hidden(page: Page, live_se
     expect(page.locator("#eventPanel")).to_be_visible()
 
 
+def test_an_event_row_prints_the_field_that_explains_it(page: Page, live_server: str) -> None:
+    """An event's name alone does not say what it decided, so the row carries the field too.
+
+    Six of the demo scenarios point at a payload value -- the kind a burst was decided as, the
+    mode an amendment took, the reason a result was thrown away. Those used to be reachable only
+    through the inspector, which chatter and clarification events do not even have, because they
+    carry no request id. The row prints them now, and this is the test that says so.
+    """
+    open_demo(page, live_server, "event-notes")
+
+    say(page, A_PRICE_QUESTION)
+
+    decided = page.locator("#events li", has_text="IntakeDecided").first
+
+    expect(decided, "no IntakeDecided reached the log").to_be_visible(timeout=ANSWER_TIMEOUT_MS)
+
+    note = decided.locator(".eventNote")
+
+    expect(note, "the decided row does not say what the burst was decided as").to_have_text(
+        "kind=new", timeout=SHORT_TIMEOUT_MS
+    )
+
+
 def test_the_speed_control_changes_what_the_server_reports(page: Page, live_server: str) -> None:
     """A toggle that changes nothing is decoration, so this reads the value back off the server."""
     open_demo(page, live_server, "speed")

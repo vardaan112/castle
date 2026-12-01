@@ -2,16 +2,28 @@
   "name": "follow-up-waits",
   "label": "Follow-up waits",
   "description": "Alice's second question leans on the answer to her first, so it is held until that answer is out.",
-  "point_at": "The lanes: a dependency arrow from the second request to the first, a WAITING row that becomes RUNNING on RequestUnblocked, and the two answers in order.",
-  "users": ["alice"],
+  "point_at": "Live requests: the follow-up sits WAITING for about three seconds while the question it builds on runs, and the lanes draw a dependency arrow from it to that question. The two answers arrive in order.",
+  "users": [
+    "alice"
+  ],
   "messages": [
-    {"at_ms": 0, "sender": "alice", "text": "NVDA price?", "label": "nvda"},
-    {"at_ms": 1000, "sender": "alice", "text": "and how does that compare to AMD?", "label": "versus"}
+    {
+      "at_ms": 0,
+      "sender": "alice",
+      "text": "NVDA price?",
+      "label": "nvda"
+    },
+    {
+      "at_ms": 1000,
+      "sender": "alice",
+      "text": "and how does that compare to AMD?",
+      "label": "versus"
+    }
   ],
   "workers": [
     {
       "question": "NVDA price?",
-      "seconds": 15.0,
+      "seconds": 45.0,
       "answer": "NVDA is around $1,300, up about 1.7% on the day."
     },
     {
@@ -23,7 +35,15 @@
   "pinned_speed": 0.1,
   "expect": {
     "posts": 2,
-    "events": ["RequestCreated", "RequestUnblocked", "ResultReady", "PostConfirmed"],
-    "absent_events": ["RequestAmended", "RequestCancelled"]
+    "events": [
+      "RequestCreated",
+      "RequestUnblocked",
+      "ResultReady",
+      "PostConfirmed"
+    ],
+    "absent_events": [
+      "RequestAmended",
+      "RequestCancelled"
+    ]
   }
 }

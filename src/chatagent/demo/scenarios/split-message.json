@@ -2,12 +2,29 @@
   "name": "split-message",
   "label": "Split message",
   "description": "One question typed as three lines inside the 600 ms burst window becomes one request, not three.",
-  "point_at": "The event log: three MessageReceived, one BurstCollected, one RequestCreated, and an answer quoting all three lines joined up.",
-  "users": ["alice"],
+  "point_at": "The event log: three MessageReceived, one BurstCollected and one RequestCreated. The lane carries the single question those three lines became; the answer quotes the line that opened the burst, because that is the message the request was stamped on.",
+  "users": [
+    "alice"
+  ],
   "messages": [
-    {"at_ms": 0, "sender": "alice", "text": "how did NVDA do", "label": "line1"},
-    {"at_ms": 250, "sender": "alice", "text": "over the last year", "label": "line2"},
-    {"at_ms": 500, "sender": "alice", "text": "versus AMD", "label": "line3"}
+    {
+      "at_ms": 0,
+      "sender": "alice",
+      "text": "how did NVDA do",
+      "label": "line1"
+    },
+    {
+      "at_ms": 250,
+      "sender": "alice",
+      "text": "over the last year",
+      "label": "line2"
+    },
+    {
+      "at_ms": 500,
+      "sender": "alice",
+      "text": "versus AMD",
+      "label": "line3"
+    }
   ],
   "workers": [
     {
@@ -19,7 +36,16 @@
   "pinned_speed": 0.1,
   "expect": {
     "posts": 1,
-    "events": ["MessageReceived", "BurstCollected", "RequestCreated", "ResultReady", "PostConfirmed"],
-    "absent_events": ["RequestAmended", "RequestCancelled"]
+    "events": [
+      "MessageReceived",
+      "BurstCollected",
+      "RequestCreated",
+      "ResultReady",
+      "PostConfirmed"
+    ],
+    "absent_events": [
+      "RequestAmended",
+      "RequestCancelled"
+    ]
   }
 }

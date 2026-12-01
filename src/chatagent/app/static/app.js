@@ -272,6 +272,60 @@ function renderRequests(rows) {
   }
 }
 
+const EVENT_NOTE_FIELDS = ["kind", "about", "mode", "reason", "chosen_by", "will_retry", "candidates"];
+
+const MAX_EVENT_NOTES = 2;
+
+function eventNoteValue(value) {
+  if (Array.isArray(value)) {
+    return String(value.length);
+  }
+  return String(value);
+}
+
+function eventNoteField(payload, name) {
+  const direct = payload[name];
+  if (direct !== undefined) {
+    return direct;
+  }
+
+  const decision = payload.decision;
+  if (decision !== null && typeof decision === "object" && !Array.isArray(decision)) {
+    return decision[name];
+  }
+
+  return undefined;
+}
+
+function eventNoteOf(row) {
+  const payload = row.payload;
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
+    return "";
+  }
+
+  const parts = [];
+
+  for (const name of EVENT_NOTE_FIELDS) {
+    if (parts.length >= MAX_EVENT_NOTES) {
+      break;
+    }
+
+    const value = eventNoteField(payload, name);
+    if (value === null || value === undefined || value === "") {
+      continue;
+    }
+
+    if (Array.isArray(value) && value.length === 0) {
+      continue;
+    }
+
+    parts.push(name + "=" + eventNoteValue(value));
+  }
+
+  const note = parts.join(" ");
+  return note;
+}
+
 function appendEvents(rows) {
   const holder = el("events");
   if (rows.length > 0) {
@@ -290,6 +344,15 @@ function appendEvents(rows) {
     const kind = document.createElement("span");
     kind.textContent = row.kind;
     item.append(version, kind);
+
+    const note = eventNoteOf(row);
+    if (note !== "") {
+      const detail = document.createElement("span");
+      detail.className = "eventNote";
+      detail.textContent = note;
+      item.append(detail);
+    }
+
     if (row.request_id) {
       item.title = row.request_id;
     }

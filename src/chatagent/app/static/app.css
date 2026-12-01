@@ -539,7 +539,7 @@ button:hover {
   flex-direction: column;
   gap: 2px;
   font-size: 12.5px;
-  max-height: 260px;
+  max-height: 300px;
   overflow-y: auto;
 }
 
@@ -556,6 +556,15 @@ button:hover {
   min-width: 2.2em;
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+.events .eventNote {
+  color: var(--inkSoft);
+  font-size: 11.5px;
+  margin-left: auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .control {
@@ -835,7 +844,7 @@ button:hover {
 
 .lanes {
   position: relative;
-  max-height: 360px;
+  max-height: 200px;
   overflow-y: auto;
 }
 
